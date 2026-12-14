@@ -19,8 +19,12 @@
     "build": "npm run build -w @prism/shared && npm run build -w web && npm run build -w worker",
     "deploy:preview": "node scripts/deploy/run.mjs --env preview",
     "deploy:prod": "node scripts/deploy/run.mjs --env production",
+    "test:p1:contracts": "node --test apps/api/test/actions.test.ts",
     "deploy:server": "node scripts/selfhost/deploy.mjs",
     "test:selfhost": "node --test scripts/selfhost/test/*.test.mjs"
+  },
+  "dependencies": {
+    "@earendil-works/pi-schema": "1.6.1"
   },
   "devDependencies": {
     "@types/node": "24.19.4",

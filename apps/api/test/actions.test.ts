@@ -49,6 +49,11 @@ test('目录按角色、当次许可、材料版本和 UTF-16 原文切片拒绝
   assert.throws(() => requireRead({ ...locate, args: { ...source, url: 'fake' } }, expert))
   assert.throws(() => requireRead({ ...read, name: 'confirm_candidate' }, expert))
   assert.throws(() => requireRead(locate, { ...expert, sources: [] }))
+  assert.throws(() => requireRead(locate, { ...expert, sources: [...expert.sources, ...expert.sources] }))
+  const emoji = { ...source, start: 2, end: 4, quote: '访谈' }
+  const unicodeScope = { ...expert, sources: [{ ...ref, text: '📋访谈两人' }] }
+  assert.doesNotThrow(() => requireRead({ ...locate, args: emoji }, unicodeScope))
+  assert.throws(() => requireRead({ ...locate, args: { ...emoji, start: 1, end: 3 } }, unicodeScope))
   assert.throws(() => requireAction(delegate, { ...scope, sources: [{ ...ref, version: 4, text: source.quote }] }))
   assert.throws(() => requireAction(propose, { ...scope, sources: [{ ...ref, text: '周六可以访谈五人。' }] }))
 })
@@ -75,6 +80,9 @@ test('模拟流只在完整校验后交付一次动作和用量，重放不共�
     await assert.rejects(collect(stream), /invalid_action/)
   }
   assert.throws(() => fakeModel({ chunks, usage: { ...usage, simulatedMicroCny: -1 } }))
+  const extra = { ...usage, actualCharge: 300 }
+  assert.throws(() => fakeModel({ chunks, usage: extra }))
+  await assert.rejects(collect(model.generate({ ...request, scope: { ...scope, allowed: [] } }, signal)), /tool_denied/)
 })
 
 test('等待中可取消或超时，最后一个片段不代表可执行结果', async () => {

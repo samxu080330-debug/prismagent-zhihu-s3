@@ -1,0 +1,9 @@
+{
+  "name": "@prism/model",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./fake": "./src/fake/index.ts"
+  }
+}
