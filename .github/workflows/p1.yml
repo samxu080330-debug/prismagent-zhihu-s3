@@ -32,6 +32,7 @@ jobs:
           npm --prefix packages/eval test
           npm --prefix packages/eval run replay -- --ci
       - run: npm run build:p1
+      - run: npm run test:core
       - run: npm run db:p1
       - run: npm run migrate:p1
       - run: npm run test:p1

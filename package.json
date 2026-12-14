@@ -9,6 +9,7 @@
     "db:p1": "docker compose -f apps/compose.yaml up -d --wait",
     "migrate:p1": "node apps/api/src/migrate.ts",
     "dev:p1": "node apps/web/dev.ts",
+    "test:core": "node --test \"packages/agent-core/test/**/*.test.ts\"",
     "test:p1": "node apps/api/src/config.ts && node --test --test-concurrency=1 \"apps/api/test/**/*.test.ts\"",
     "test:p1:web": "node apps/api/src/config.ts && node --test \"apps/web/test/**/*.browser.ts\"",
     "build:p1": "tsc -p apps/tsconfig.json && npm --prefix apps/web run build",
@@ -29,6 +30,7 @@
     "test:selfhost": "node --test scripts/selfhost/test/*.test.mjs"
   },
   "devDependencies": {
+    "@prism/agent-core": "file:packages/agent-core",
     "@prism/api": "file:apps/api",
     "@prism/contracts": "file:packages/contracts",
     "@prism/db": "file:packages/db",
