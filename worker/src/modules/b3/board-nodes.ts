@@ -19,11 +19,12 @@ type Node = A3['nodes'][number]
 export function boardSpec(sql: SqlExecutor, matterId: string, taskId: string, runId: string, batch: 1 | 2,
   guard = emptyBoardSources(matterId), kv?: DurableObjectStorage['kv'], summaries?: ReadonlyMap<string, string>): RunSpec {
   const matter = sql.exec('SELECT topic,scenario FROM matter_state WHERE matter_id=?', matterId).one()
-  const messages = sql.exec(`SELECT m.message_id,m.text FROM message m WHERE m.matter_id=? AND m.role='user'
+  const messages = sql.exec(`SELECT m.message_id,m.text FROM message m WHERE m.matter_id=? AND m.topic_revision=${CURRENT_TOPIC} AND m.role='user'
     AND NOT EXISTS (SELECT 1 FROM evidence e WHERE e.matter_id=m.matter_id AND e.source_message_id=m.message_id)
     ORDER BY m.created_at DESC,m.message_id DESC LIMIT 20`, matterId).toArray().reverse()
   // A2 可分两批；A3 两批都看到整条链登记的全部材料。
-  const chain = sql.exec('SELECT chain_id FROM gen_task WHERE task_id=? AND matter_id=? AND chain_id IS NOT NULL', taskId, matterId).toArray()[0]
+  const chain = sql.exec(`SELECT chain_id FROM gen_task WHERE task_id=? AND matter_id=?
+    AND topic_revision=${CURRENT_TOPIC} AND chain_id IS NOT NULL`, taskId, matterId).toArray()[0]
   const evidence = chain ? chainMaterials(sql, matterId, String(chain.chain_id)) : []
   const relations = chain && batch === 2 ? sql.exec(`SELECT r.claim_node_id,r.evidence_id,r.relation FROM evidence_relation r
     JOIN strata_node n ON n.node_id=r.claim_node_id AND n.matter_id=r.matter_id
@@ -38,10 +39,10 @@ export function boardSpec(sql: SqlExecutor, matterId: string, taskId: string, ru
   const blocks = privateBoardBlocks(sql, guard) ?? []
   const allowedNodes = new Set(nodes.map(row => row.id))
   const reasons = nodes.filter(row => row.said === 'reason' || row.kind === 'cause').map(row => String(row.id))
-  const routes = projectRouteLedger(sql,matterId).filter(r=>r.origin!=='reference' && r.status!=='withdrawn')
+  const routes = projectRouteLedger(sql,matterId).filter(r=>!r.basedOnOldTopic && r.origin!=='reference' && r.status!=='withdrawn')
     .map(({id,label,status})=>({id,label,status}))
   const conditions = sql.exec(`SELECT condition_id AS id,label,value_a,value_b FROM lab_condition
-    WHERE matter_id=? AND status<>'withdrawn' AND reference_id IS NULL ORDER BY sort_order,condition_id`,matterId)
+    WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND status<>'withdrawn' AND reference_id IS NULL ORDER BY sort_order,condition_id`,matterId)
     .toArray().map(c=>({id:String(c.id),label:String(c.label),values:[String(c.value_a),String(c.value_b)]}))
   const task = batch === 1 ? '补齐第一批剖面节点。' : '结合已有节点和条件补齐第二批。'
   return {
@@ -66,12 +67,12 @@ function nodeCondition(sql: SqlExecutor, matterId: string, node: Node, spec: Run
   const { condition_id, label, values, effects } = node.depends_on_condition
   if (condition_id) {
     const existing = sql.exec(`SELECT 1 FROM lab_condition WHERE matter_id=? AND condition_id=?
-      AND status<>'withdrawn' AND reference_id IS NULL`,matterId,condition_id).toArray()
+      AND topic_revision=${CURRENT_TOPIC} AND status<>'withdrawn' AND reference_id IS NULL`,matterId,condition_id).toArray()
     return existing.length ? condition_id : undefined
   }
   const condition = boundedCondition(label,values)
   if (!condition) return
-  const existingRoutes = new Set(projectRouteLedger(sql,matterId).filter(r=>r.status!=='withdrawn' &&
+  const existingRoutes = new Set(projectRouteLedger(sql,matterId).filter(r=>!r.basedOnOldTopic && r.status!=='withdrawn' &&
     r.origin!=='reference' && spec.ids?.routes?.includes(r.id)).map(r=>r.id))
   const matrix = validEffects(effects,existingRoutes)
   if (!matrix.length) return
@@ -89,7 +90,7 @@ export function commitBoardNode(sql: SqlExecutor, matterId: string, taskId: stri
   const key = nodeTextKey(node.text)
   if (!key || Array.from(node.text).length > 2000 || Array.from(node.depends_on_condition.label).length > 200) return
   const existing = sql.exec(`SELECT node_id,COALESCE((SELECT r.label FROM matter_route r WHERE r.route_id=n.route_id),text) AS text,
-    original_text FROM strata_node n WHERE matter_id=?`, matterId).toArray()
+    original_text FROM strata_node n WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC}`, matterId).toArray()
   if (existing.some(row => nodeTextKey(String(row.text)) === key || nodeTextKey(String(row.original_text ?? '')) === key)) return
   const ordinal = nodeCount(sql, taskId)
   if (ordinal >= A3_BATCH[spec.batch ?? 1].max) return
