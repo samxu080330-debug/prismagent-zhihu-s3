@@ -7,6 +7,7 @@
 node_modules/
 /npm/
 web/dist/
+apps/web/dist/
 worker/dist/
 coverage/
 *.tsbuildinfo

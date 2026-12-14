@@ -6,6 +6,12 @@
   },
   "workspaces": ["web", "worker", "packages/shared"],
   "scripts": {
+    "db:p1": "docker compose -f apps/compose.yaml up -d --wait",
+    "migrate:p1": "node apps/api/src/migrate.ts",
+    "dev:p1": "node apps/web/dev.ts",
+    "test:p1": "node apps/api/src/config.ts && node --test --test-concurrency=1 \"apps/api/test/**/*.test.ts\"",
+    "test:p1:web": "node apps/api/src/config.ts && node --test \"apps/web/test/**/*.browser.ts\"",
+    "build:p1": "tsc -p apps/tsconfig.json && npm --prefix apps/web run build",
     "dev": "concurrently --kill-others --names api,web \"npm run dev:api\" \"npm run dev:web\"",
     "dev:api": "wrangler dev -c worker/wrangler.jsonc --port 8787 --persist-to .wrangler/state --var MODEL_MODE:fake --var ZHIHU_MODE:fake",
     "dev:web": "npm run dev -w web",
@@ -23,6 +29,10 @@
     "test:selfhost": "node --test scripts/selfhost/test/*.test.mjs"
   },
   "devDependencies": {
+    "@prism/api": "file:apps/api",
+    "@prism/contracts": "file:packages/contracts",
+    "@prism/db": "file:packages/db",
+    "@prism/web": "file:apps/web",
     "@types/node": "24.19.4",
     "concurrently": "10.0.7",
     "typescript": "7.0.2",

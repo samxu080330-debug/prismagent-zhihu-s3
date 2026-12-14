@@ -1,0 +1,14 @@
+{
+  "name": "@prism/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/start.ts",
+  "dependencies": {
+    "@prism/contracts": "0.1.0",
+    "@prism/db": "0.1.0"
+  },
+  "devDependencies": {
+    "kysely": "0.29.9"
+  }
+}
