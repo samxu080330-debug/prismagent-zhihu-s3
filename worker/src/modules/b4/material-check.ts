@@ -8,6 +8,7 @@ import { locateQuote } from '../../ai/validate'
 import { uuidv7 } from '../../lib/ids'
 import type { SqlExecutor } from '../../store/schema'
 import { appendMatterEvent } from '../b1/core/events'
+import { CURRENT_TOPIC } from '../b1/core/topic-revision'
 import { projectClues, projectGeneration } from '../b1/core/projection'
 
 /** 每次 A2 调用最多核对的材料数；剖面检索最多登记 `BOARD_MATERIALS` 条，分两批并行核对。 */
@@ -18,7 +19,14 @@ const HEADLINE_MAX = 20
 // 用户在本事项手动改写的原始主张仍属本人。AI 节点（含已改写的）可能源自历史授权。
 // A2 对照原始主张、当前倾向、已确认理由和其他可选方向；自身限制不是待证的主张，不参与对照。
 const ORIGINAL_CLAIM = "layer='claim' AND origin='user' AND reference_id IS NULL AND visibility='visible' AND status<>'irrelevant'"
-const A2_CLAIM = ORIGINAL_CLAIM + " AND COALESCE(said,'')<>'limit'"
+const A2_CLAIM = ORIGINAL_CLAIM + ` AND topic_revision=${CURRENT_TOPIC} AND COALESCE(said,'')<>'limit'`
+
+// 粘贴卡沿用源消息的决定范围。搜索卡没有用户消息，仍由本次检索和登记链约束。
+const CURRENT_PASTE = `(e.source_message_id IS NULL OR EXISTS (
+  SELECT 1 FROM message m WHERE m.matter_id=e.matter_id AND m.message_id=e.source_message_id AND m.topic_revision=${CURRENT_TOPIC}))`
+// 三处排队与实际登记使用同一范围，避免仅剩旧题卡片时反复生成空批次。
+export const UNASSIGNED_MATERIAL = `${CURRENT_PASTE}
+  AND NOT EXISTS (SELECT 1 FROM evidence_relation r WHERE r.evidence_id=e.evidence_id)`
 
 export function hasMaterialClaim(sql: SqlExecutor, matterId: string): boolean {
   return sql.exec(`SELECT 1 FROM strata_node WHERE matter_id=? AND ${A2_CLAIM} LIMIT 1`, matterId).toArray().length > 0
@@ -52,7 +60,7 @@ export function registerMaterialBatch(sql: SqlExecutor, matterId: string, taskId
   const claim = claimNodes(sql, matterId)[0]
   if (!claim) return 0
   const cards = sql.exec(`SELECT e.evidence_id FROM evidence e JOIN material_source s ON s.source_id=e.source_id AND s.matter_id=e.matter_id
-    WHERE e.matter_id=? AND NOT EXISTS (SELECT 1 FROM evidence_relation r WHERE r.evidence_id=e.evidence_id)
+    WHERE e.matter_id=? AND ${UNASSIGNED_MATERIAL}
     ${evidenceId ? 'AND e.evidence_id=?' : ''}
     ORDER BY (e.source_message_id IS NOT NULL) DESC,e.created_at DESC,e.evidence_id LIMIT ?`,
     matterId, ...(evidenceId ? [evidenceId] : []), MATERIALS_PER_CALL).toArray()
@@ -72,9 +80,8 @@ export function enqueueRemainingMaterials(sql: SqlExecutor, matterId: string, pr
   const queued = sql.exec(`INSERT INTO gen_task(task_id,user_id,matter_id,call_kind,purpose,trigger_request_id,status,
     max_attempts,deadline_at,created_at,updated_at)
     SELECT ?,user_id,matter_id,'A2','material_check',trigger_request_id,'pending',?,?,?,? FROM gen_task
-    WHERE task_id=? AND matter_id=? AND target_id IS NULL AND EXISTS(
-      SELECT 1 FROM evidence e WHERE e.matter_id=?
-      AND NOT EXISTS(SELECT 1 FROM evidence_relation r WHERE r.evidence_id=e.evidence_id)) RETURNING task_id`,
+    WHERE task_id=? AND matter_id=? AND topic_revision=${CURRENT_TOPIC} AND target_id IS NULL AND EXISTS(
+      SELECT 1 FROM evidence e WHERE e.matter_id=? AND ${UNASSIGNED_MATERIAL}) RETURNING task_id`,
     id,CALL_POLICY.A2.maxAttempts,now+CALL_POLICY.A2.timeoutMs,now,now,previous,matterId,matterId).toArray()
   if (queued.length) registerMaterialBatch(sql, matterId, id, now)
 }
@@ -132,15 +139,16 @@ export function materialBatch(sql: SqlExecutor, matterId: string, taskId: string
 
 export function chainMaterials(sql: SqlExecutor, matterId: string, chainId: string) {
   return registeredMaterials(sql, matterId,
-    "r.task_id IN (SELECT task_id FROM gen_task WHERE matter_id=e.matter_id AND chain_id=? AND chain_step='A2')", [chainId], BOARD_MATERIALS)
+    `r.task_id IN (SELECT task_id FROM gen_task WHERE matter_id=e.matter_id AND topic_revision=${CURRENT_TOPIC} AND chain_id=? AND chain_step='A2')`, [chainId], BOARD_MATERIALS)
 }
 
 function registeredMaterials(sql: SqlExecutor, matterId: string, scope: string, bindings: unknown[], limit: number) {
   return sql.exec(`SELECT e.evidence_id AS id,s.url,s.platform,e.card_status AS status,s.title,s.author,s.published_at,e.is_sample,e.source_message_id,
       COALESCE(e.user_text,e.quote_text,'') AS text
     FROM evidence e JOIN material_source s ON s.source_id=e.source_id AND s.matter_id=e.matter_id
-    WHERE e.matter_id=? AND EXISTS(SELECT 1 FROM evidence_relation r WHERE r.evidence_id=e.evidence_id
-      AND r.matter_id=e.matter_id AND ${scope})
+    WHERE e.matter_id=? AND ${CURRENT_PASTE} AND EXISTS(SELECT 1 FROM evidence_relation r
+      JOIN strata_node n ON n.node_id=r.claim_node_id AND n.matter_id=r.matter_id AND n.topic_revision=${CURRENT_TOPIC}
+      WHERE r.evidence_id=e.evidence_id AND r.matter_id=e.matter_id AND ${scope})
     ORDER BY e.created_at DESC,e.evidence_id LIMIT ?`, matterId, ...bindings, limit).toArray()
     .map(row => ({ id: String(row.id), platform: String(row.platform), status: String(row.status), text: String(row.text), url: String(row.url ?? ''),
       title: String(row.title ?? ''), author: String(row.author ?? ''), publishedAt: row.published_at == null ? null : Number(row.published_at),

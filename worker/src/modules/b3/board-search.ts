@@ -1,7 +1,8 @@
 import type { Env } from '../../env'
 import { guardedSearch } from '../../sources/search-quota'
 import { SEARCH_LIMITS } from '../../sources/zhihu'
-import { registerMaterialBatch, BOARD_MATERIALS, materialBatch } from '../b4/material-check'
+import { registerMaterialBatch, BOARD_MATERIALS, materialBatch, UNASSIGNED_MATERIAL } from '../b4/material-check'
+import { CURRENT_TOPIC } from '../b1/core/topic-revision'
 import { canonicalSource, publishMaterials, registerSearchItem, searchSummaryText } from '../b4/materials'
 import { appendMatterEvent } from '../b1/core/events'
 import { uuidv7 } from '../../lib/ids'
@@ -115,11 +116,11 @@ export class BoardSearch {
     this.state.storage.transactionSync(() => {
       const { kv, sql } = this.state.storage
       if (kv.get('purging') || kv.get('boardAwaitingMaterials') !== chainId) return
-      const task = sql.exec("SELECT task_id FROM gen_task WHERE matter_id=? AND chain_id=? AND chain_step='A2' AND status='pending'", matterId, chainId).toArray()[0]
+      const task = sql.exec(`SELECT task_id FROM gen_task WHERE matter_id=? AND chain_id=? AND topic_revision=${CURRENT_TOPIC}
+        AND chain_step='A2' AND status='pending'`, matterId, chainId).toArray()[0]
       if (!task) return
       const now = Date.now()
-      const carried = sql.exec(`SELECT e.evidence_id FROM evidence e WHERE e.matter_id=?
-        AND NOT EXISTS(SELECT 1 FROM evidence_relation r WHERE r.evidence_id=e.evidence_id)`, matterId).toArray()
+      const carried = sql.exec(`SELECT e.evidence_id FROM evidence e WHERE e.matter_id=? AND ${UNASSIGNED_MATERIAL}`, matterId).toArray()
       const seen = new Set(carried.map(row => String(row.evidence_id)))
       const sample = this.env.ZHIHU_MODE !== 'live'
       if (epoch === this.epoch) {
@@ -142,8 +143,7 @@ export class BoardSearch {
       registerMaterialBatch(sql, matterId, String(task.task_id), now)
       // The rest goes to a second A2 step of the same chain. Both run in parallel with A3_1;
       // A3_2 waits for every A2 step of the chain.
-      const rest = sql.exec(`SELECT 1 FROM evidence e WHERE e.matter_id=?
-        AND NOT EXISTS(SELECT 1 FROM evidence_relation r WHERE r.evidence_id=e.evidence_id) LIMIT 1`, matterId).toArray()
+      const rest = sql.exec(`SELECT 1 FROM evidence e WHERE e.matter_id=? AND ${UNASSIGNED_MATERIAL} LIMIT 1`, matterId).toArray()
       if (rest.length) {
         const second = uuidv7(now)
         sql.exec(`INSERT INTO gen_task(task_id,user_id,matter_id,call_kind,purpose,chain_id,chain_step,trigger_request_id,status,
