@@ -5,5 +5,8 @@
   "type": "module",
   "exports": {
     "./registry": "./src/registry/index.ts"
+  },
+  "dependencies": {
+    "@prism/contracts": "0.1.0"
   }
 }

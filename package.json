@@ -9,7 +9,7 @@
     "db:p1": "docker compose -f apps/compose.yaml up -d --wait",
     "migrate:p1": "node apps/api/src/migrate.ts",
     "dev:p1": "node apps/web/dev.ts",
-    "test:p1": "node apps/api/src/config.ts && node --test --test-concurrency=1 \"apps/api/test/**/*.test.ts\"",
+    "test:p1": "node apps/api/src/config.ts && node --test --test-concurrency=1 \"apps/api/test/**/*.test.ts\" && npm run test:p1:contracts",
     "test:p1:web": "node apps/api/src/config.ts && node --test \"apps/web/test/**/*.browser.ts\"",
     "build:p1": "tsc -p apps/tsconfig.json && npm --prefix apps/web run build",
     "dev": "concurrently --kill-others --names api,web \"npm run dev:api\" \"npm run dev:web\"",
@@ -25,17 +25,16 @@
     "build": "npm run build -w @prism/shared && npm run build -w web && npm run build -w worker",
     "deploy:preview": "node scripts/deploy/run.mjs --env preview",
     "deploy:prod": "node scripts/deploy/run.mjs --env production",
-    "test:p1:contracts": "node --test apps/api/test/actions.test.ts",
+    "test:p1:contracts": "node --test \"packages/contracts/test/**/*.test.ts\" \"packages/tools/test/**/*.test.ts\" \"packages/model/test/**/*.test.ts\"",
     "deploy:server": "node scripts/selfhost/deploy.mjs",
     "test:selfhost": "node --test scripts/selfhost/test/*.test.mjs"
-  },
-  "dependencies": {
-    "@earendil-works/pi-schema": "1.6.1"
   },
   "devDependencies": {
     "@prism/api": "file:apps/api",
     "@prism/contracts": "file:packages/contracts",
     "@prism/db": "file:packages/db",
+    "@prism/model": "file:packages/model",
+    "@prism/tools": "file:packages/tools",
     "@prism/web": "file:apps/web",
     "@types/node": "24.19.4",
     "concurrently": "10.0.7",

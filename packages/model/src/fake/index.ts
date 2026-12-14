@@ -1,70 +1,32 @@
 import { setTimeout as delay } from 'node:timers/promises'
-import type { Action } from '../../../contracts/src/actions/index.ts'
-import { requireAction, type Scope } from '../../../tools/src/registry/index.ts'
+import { createModel, type Frame, type Model, type ModelEvent } from '../index.ts'
 
-export interface Usage {
-  inputTokens: number
-  outputTokens: number
-  simulatedMicroCny: number
-}
-export type ModelEvent =
-  | { type: 'delta', text: string }
-  | { type: 'result', action: Action, usage: Usage }
-export interface GenerateRequest {
-  scope: Scope
-  timeoutMs: number
-}
-export interface Model {
-  generate(request: GenerateRequest, signal: AbortSignal): AsyncGenerator<ModelEvent, void>
+export type { Model, ModelEvent, ModelRequest, Usage } from '../index.ts'
+
+export interface Script {
+  events: readonly ModelEvent[]
+  intervalMs?: number
 }
 
-type Replay = { chunks: readonly string[], usage: Usage, intervalMs?: number }
-
-function valid(n: number) {
-  return Number.isSafeInteger(n) && n >= 0
-}
-
-export function fakeModel(replay: Replay): Model {
-  const { chunks, usage, intervalMs = 0 } = structuredClone(replay)
-  if (!Array.isArray(chunks) || !chunks.every(text => typeof text === 'string')
-    || !usage || Object.keys(usage).length !== 3
-    || ![usage.inputTokens, usage.outputTokens, usage.simulatedMicroCny].every(valid)
-    || !valid(intervalMs) || intervalMs > 2_147_483_647) throw new Error('invalid_replay')
-
-  return {
-    async *generate({ scope, timeoutMs }, signal) {
-      if (!valid(timeoutMs) || timeoutMs > 2_147_483_647) throw new Error('invalid_timeout')
-      const deadline = performance.now() + timeoutMs
-      const timedOut = new DOMException('model_timeout', 'TimeoutError')
-      function check() {
-        signal.throwIfAborted()
-        if (performance.now() >= deadline) throw timedOut
-      }
-
-      let content = ''
-      for (const [index, text] of chunks.entries()) {
-        check()
-        if (index && intervalMs) {
-          const remaining = deadline - performance.now()
-          try {
-            await delay(Math.min(intervalMs, Math.ceil(remaining)), undefined, { signal })
-          } catch (error) {
-            signal.throwIfAborted()
-            throw error
-          }
-          if (intervalMs >= remaining) throw timedOut
-        }
-        check()
-        content += text
-        yield { type: 'delta', text }
-      }
-
-      check()
-      let value: unknown
-      try { value = JSON.parse(content) } catch { throw new Error('invalid_action') }
-      const action = requireAction(value, scope)
-      check()
-      yield { type: 'result', action, usage: { ...usage } }
-    },
-  }
+export function fakeModel(script: readonly Script[]): Model {
+  const segments = structuredClone(script)
+  let cursor = 0
+  return createModel(async function* (_, signal) {
+    const segment = segments[cursor++]
+    if (!segment) throw new Error('script_exhausted')
+    const { events, intervalMs = 0 } = segment
+    if (!Array.isArray(events) || !Number.isSafeInteger(intervalMs) || intervalMs < 0 || intervalMs > 2_147_483_647) {
+      throw new Error('invalid_script')
+    }
+    for (const [sequence, event] of events.entries()) {
+      if (sequence && intervalMs) await delay(intervalMs, undefined, { signal })
+      const frame: Frame = { sequence }
+      if (event.type === 'usage') {
+        const { type: _, ...usage } = event
+        frame.usage = usage
+      } else if (event.type === 'done') frame.finish = event.stopReason
+      else frame.parts = [event]
+      yield frame
+    }
+  })
 }

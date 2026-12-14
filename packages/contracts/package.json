@@ -4,6 +4,11 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./health": "./src/health.ts"
+    "./health": "./src/health.ts",
+    "./actions": "./src/actions/index.ts",
+    "./actions/deepseek": "./src/actions/deepseek.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-schema": "1.6.1"
   }
 }

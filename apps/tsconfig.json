@@ -7,5 +7,5 @@
     "verbatimModuleSyntax": true,
     "jsx": "react-jsx"
   },
-  "include": ["api", "web", "../packages/contracts", "../packages/db"]
+  "include": ["api", "web", "../packages/contracts", "../packages/db", "../packages/model", "../packages/tools"]
 }
