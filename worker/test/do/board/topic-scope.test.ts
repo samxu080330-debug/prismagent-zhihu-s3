@@ -77,6 +77,24 @@ it('换题后两批 A3 只收新题原话、路线、条件和清单，保留已
   })
 }, 15_000)
 
+it('旧消息的时间戳即使靠后，也不能挤占当前题目的 20 条原话窗口', async () => {
+  const { f, old } = await switched()
+  await runInDurableObject(f.stub, (_, { storage: { sql } }) => {
+    const now = Date.now(), ids: string[] = []
+    for (let n = 1; n <= 21; n++) {
+      const id = uuidv7()
+      ids.push(id)
+      sql.exec(`INSERT INTO message(message_id,matter_id,role,kind,text,created_at,updated_at)
+        VALUES(?,?,'user','answer',?,?,?)`, id, f.id, '当前回答' + n, now + n, now + n)
+    }
+    sql.exec('UPDATE message SET created_at=? WHERE message_id=?', now + 22, old.source)
+    for (const batch of [1, 2] as const) {
+      const spec = boardSpec(sql, f.id, uuidv7(), uuidv7(), batch)
+      expect(spec.manifest.messages).toEqual(ids.slice(1))
+    }
+  })
+}, 15_000)
+
 it('旧题的理由不能压掉新理由，未核查的旧粘贴和旧主张不能借新链进入 A2、A3、A4', async () => {
   const { f, old } = await switched()
   await runInDurableObject(f.stub, (_, { storage: { sql } }) => {
