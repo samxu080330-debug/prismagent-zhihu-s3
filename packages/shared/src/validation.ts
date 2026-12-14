@@ -55,6 +55,7 @@ const reviewVariable = obj({ ...variableFields, draftId: id })
 const reviewPatch = obj({
   fields:opt(reviewFields), claim:opt(nullable(obj({topic:reviewText,fields:reviewFields}))),
   premises:opt(arr(note,{maxItems:100})), confirmedPremises:opt(nullable(str({maxLength:32000}))),
+  blindReviews:opt(map(obj({text:opt(reviewText),status:opt(oneOf(['已确认','已修改','不相关']))}))),
   comparisons:opt(map(reviewComparison)), hiddenCandidates:opt(reviewIds), metricIds:opt(reviewIds),
   metricDraft:opt(map(nullable(num()))), stagedVariables:opt(arr(reviewVariable,{maxItems:8})),
 })
@@ -94,6 +95,9 @@ const schemas = {
   answer: command('answer', { slot: opt(slot), question: text, text, skip: bool() }),
   retractAnswer: command('retractAnswer', { slot }),
   undoAnswer: command('undoAnswer', {}),
+  // 回到前面的题目改答：target 是当时的回答消息；其后已提交的回答保留。
+  reviseAnswer: command('reviseAnswer', { target: id, text, skip: opt(bool()) }),
+  rethink: command('rethink', {}),
   continueChat: command('continueChat', {}),
   askSlot: command('askSlot', { slot }),
   editClaim: command('editClaim', { text: nonEmptyText, changeType: oneOf(['wording', 'decision']) }),
@@ -102,6 +106,7 @@ const schemas = {
   carryToExplore: command('carryToExplore', {}),
   assist: union([
     command('assist',{ mode:oneOf(['fact','add','ask']),text:nonEmptyText,place:oneOf(['board','lab']),kind:opt(kind) }),
+    command('assist',{ mode:lit('ask'),place:lit('lab'),text:nonEmptyText,routeId:id }),
     command('assist',{ mode:lit('effects'),conditionId:id }),
   ]),
   resolvePendingChange: command('resolvePendingChange', { id, decision: oneOf(['confirm', 'keep']) }),
@@ -137,6 +142,7 @@ const schemas = {
     effect: oneOf(['favor', 'against', 'none']), note: opt(str({maxLength:LEDGER_EFFECT_NOTE_MAX})) }),
   labValue: command('labValue', { id, value: labValue }),
   labAdd: command('labAdd', { spec: labSpec }),
+  labEdit: command('labEdit', { id, label: ledgerLabel(100), unit: opt(str({maxLength:32})) }),
   labRemove: command('labRemove', { id }),
   labReset: command('labReset', {}),
   reason: union([

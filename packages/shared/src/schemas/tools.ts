@@ -85,7 +85,9 @@ export const A1_SCHEMA = obj({
   understanding_reason: str(),
   enough: bool(),
   route_candidates: arr(obj({ text: str() })),
-  condition_candidates: arr(obj({ label: str(), value_a: str(), value_b: str() })),
+  condition_candidates: arr(obj({ label: str(), value_a: str(), value_b: str(),
+    effects: arr(obj({ route_index: int(), value_index: int(), effect: stringEnum(['favor', 'against', 'none']), note: str() })),
+  })),
   search_queries: arr(str()),
   correction: obj({
     condition_id: str(),

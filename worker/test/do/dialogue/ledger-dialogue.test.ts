@@ -359,8 +359,8 @@ it('A1.chat strict 契约接受三种新操作，并拒绝缺少必传字段', (
   expect(validateA1Chat({ ...draft, ledger_ops: [incomplete] })).toMatchObject({ ok: false })
 })
 
-it('A1.chat.v7 把选项留在提交的问题里', () => {
-  expect(A1_CHAT_VERSION).toBe('A1.chat.v7')
+it('A1.chat.v8 把选项留在提交的问题里', () => {
+  expect(A1_CHAT_VERSION).toBe('A1.chat.v8')
   expect(A1_CHAT_INSTRUCTIONS.split('【输入与思考】')[1].split('【下一问】')[0])
     .toContain('思考时只分析用户的处境，选项直接写在提交的问题里，不用在思考里先列出来')
 })

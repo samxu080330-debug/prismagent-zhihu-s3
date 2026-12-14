@@ -1,14 +1,15 @@
 import type { createElement, ReactNode, useEffect, useState } from 'react'
 import type { ConditionEffect, LabEntry, LedgerRoute, TopicBasis } from '@prism/shared/domain/ledger'
-import type { OfflineCondition, OfflineReason } from '@prism/shared/domain/types'
+import type { OfflineCondition, OfflineReason, RuleMatter } from '@prism/shared/domain/types'
 import type { Command } from '../api/client'
-import type { ConditionSuggestions } from '../api/conditionView'
-import { elapsedSeconds, latestLine, listenForThinking, thinkingStore } from './thinkingStore'
+import { defaultLabConditionIds, routeConditionSuggestions, type ConditionSuggestions } from '../api/conditionView'
+import { elapsedSeconds, latestLine, listenForThinking, rethinkDue, thinkingStore } from './thinkingStore'
 
 type Runtime = { React: {useState:typeof useState;useEffect:typeof useEffect}; H:typeof createElement }
 type Run = (command:Command,revision?:number)=>Promise<unknown>
 type State = ConditionSuggestions & {
   id:string; seq:number; topicRevision?:number; topicBasis?:TopicBasis; routeLedger?:LedgerRoute[]; labEntry?:LabEntry
+  geoV2?:RuleMatter['geoV2']
   labCandidates?:{id:string;kind:string;text:string}[]; conditions:OfflineCondition[]; clues:{picked:boolean;condition?:string;status:string;id?:string;text?:string;said?:string;revision?:number}[]; reasons:OfflineReason[]
 }
 const button = { type:'button' as const, className:'v2-secondary' }
@@ -48,8 +49,8 @@ export function RouteLedger({React,H,matter,run,entry=false,finish}: Runtime & {
   }
   const [chosen,setChosen] = React.useState<string[]>(defaultRoutes)
   const [editing,edit] = React.useState<string>()
-  const [conditionIds,setConditionIds] = React.useState(()=>[...new Set([...matter.conditions.filter(c=>!('basedOnOldTopic' in c && c.basedOnOldTopic)).map(c=>c.id),
-    ...matter.clues.flatMap(c=>c.picked && !('basedOnOldTopic' in c && c.basedOnOldTopic) && c.status!=='不相关' && c.condition ? [c.condition] : [])])])
+  const {ids:conditionIds,overflow} = defaultLabConditionIds(matter)
+  const stagedCount = matter.geoV2?.annotations['decision-review']?.review?.stagedVariables?.length ?? 0
   const [label,setLabel] = React.useState('')
   const [busy,setBusy] = React.useState(false)
   const routes = (matter.routeLedger ?? []).filter(r=>r.status!=='withdrawn' && (!entry || !r.basedOnOldTopic))
@@ -102,26 +103,38 @@ export function RouteLedger({React,H,matter,run,entry=false,finish}: Runtime & {
       H('button',{type:'submit',className:'primary',disabled:busy},editing?'保存改名':'加入路线'),
       H('button',{...button,onClick:()=>edit(undefined)},'取消'))
       : H('button',{...button,onClick:()=>{edit('');setLabel('')}},'添加路线'),
-    entry && H('fieldset',{style:{marginBlock:'0.75rem'}},H('legend',null,'参与比较的条件'),
-      ...[...matter.conditions.filter(c=>!('basedOnOldTopic' in c && c.basedOnOldTopic)).map(c=>({id:c.id,text:c.label})),...(matter.labCandidates ?? []).filter(c=>c.kind==='condition' &&
-        !matter.conditions.some(active=>active.id===c.id))].map(c=>H('label',{key:c.id,style:{display:'block'}},
-        H('input',{type:'checkbox',checked:conditionIds.includes(c.id),disabled:!conditionIds.includes(c.id)&&conditionIds.length>=8,
-          onChange:()=>setConditionIds(previous=>previous.includes(c.id)?previous.filter(id=>id!==c.id):[...previous,c.id])}),c.text))),
+    entry && conditionIds.length+stagedCount>0 && H('p',null,`开始比较时会自动带入 ${conditionIds.length+stagedCount} 项变量。`,
+      overflow>0 ? `实验室最多容纳 8 项，其余 ${overflow} 项可在移除不需要的变量后带入。` : ''),
     entry && H('button',{type:'button',className:'primary',disabled:busy||chosen.length<2,onClick:confirm},'开始比较'))
 }
 
-export function ConditionLedger({React,H,matter,run}: Runtime & {matter:State;run:Run}) {
+export function ConditionLedger({React,H,matter,run,activeRoute}: Runtime & {matter:State;run:Run;activeRoute:string}) {
   const [editing,edit] = React.useState<{id:string;route:string;value:0|1;effect:ConditionEffect['effect'];note:string}>()
   const [editingCondition,editCondition] = React.useState<{id:string;label:string;values:[string,string];detail:string}>()
   const [busy,setBusy] = React.useState(false)
-  const suggestions = matter.conditionSuggestions ?? []
-  if (!matter.routeLedger || !suggestions.length && !matter.conditions.length) return null
+  const [openIds,setOpenIds] = React.useState<string[]>([])
+  const toggleOpen = (id:string)=>setOpenIds(previous=>previous.includes(id) ? previous.filter(item=>item!==id) : [...previous,id])
+  if (!matter.routeLedger) return null
   const routes = matter.routeLedger.filter(r=>r.status==='accepted' && r.inLab)
-  return H('section',{style:card,'aria-label':'条件和影响表'},H('h3',null,'条件与影响'),
-    ...[...suggestions,...matter.conditions].map(condition=>{
+    .sort((a,b)=>Number(b.id===activeRoute)-Number(a.id===activeRoute))
+  const suggestions = routeConditionSuggestions(matter,activeRoute)
+  const pending = (matter.conditionSuggestions ?? []).filter(condition =>
+    !condition.effects?.some(cell => routes.some(route => route.id===cell.route)))
+  function renderCondition(condition: OfflineCondition) {
+      const unlinked = pending.includes(condition)
       const candidate=condition.status==='candidate'
-      return H('details',{key:condition.id,style:{marginBlock:'0.75rem'},open:candidate || undefined},
-      H('summary',null,condition.label,'basedOnOldTopic' in condition && condition.basedOnOldTopic === true && ' · 基于旧题',candidate && ' · AI 建议'), condition.detail && H('p',null,condition.detail),
+      const open=openIds.includes(condition.id)
+      const bodyId='condition-body-'+condition.id
+      return H('div',{key:condition.id,className:'condition-group','data-candidate':candidate ? 'true' : 'false'},
+      H('button',{type:'button',className:'condition-head','aria-expanded':open,'aria-controls':bodyId,onClick:()=>toggleOpen(condition.id)},
+        H('span',{className:'condition-title'},condition.label,
+          'basedOnOldTopic' in condition && condition.basedOnOldTopic === true && H('small',{className:'condition-tag'},'基于旧题'),
+          candidate && H('small',{className:'condition-tag condition-tag-ai'},unlinked ? '待评估' : 'AI 建议')),
+        H('span',{className:'condition-toggle','aria-hidden':true},open ? '收起' : '展开',
+          H('svg',{viewBox:'0 0 16 16',width:12,height:12,fill:'none',stroke:'currentColor',strokeWidth:1.7,strokeLinecap:'round',strokeLinejoin:'round'},
+            H('path',{d:'M3.5 6 8 10.5 12.5 6'})))),
+      H('div',{id:bodyId,className:'condition-body',hidden:!open},
+      condition.detail && H('p',null,condition.detail),
       candidate && H('div',{style:wrap},H('span',null,condition.values.join(' / ')),
         H('button',{...button,onClick:()=>run({type:'condition',op:'accept',id:condition.id},condition.revision)},'确认并加入实验')),
       H('button',{...button,onClick:()=>editCondition({id:condition.id,label:condition.label,values:[...condition.values],detail:condition.detail ?? ''})},
@@ -139,8 +152,9 @@ export function ConditionLedger({React,H,matter,run}: Runtime & {matter:State;ru
           editCondition({...editingCondition,detail:e.target.value})})),
         H('button',{type:'submit',className:'primary'},candidate ? '保存并加入实验' : '保存条件'),
         H('button',{...button,onClick:()=>editCondition(undefined)},'取消')),
-      !candidate && routes.some(route=>[0,1].some(value=>!condition.effects?.some(cell=>cell.route===route.id && cell.value===value)))
-        && H('div',null,H('p',null,condition.effects?.length ? '部分路线的影响待补充。' : '还没有设定它对各条路的影响。'),
+      (!candidate || unlinked) && routes.some(route=>[0,1].some(value=>!condition.effects?.some(cell=>cell.route===route.id && cell.value===value)))
+        && H('div',null,H('p',null,unlinked ? '评估后，建议会出现在它影响的路线下。' :
+          condition.effects?.length ? '部分路线的影响待补充。' : '还没有设定它对各条路的影响。'),
         H('button',{...button,disabled:busy,onClick:async()=>{
           setBusy(true);try {await run({type:'assist',mode:'effects',conditionId:condition.id},condition.revision)} finally {setBusy(false)}
         }},'让 AI 补全')),
@@ -164,8 +178,13 @@ export function ConditionLedger({React,H,matter,run}: Runtime & {matter:State;ru
         ...Object.entries(effects).map(([value,text])=>H('option',{key:value,value},text)))),
         H('label',null,'理由 ',H('input',{value:editing.note,maxLength:40,onChange:(e:{target:HTMLInputElement})=>edit({...editing,note:e.target.value})})),
         H('button',{type:'submit',className:'primary'},'保存影响'),
-        H('button',{...button,onClick:()=>edit(undefined)},'取消')))
-    }))
+        H('button',{...button,onClick:()=>edit(undefined)},'取消'))))
+  }
+  const label = routes.find(route=>route.id===activeRoute)?.label
+  return H('section',{style:card,'aria-label':'条件和影响表'},H('h3',null,label ? label+' · 条件与影响' : '条件与影响'),
+    suggestions.length ? suggestions.map(renderCondition) : H('p',null,'这条路线暂无已关联的 AI 建议。'),
+    pending.length>0 && H('details',{className:'lab-unassessed-suggestions'},H('summary',null,'待评估的条件（'+pending.length+' 项）'),pending.map(renderCondition)),
+    matter.conditions.length>0 && H('div',null,H('h4',null,'已加入实验的条件'),matter.conditions.map(renderCondition)))
 }
 
 const thinkingIcon=(H:Runtime['H'])=>H('svg',{className:'prism-thinking-icon',viewBox:'0 0 16 16',width:14,height:14,'aria-hidden':true,
@@ -174,13 +193,18 @@ H('path',{d:'M8 1.6 9.6 6.4 14.4 8 9.6 9.6 8 14.4 6.4 9.6 1.6 8 6.4 6.4Z'}))
 
 if (typeof window!=='undefined') listenForThinking()
 
-/** 从本轮等待开始就使用同一行，收到思考后可展开查看。 */
-export function Thinking({React,H,matterId,messageId,finished,pending}: Runtime & {
+/** 从本轮等待开始就使用同一行，收到思考后可展开查看；等待超过门槛时在行内提供「重新思考」。 */
+export function Thinking({React,H,matterId,messageId,finished,pending,onRethink,rethinking}: Runtime & {
   matterId:string;messageId:string;finished?:boolean;pending?:boolean
+  onRethink?:()=>void;rethinking?:boolean
 }) {
   const [,render] = React.useState(0)
   const [open,setOpen] = React.useState(false)
-  const [now,setNow] = React.useState(()=>Date.now())
+  const [since] = React.useState(()=>Date.now())
+  const [now,setNow] = React.useState(since)
+  const canRethink = !!pending && !!onRethink
+  const [sawPending,setSawPending] = React.useState(!!pending)
+  if (pending && !sawPending) setSawPending(true)
   const entry = thinkingStore.get(matterId,messageId)
   const done = !pending && (!!finished || entry?.ms !== undefined)
   const id = 'prism-thinking-'+messageId
@@ -190,17 +214,17 @@ export function Thinking({React,H,matterId,messageId,finished,pending}: Runtime 
     return off
   },[])
   React.useEffect(()=>{
-    if (!entry || done) return
+    if (done || (!entry && !canRethink)) return
     setNow(Date.now())
     const timer = setInterval(()=>setNow(Date.now()),1000)
     return ()=>clearInterval(timer)
-  },[!!entry,done])
+  },[!!entry,done,canRethink])
   const shown = entry ? entry.text.slice(0,entry.shown) : ''
   React.useEffect(()=>{
     const body = open ? document.getElementById(id) : null
     if (body && body.dataset.stick!=='off') body.scrollTop = body.scrollHeight
   },[open,shown.length])
-  if (!pending && !entry?.text.trim()) return null
+  if (!entry && !sawPending) return null
   const canExpand = !!entry?.text.trim()
   const expanded = canExpand && open
   const seconds = entry && elapsedSeconds(entry,now,done)
@@ -212,7 +236,9 @@ export function Thinking({React,H,matterId,messageId,finished,pending}: Runtime 
         thinkingIcon(H),H('span',{className:'prism-thinking-label',role:'status'},done?'思考':'正在想'),
         line && H('span',{className:'prism-thinking-sep','aria-hidden':true},'·'),
         line && H('span',{className:'prism-thinking-line'},H('span',null,line))),
-      seconds !== undefined && H('small',{className:'prism-thinking-status'},seconds+' 秒')),
+      seconds !== undefined && H('small',{className:'prism-thinking-status'},seconds+' 秒'),
+      pending && !done && onRethink && rethinkDue(since,now) && H('button',{type:'button',className:'prism-thinking-rethink',
+        disabled:!!rethinking,onClick:onRethink},'重新思考')),
     expanded && H('div',{id,className:'prism-thinking-body',role:'region','aria-label':'思考内容',tabIndex:0,
       onScroll:(e:{currentTarget:HTMLElement})=>{
         const body = e.currentTarget
@@ -220,15 +246,14 @@ export function Thinking({React,H,matterId,messageId,finished,pending}: Runtime 
       }},shown.trimEnd()))
 }
 
-/** 用消息 ID 固定思考行，问题定稿后在它下面显示。 */
-export function withThinking({React,H,matterId,message,node,active}: Runtime & {
-  matterId:string;message:{id:string;kind:string;done?:boolean};node:ReactNode;active:boolean
+/** 用消息 ID 固定思考行，问题定稿后在它下面显示；rethink 交给等待中的那一行。 */
+export function withThinking({React,H,matterId,message,node,rethink}: Runtime & {
+  matterId:string;message:{id:string;kind:string;done?:boolean};node:ReactNode
+  rethink?:{onRethink:()=>void;rethinking?:boolean}
 }) {
-  const unfinished = message.done === false && (message.kind === 'question' || message.kind === 'limit')
-  if (unfinished && !active) return null
-  const pending = unfinished && active
+  const pending = message.done === false && (message.kind === 'question' || message.kind === 'limit')
   return H('div',{key:message.id,className:'prism-thinking-group'},
-    H(Thinking,{React,H,matterId,messageId:message.id,finished:message.done,pending}),pending ? null : node)
+    H(Thinking,{React,H,matterId,messageId:message.id,finished:message.done,pending,...(pending && rethink ? rethink : {})}),pending ? null : node)
 }
 
 export function LedgerReasonEdit({React,H,reason,run}:Runtime & {

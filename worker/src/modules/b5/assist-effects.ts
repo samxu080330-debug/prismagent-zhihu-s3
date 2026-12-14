@@ -6,6 +6,7 @@ import { uuidv7 } from '../../lib/ids'
 import type { SqlExecutor } from '../../store/schema'
 import { assertRevision, eventPatch, type CommandContext, type CommandResult } from '../b1/core/command'
 import { appendMatterEvent } from '../b1/core/events'
+import { currentTopicRevision } from '../b1/core/topic-revision'
 import { projectConditions, projectFacts, projectGeneration } from '../b1/core/projection'
 import { conditionById, validEffects, writeEffect } from './condition-ledger'
 import { projectRouteLedger } from './route-ledger'
@@ -14,8 +15,10 @@ export function queueEffects(context: CommandContext, kv: DurableObjectStorage['
   const {sql,userId,now,requestId,command,expectedRevision}=context,matterId=context.matterId!
   const row=conditionById(sql,matterId,command.conditionId)
   assertRevision(Number(row.revision),expectedRevision,'条件')
-  if (row.status==='withdrawn' || !row.in_lab || row.reference_id)
-    throw new ApiError(422,'RULE_VIOLATION','请选择本事项正在比较的条件。',{reason:'condition_status'})
+  const currentCandidate = row.status==='candidate' && Number(row.topic_revision)===currentTopicRevision(sql,matterId) &&
+    sql.exec('SELECT lab_ready FROM matter_state WHERE matter_id=?',matterId).one().lab_ready===1
+  if (row.status==='withdrawn' || (!row.in_lab && !currentCandidate) || row.reference_id)
+    throw new ApiError(422,'RULE_VIOLATION','请选择本事项的候选或实验条件。',{reason:'condition_status'})
   if (sql.exec(`SELECT 1 FROM gen_task WHERE matter_id=? AND target_id=? AND call_kind='A3' AND purpose='board_nodes'
     AND chain_id IS NULL AND status IN ('pending','running','uncertain')`,matterId,row.condition_id).toArray().length)
     throw new ApiError(422,'RULE_VIOLATION','AI 正在补全这项条件。',{reason:'effects_pending'})

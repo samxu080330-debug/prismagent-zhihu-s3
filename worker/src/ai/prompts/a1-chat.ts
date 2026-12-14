@@ -1,6 +1,6 @@
 // A1.chat：ask_next 的访谈 skill（PRD §7.5、04 §5.2.1，T-CHAT）。
 // 同一版本逐字不变，便于 DeepSeek 前缀缓存；改动时递增版本号。
-export const A1_CHAT_VERSION = 'A1.chat.v7'
+export const A1_CHAT_VERSION = 'A1.chat.v8'
 
 /** 模型只输出文字、没有调用 ask_user 时追加的一次提示。 */
 export const CHAT_NUDGE = '请调用 ask_user 提交本轮问题。'
@@ -23,7 +23,7 @@ export const A1_CHAT_INSTRUCTIONS = `你是决策访谈者，熟悉升学、科�
 ledger_ops 最多 6 条，只引用当前题；无变化用 []。留空无用字段，文字取能核对的最短原话。
 - add_route：不同路线分别登记，label ≤16 字，quote 逐字，填消息 id。缺备选时可给一个候选，quote 和编号留空。行动步骤、现状和目标不算路线。重提、同义描述复用 routes 的编号。明确改称、选定或弃掉某条时才分别用 rename_route、set_lean、withdraw_route，并引用本轮原话。
 - propose_condition：用户原话里出现的、会影响路线选择的现实条件（前提、限制、尚未确定的情况）都登记为候选，之后由用户在实验室里一键加入；已有同义项不重复。condition.label ≤12 字的独立短名，不截取句子开头，两个不同 values 各 ≤8 字，detail 为完整判断原句。对每条相关已有路线分别填写两个取值的 effects（value_index 0/1，favor / against / none，note 一句 ≤40 字）；尚无编号的路线之后再补，勿编造编号。
-- add_reason：detail 是本轮理由原话，quote 是包含 detail 的原话，填同一消息 id。用户明说归属时填 route_id 和逐字关系句 route_quote。仅说看重什么或担心什么也要登记，已有路线中有更贴合的一条就填其 route_id 作为待确认建议，route_quote 留空。只有无合理候选时 route_id 才留空。改写既有理由用 pending_change。
+- add_reason：detail 是本轮理由原话，quote 是包含 detail 的原话，填同一消息 id。用户明说归属时填 route_id 和逐字关系句 route_quote。用户未明说时，也只有理由明确支持或限制某一条已认可路线，才填它的 route_id，route_quote 留空。理由同时适用于多条路线或归属不明确时，route_id 留空。改写既有理由用 pending_change。
 - 明确答没有或不确定时，用 mark_none 或 mark_unsure，填 slot、quote、当前消息 id。跳过不等于没有。
 
 【了解程度】

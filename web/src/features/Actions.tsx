@@ -1,4 +1,5 @@
 import { uid } from '../domain/id'
+import { recordedLeaning } from '@prism/shared/domain/rules'
 import { useEffect, useRef, useState } from 'react'
 import type { Clue, Note } from '../domain/types'
 import { V2LabJudgment } from '../v2/labState'
@@ -7,6 +8,7 @@ import { I } from '../ui/art'
 import { Dialog } from '../ui/Dialog'
 import { FactEditor, kindClass } from './Board'
 import { AiMsg, UserMsg } from '../ui/Messages'
+import { ExplanationDetails } from '../ui/explanations'
 
 export function JudgmentPanel({ close }: { close: () => void }) {
   const { m, view, run, history, home } = useSession(),
@@ -14,23 +16,41 @@ export function JudgmentPanel({ close }: { close: () => void }) {
   const [reasons, setReasons] = useState<Note[]>(
     draft.reasons.length ? draft.reasons : [{ id: uid(), text: '' }],
   )
+  const [saving, setSaving] = useState(false)
+  const [saved, setSaved] = useState(false)
+  const [leanHint, setLeanHint] = useState('')
+  const stanceInput = useRef<HTMLInputElement>(null)
+  const redirect = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(redirect.current), [])
   return (
     <Dialog title="形成我的判断" close={close}>
       <p className="muted">{m!.topic}</p>
       <label>
         我的判断
         <input
+          ref={stanceInput}
           value={draft.stance}
-          onChange={(e) => update({ ...draft, stance: e.target.value })}
+          onChange={(e) => { update({ ...draft, stance: e.target.value }); setLeanHint('') }}
         />
       </label>
       <div className="choices inline">
         {['保持原倾向', '改变判断', '暂不判断'].map((t) => (
-          <button key={t} onClick={() => update({ ...draft, stance: t })}>
+          <button key={t} onClick={() => {
+            if (t !== '保持原倾向') {
+              update({ ...draft, stance: t })
+              setLeanHint('')
+              return
+            }
+            const lean = m && recordedLeaning(m)
+            update({ ...draft, stance: lean ?? recordedLeaning({known:{lean:draft.stance}}) ?? '' })
+            setLeanHint(lean ? '已填入你记录的原倾向，请确认或修改。' : '这次还没记录具体倾向，请在上方填写你原来更倾向的做法。')
+            stanceInput.current?.focus()
+          }}>
             {t}
           </button>
         ))}
       </div>
+      {leanHint && <p role="status" className="muted">{leanHint}</p>}
       <h3>我的理由</h3>
       {reasons.map((r, i) => (
         <div className="edit-row" key={r.id}>
@@ -98,23 +118,31 @@ export function JudgmentPanel({ close }: { close: () => void }) {
         <input value={draft.next} onChange={(e) => update({ ...draft, next: e.target.value })} />
       </label>
       <div className="actions footer-actions">
+        {saved && <p role="status" className="prism-saved-stamp">已保存</p>}
         <button
           className="primary"
+          disabled={saving || saved}
           onClick={async () => {
-            if (
-              await run({
+            setSaving(true)
+            try {
+              const result = await run({
                 type: 'save',
                 judgment: { ...draft, reasons: reasons.filter((n) => n.text.trim()) },
               })
-            ) {
-              close()
-              history('saved')
-            }
+              if (result) {
+                setSaved(true)
+                redirect.current = setTimeout(() => {
+                  close()
+                  history('saved')
+                }, 850)
+              }
+            } finally { setSaving(false) }
           }}
         >
           存入时间机器
         </button>
         <button
+          disabled={saving || saved}
           onClick={async () => {
             if (await run({ type: 'decline' })) {
               close()
@@ -211,6 +239,7 @@ export function Bubble({ close }: { close: () => void }) {
             <UserMsg key={e.id}>{e.text}</UserMsg>
           ) : (
             <AiMsg key={e.id} text={e.text} done={e.done} live={e === last}>
+              <ExplanationDetails matter={m} message={e} />
               {e.action === 'history' && (
                 <button
                   className="sm"

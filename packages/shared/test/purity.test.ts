@@ -33,7 +33,7 @@ describe('T02 共享包纯度', () => {
     const root = path.resolve(fileURLToPath(new URL('.', import.meta.url)), '../../..')
     const code = [
       "import('./packages/shared/src/index.ts').then((m) => {",
-      "  if (!m.CONTRACT_VERSION || m.COMMANDS_IMPLEMENTED.length !== 51) process.exit(2)",
+      "  if (!m.CONTRACT_VERSION || m.COMMANDS_IMPLEMENTED.length !== 54) process.exit(2)",
       "  if (typeof m.A1_SCHEMA !== 'object') process.exit(3)",
       "  if ('scripts' in m || 'V2ProfileChecklist' in m) process.exit(4)",
       "  console.log('node-import-ok')",

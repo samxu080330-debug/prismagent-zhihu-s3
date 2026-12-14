@@ -132,7 +132,7 @@ const SAMPLE = {
     understanding: 0,
     understanding_reason: '还需了解处境。', enough: false,
     route_candidates: [{ text: '' }],
-    condition_candidates: [{ label: '', value_a: '', value_b: '' }],
+    condition_candidates: [{ label: '', value_a: '', value_b: '', effects: [] }],
     search_queries: [''],
     correction: { condition_id: '', value: 0, quote: '' },
     pending_change: { from_reason_id: '', to_text: '', quote: '' },
@@ -395,7 +395,8 @@ const SPEC: Record<ToolKind, JsonObject> = {
           "required": [
             "label",
             "value_a",
-            "value_b"
+            "value_b",
+            "effects"
           ],
           "properties": {
             "label": {
@@ -406,6 +407,20 @@ const SPEC: Record<ToolKind, JsonObject> = {
             },
             "value_b": {
               "type": "string"
+            },
+            "effects": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["route_index", "value_index", "effect", "note"],
+                "properties": {
+                  "route_index": {"type": "integer"},
+                  "value_index": {"type": "integer"},
+                  "effect": {"type": "string", "enum": ["favor", "against", "none"]},
+                  "note": {"type": "string"}
+                }
+              }
             }
           }
         }

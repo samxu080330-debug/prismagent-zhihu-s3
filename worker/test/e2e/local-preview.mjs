@@ -13,7 +13,7 @@ const routes = JSON.parse(readFileSync('pages/dist/_routes.json', 'utf8'))
 assert.deepEqual(routes, { version: 1, include: ['/api/*'], exclude: [] })
 assert.deepEqual(preview.vars, { PREVIEW_PITR: '1', PREVIEW_TEST_INVITES: '1', MODEL_MODE: 'live', ZHIHU_MODE: 'live', DAILY_BUDGET_CNY: '30' })
 
-export function startLocalPreview(modelMode, rejectOutbound, { workerDir = resolve('worker/dist'), modeProbe = false, competition = false, https = false } = {}) {
+export function startLocalPreview(modelMode, rejectOutbound, { workerDir = resolve('worker/dist'), modeProbe = false, competition = false, https = false, extraBindings = {} } = {}) {
   const modules = [{ type: 'ESModule', path: resolve(workerDir, 'index.js') },
     ...readdirSync(workerDir).filter(name => name.endsWith('.sql')).map(name => ({ type: 'Text', path: resolve(workerDir, name) }))]
   const probePath = '/.well-known/prism-e2e'
@@ -39,7 +39,7 @@ export function startLocalPreview(modelMode, rejectOutbound, { workerDir = resol
       modulesRoot: workerDir, modules, routes: modeProbe ? ['127.0.0.1' + probePath + '*'] : [],
       bindings: { ...preview.vars, ...(competition ? {MODEL_CREDENTIAL_KEY:randomBytes(32).toString('base64')} : {}), MODEL_MODE: modelMode, ZHIHU_MODE: modelMode,
         ZHIHU_ACCESS_SECRET: 'unused-local-placeholder', DEEPSEEK_API_KEY: 'unused-local-placeholder',
-        SESSION_HMAC_KEY: 'local-test-session', ADMIN_TOKEN: 'local-test-admin' },
+        SESSION_HMAC_KEY: 'local-test-session', ADMIN_TOKEN: 'local-test-admin', ...extraBindings },
       durableObjects: Object.fromEntries(preview.durable_objects.bindings.map(b => [b.name, { className: b.class_name, useSQLite: true }])),
       outboundService: rejectOutbound },
   ] }))

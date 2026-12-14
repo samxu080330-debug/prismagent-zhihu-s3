@@ -5,6 +5,8 @@ import type {
 import type { ConditionEffect } from '@prism/shared/domain/ledger'
 import type { RuleMatter } from '@prism/shared/domain/types'
 import type {
+  ChangeExplanation,
+  ChangeExplanationAction,
   Clue,
   Condition,
   Judgment,
@@ -51,6 +53,7 @@ export type Command =
   | { type:'assist'; mode:'effects'; conditionId:string }
   | { type: 'labValue'; id: string; value: LabValue }
   | { type: 'labAdd'; spec: LabVariableSpec }
+  | { type: 'labEdit'; id: string; label: string; unit?: string }
   | { type: 'labRemove'; id: string }
   | { type: 'labReset' }
   | { type: 'labSaveScenario'; name: string; base?: string }
@@ -59,6 +62,10 @@ export type Command =
   | { type: 'answer'; slot?: Slot; question: string; text: string; skip: boolean }
   | { type: 'retractAnswer'; slot: Slot }
   | { type: 'undoAnswer' }
+  /** 回到前面的题目改答：target 是当时的回答消息；其后已提交的回答保留。 */
+  | { type: 'reviseAnswer'; target: string; text: string; skip?: boolean }
+  /** 当前一轮长时间没有输出时，作废卡住的提问任务并按原上下文重新请求。 */
+  | { type: 'rethink' }
   | { type: 'continueChat' }
   | { type: 'board' }
   | { type: 'carryToExplore' }
@@ -70,6 +77,7 @@ export type Command =
       place: 'board' | 'lab'
       kind?: Clue['kind']
     }
+  | { type: 'assist'; mode: 'ask'; place: 'lab'; text: string; routeId: string }
   /** 清空本机全部演示数据（W7） */
   | { type: 'reset' }
   /** “待补充”节点：回到对话直接问这一项（C3 第 7 条） */
@@ -154,10 +162,8 @@ export interface PrismClient<V extends ClientView = View, E extends ClientMatter
   openWorkspace?(onRetry?: (attempt: number) => void, signal?: AbortSignal): Promise<V>
   execute(command: Command, matterId: string | null, expectedRevision?: number): Promise<Reply<V['state']>>
   watch(matterId: string, since: number | undefined, signal: AbortSignal, onConnection?: (state: MatterConnection) => void): AsyncIterable<E>
-  explainChanges(
-    version: string,
-    target: string,
-    authorized: boolean,
-    matterId: string | null,
-  ): Promise<Note[]>
+  changeExplanation(
+    version: string, target: string, matterId: string | null,
+    signature: string, action: ChangeExplanationAction,
+  ): Promise<ChangeExplanation>
 }

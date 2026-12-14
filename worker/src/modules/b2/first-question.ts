@@ -1,6 +1,6 @@
 import { CURRENT_TOPIC, currentTopicRevision } from '../b1/core/topic-revision'
 import { LEDGER_ROUTE_LABEL_MAX } from '@prism/shared/domain/ledger'
-import { boundedCondition, putCondition, trimLedgerText } from '../b5/condition-ledger'
+import { boundedCondition, putCondition, trimLedgerText, validEffects } from '../b5/condition-ledger'
 import { applyLedgerOps } from './ledger-ops'
 import { projectRouteLedger, putRoute } from '../b5/route-ledger'
 import type { Slot } from '@prism/shared/domain/types'
@@ -47,11 +47,20 @@ export function chatTranscript(sql: SqlExecutor, matterId: string, target: strin
   })
 }
 
+/** 改答挂在历史回答上，仍需保留这一问排队前已提交的后续回答。 */
+function questionTranscript(sql: SqlExecutor, matterId: string, target: string, sourceId?: string) {
+  if (!sourceId) return chatTranscript(sql, matterId, target)
+  const latest = sql.exec(`SELECT message_id FROM message WHERE matter_id=? AND role='user'
+    AND kind IN ('answer','skip') AND via IS NULL AND rowid < (SELECT rowid FROM message WHERE message_id=?)
+    ORDER BY rowid DESC LIMIT 1`, matterId, target).toArray()[0]
+  return chatTranscript(sql, matterId, target, latest ? String(latest.message_id) : sourceId)
+}
+
 function chatSpec(sql: SqlExecutor, matterId: string, runId: string, target: string): RunSpec {
   const state = sql.exec('SELECT topic,scenario,understanding,turn_allowance FROM matter_state WHERE matter_id=?', matterId).one()
   const targetRow = sql.exec('SELECT reply_to_message_id,slot FROM message WHERE matter_id=? AND message_id=?', matterId, target).toArray()[0]
   const sourceId = targetRow?.reply_to_message_id ? String(targetRow.reply_to_message_id) : undefined
-  const transcript = chatTranscript(sql, matterId, target, sourceId)
+  const transcript = questionTranscript(sql, matterId, target, sourceId)
   const currentMessages = transcript.filter(entry => entry.role === 'user' && !entry.basedOnOldTopic)
   const said = currentMessages.map(entry => entry.id!)
   const selected = sql.exec('SELECT profile_id,text,slot,category FROM profile_snapshot WHERE matter_id=? ORDER BY selected_at,profile_id', matterId).toArray()
@@ -173,7 +182,7 @@ function finishChat(sql: SqlExecutor, matterId: string, taskId: string, target: 
       .toArray().map(row => [String(row.slot), row]))
     const now = Date.now()
     const sourceId = source ? String(source.message_id) : undefined
-    const said = new Map(chatTranscript(sql,matterId,target,sourceId)
+    const said = new Map(questionTranscript(sql,matterId,target,sourceId)
       .filter(entry=>entry.role==='user' && entry.id && !entry.skip && !entry.basedOnOldTopic).map(entry=>[entry.id!,entry.text]))
     const ops = (output.ledger_ops ?? []).filter(op => op.op !== 'add_reason' ||
       reasonOpen && (output.utterance_kind === 'answer' || firstReason && output.utterance_kind === 'preference_change'))
@@ -270,17 +279,28 @@ function finishFixed(sql: SqlExecutor, matterId: string, taskId: string, target:
     if (output && (guard?.topicBasisRevision ?? guard?.topicRevision)===currentTopicRevision(sql,matterId)) {
       const source=sql.exec(`SELECT message_id,text FROM message WHERE matter_id=? AND role='user' AND slot='topic'
         AND topic_revision=${CURRENT_TOPIC} ORDER BY rowid DESC LIMIT 1`,matterId).toArray()[0]
-      const routes=projectRouteLedger(sql,matterId)
-      for (const proposal of output.route_candidates) {
+      const routes=new Map(projectRouteLedger(sql,matterId).filter(route=>route.status!=='withdrawn'&&!route.basedOnOldTopic)
+        .map(route=>[route.label,route.id]))
+      const routeIds=output.route_candidates.map(proposal=>{
         const label=trimLedgerText(proposal.text,LEDGER_ROUTE_LABEL_MAX)
-        if (!label || routes.some(r=>r.label===label)) continue
+        if (!label) return undefined
+        const existing=routes.get(label)
+        if (existing) return existing
         const quote=String(source?.text ?? '').includes(proposal.text.trim()) ? proposal.text.trim() : ''
-        putRoute(sql,matterId,now,{label,detail:proposal.text,quote,sourceMessageId:quote ? String(source.message_id) : undefined,
+        const id=putRoute(sql,matterId,now,{label,detail:proposal.text,quote,sourceMessageId:quote ? String(source.message_id) : undefined,
           status:quote ? 'accepted' : 'candidate',origin:quote ? 'user' : 'ai'})
-      }
+        routes.set(label,id)
+        return id
+      })
+      const allowed=new Set(routes.values())
       for (const proposal of output.condition_candidates) {
         const fields=boundedCondition(proposal.label,[proposal.value_a,proposal.value_b])
-        if (fields) putCondition(sql,matterId,now,{...fields,detail:proposal.label,status:'candidate',origin:'ai',effects:[]})
+        if (!fields) continue
+        const effects=validEffects((proposal.effects ?? []).flatMap(({route_index,...effect})=>{
+          const route_id=routeIds[route_index]
+          return route_id ? [{...effect,route_id}] : []
+        }),allowed)
+        putCondition(sql,matterId,now,{...fields,detail:proposal.label,status:'candidate',origin:'ai',effects})
       }
     }
     const {routeLedger,labEntry,conditions}=projectLabInputs(sql,matterId)

@@ -362,6 +362,135 @@ export function V2LabPlans(matter: any,scenario: any,variables: any,values: any)
   });
 }
 
+export function labExplanationKey(plan: PlanReview) {
+  return JSON.stringify([plan.route.text, plan.feasibility, plan.signature])
+}
+
+// Keep the review record in the existing per-clue annotations so older API deployments can save it.
+const BLIND_CHECK_PREFIX = '@prism:blind-check:v1:'
+export const blindVerificationLimit = 450
+
+export function readBlindVerification(notes: readonly string[] = []) {
+  const marker = [...notes].reverse().find(note => note.startsWith(BLIND_CHECK_PREFIX))
+  const [status, ...lines] = marker?.slice(BLIND_CHECK_PREFIX.length).split('\n') ?? []
+  const text = lines.join('\n').trim()
+  return {
+    status: status === 'irrelevant' ? '不相关' as const : status === 'checked' && text ? '已核对' as const : '待核对' as const,
+    text,
+    notes: notes.filter(note => !note.startsWith(BLIND_CHECK_PREFIX)),
+  }
+}
+
+export function writeBlindVerification(notes: readonly string[], status: '已核对' | '不相关', text: string) {
+  const previous = readBlindVerification(notes)
+  const value = text.trim()
+  if (status === '已核对' && !value) throw Error('请先填写核实内容。')
+  if (value.length > blindVerificationLimit) throw Error('核实内容最多 450 字。')
+  if (previous.notes.length >= 20) throw Error('这条盲区的补充记录已满，暂时无法保存。')
+  return [...previous.notes, BLIND_CHECK_PREFIX + (status === '不相关' ? 'irrelevant' : 'checked') + '\n' + value]
+}
+
+export const blindReviewKey = (text: string) => text.normalize('NFKC').replace(/[\p{P}\s]/gu, '').toLowerCase()
+
+/** Follow the board's recorded basis links instead of assigning a blind spot by topic keywords. */
+export function labRouteContext(matter: Pick<Matter, 'topic' | 'clues' | 'reasons' | 'conditions' | 'geoV2'>, plan: PlanReview) {
+  const annotations = matter.geoV2?.annotations ?? {}
+  const review = annotations['decision-review']?.review
+  const reviewed = review?.claim?.topic === matter.topic ? review : undefined
+  const confirmed = reviewed && reviewed.confirmedPremises === JSON.stringify(reviewed.premises ?? [])
+    ? reviewed.premises ?? [] : []
+  const premiseTexts = new Map(confirmed.map(premise => [premise.id, premise.text]))
+  const nodes = (matter.clues ?? []).filter(clue => clue.status !== '不相关' && !clue.basedOnOldTopic &&
+    !clue.missingSlot && !clue.id.startsWith('missing-'))
+  const byId = new Map(nodes.map(clue => [clue.id, clue]))
+  const routeReasons = matter.reasons.filter(reason => reason.route === plan.route.id && !reason.basedOnOldTopic)
+  const reasonTexts = new Set(routeReasons.map(reason => reason.text))
+  const reasonIds = new Set([...plan.reasons.map(reason => reason.id), ...routeReasons.map(reason => reason.id)])
+  const conditionIds = new Set(routeReasons.flatMap(reason => reason.links.map(link => link.condition)))
+  for (const condition of matter.conditions) {
+    if (reasonIds.has(condition.id) || condition.effects?.some(effect => effect.route === plan.route.id && effect.effect !== 'none')) {
+      conditionIds.add(condition.id)
+    }
+  }
+  function connection(clue: Clue) {
+    const seen = new Set<string>()
+    const pending = [clue.id]
+    const bases: Clue[] = []
+    let route = false, otherRoute = false, shared = false
+    for (let index = 0; index < pending.length; index++) {
+      const id = pending[index]
+      if (seen.has(id)) continue
+      seen.add(id)
+      const node = byId.get(id)
+      if (id === plan.route.id || reasonIds.has(id) || conditionIds.has(id)) route = true
+      if (premiseTexts.has(id)) shared = true
+      if (!node) continue
+      if (node.routeId && node.routeId !== plan.route.id) { otherRoute = true; continue }
+      if (node.routeId === plan.route.id || node.condition && conditionIds.has(node.condition) || reasonTexts.has(node.text)) route = true
+      if (node.text === matter.topic || node.layer === 'claim' && node.kind !== '可选方向') shared = true
+      if (node.id !== clue.id) bases.push(node)
+      pending.push(...node.links)
+    }
+    return { route, shared:shared && !otherRoute, bases }
+  }
+  const assumptions = nodes.filter(clue => clue.layer === 'assumption' && connection(clue).route)
+    .map(clue => ({id:clue.id,text:premiseTexts.get(clue.id) ?? clue.text}))
+  const premises = [...new Map([...confirmed, ...assumptions].map(clue => [clue.id,clue])).values()]
+  const blindReviews = new Map<string, ReturnType<typeof readBlindVerification>>()
+  for (const clue of nodes) {
+    if (clue.kind !== '可能没想到' || clue.layer && clue.layer !== 'blindspot') continue
+    const key = blindReviewKey(clue.originalText || clue.text)
+    const record = readBlindVerification(annotations['3:'+clue.id]?.notes)
+    const existing = blindReviews.get(key)
+    if (review?.blindReviews?.[clue.id]?.status === '不相关') blindReviews.set(key,{...record,status:'不相关'})
+    else if (record.status === '不相关' || existing?.status !== '不相关' && record.status === '已核对') blindReviews.set(key,record)
+  }
+  const blindSpots = nodes.flatMap(clue => {
+    if (clue.kind !== '可能没想到' || clue.layer && clue.layer !== 'blindspot') return []
+    const edit = review?.blindReviews?.[clue.id]
+    const verification = blindReviews.get(blindReviewKey(clue.originalText || clue.text))
+    if (verification?.status === '不相关') return []
+    const text = (clue.status === '已改' ? clue.text : edit?.text?.trim() || clue.text).trim()
+    if (!text || /尚未说清|没(?:有)?说清|尚未说明|未交代|未提供/u.test(text)) return []
+    const path = connection(clue)
+    if (!path.route && !path.shared) return []
+    const basis = path.bases.find(node => premiseTexts.has(node.id) || node.layer === 'assumption') ??
+      path.bases.find(node => node.kind !== '可选方向')
+    const experimentIds = [...new Set([clue, ...path.bases].flatMap(node => [
+      ...(reasonIds.has(node.id) || conditionIds.has(node.id) ? [node.id] : []),
+      ...(node.condition && conditionIds.has(node.condition) ? [node.condition] : []),
+    ]))]
+    return [{...clue,text,scope:path.route ? 'route' as const : 'shared' as const,
+      premise:basis && (premiseTexts.get(basis.id) ?? basis.text),
+      experimentIds,
+      verification:verification?.text || undefined,
+      notes:readBlindVerification(annotations['3:'+clue.id]?.notes).notes}]
+  })
+  return { premises, routeReasons, blindSpots:[...new Map(blindSpots.map(clue => [clue.text,clue])).values()] }
+}
+
+export function labVerificationNotes(matter: Parameters<typeof labRouteContext>[0], plans: PlanReview[]): Note[] {
+  const notes = new Map<string, Note>()
+  for (const plan of plans) {
+    for (const clue of labRouteContext(matter,plan).blindSpots) {
+      if (!clue.verification) continue
+      const id = 'blind-check-' + clue.id
+      notes.set(id, {id, text:'核实记录 · ' + clue.text.slice(0,180) + '：' + clue.verification})
+    }
+  }
+  return [...notes.values()]
+}
+
+export function labExplanationFallback(plan?: PlanReview) {
+  return {
+    basis: plan?.conditions.length ? plan.conditions.join('；') : '当前实验条件和关联理由。',
+    cannotJudge: plan?.uncertain[0]?.text || '这些条件能否在实际执行中成立。',
+    howToVerify: plan?.verification[0] || '向相关人员确认仍未核实的条件。',
+    citedIds: [],
+    fallback: true as const,
+  }
+}
+
 export function V2LabScenarioName(existing: any) {
   let index=existing.length+1;
   while (existing.some((item: any)=>item.name==="情景 "+index)) index++;
@@ -509,6 +638,20 @@ export function V2LabPersist(state: any,matter: OfflineMatter | undefined,comman
       settings.baseline[variable.id]=settings.values[variable.id];
       return "变量已添加";
     }
+    case "labEdit": {
+      const variable=settings.custom.find(item=>item.id===command.id);
+      if (!variable) throw Error("找不到该自定义变量。");
+      const label=command.label.trim();
+      const unit=command.unit?.trim();
+      if (!label || [...label].length>100 || label.includes("\0") ||
+          variables.some((item: any)=>item.id!==variable.id&&item.label===label))
+        throw Error("请填写不超过 100 字且尚未使用的变量名。");
+      if (unit!==undefined && (variable.kind!=="number" || [...unit].length>32 || unit.includes("\0")))
+        throw Error("数值变量的单位须为 32 字以内。");
+      variable.label=label;
+      if (unit!==undefined) variable.unit=unit;
+      return "变量已更新";
+    }
     case "labRemove": {
       if (!settings.custom.some((variable: any)=>variable.id===command.id)) return;
       settings.custom=settings.custom.filter((variable: any)=>variable.id!==command.id);
@@ -537,14 +680,16 @@ export function V2LabPersist(state: any,matter: OfflineMatter | undefined,comman
 
 export function V2LabJudgment(matter: any,scenario: any) {
   const judgment=C(matter,scenario);
-  if (!matter.labReady || !matter.labV2?.custom.length) return judgment;
+  if (!matter.labReady) return judgment;
   const variables=V2LabVariables(matter,scenario);
   const values=V2LabValues(matter,variables);
-  for (const plan of V2LabPlans(matter,scenario,variables,values)) {
+  const plans=V2LabPlans(matter,scenario,variables,values);
+  for (const plan of plans) {
     for (const reason of plan.reasons.filter((item: any)=>item.basis==="用户设定")) {
       judgment.reasons.push({id:plan.route.id+"/"+reason.id,text:plan.route.text+" · "+reason.text+"（"+V2LabStateLabels[reason.state]+"，用户设定）"});
     }
   }
+  judgment.reasons.push(...labVerificationNotes(matter,plans));
   return judgment;
 }
 

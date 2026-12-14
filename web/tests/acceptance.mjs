@@ -98,7 +98,7 @@ async function verify(width, scenario) {
     await click('＋ ' + scenario.condition)
     await click('＋ ' + scenario.condition2)
     await click('开始比较')
-    await btn('调整条件').waitFor()
+    await btn('检验这条路的条件').waitFor()
   }
   try {
     await page.goto(origin)
@@ -118,14 +118,17 @@ async function verify(width, scenario) {
     await page.getByText('在可控条件下，检查每条路的理由是否成立').waitFor() // V15
     await page.getByText(/当前有利|当前不利|部分条件待核实|暂无法判断/).first().waitFor() // V1：理由逐条标状态
     await snap('01-lab')
-    assert.equal(await page.locator('.v2-lab-controls').count(), 0)
+    await page.getByRole('region', { name: '当前情景分析', exact: true }).waitFor()
+    const inlineControls = page.getByRole('region', { name: '变量控制台', exact: true })
+    await inlineControls.getByRole('button', { name: '添加变量', exact: true }).waitFor()
+    assert.equal(await page.getByRole('dialog').count(), 0)
     await page.locator('.lab-route-index button').nth(1).click()
     await click('查看依据')
     await dialog('路径依据').getByRole('heading', {name:'理由与条件'}).waitFor()
     await page.keyboard.press('Escape')
     assert.equal(await page.getByRole('button',{name:'查看依据'}).evaluate(el=>el===document.activeElement), true)
     await page.locator('.lab-route-index button').first().click()
-    await click('调整条件')
+    await click('检验这条路的条件')
     // V9：周数由程序计算
     const more = page.getByRole('button', { name: /^更多变量/ })
     if (await more.count()) await more.first().click()
@@ -140,19 +143,19 @@ async function verify(width, scenario) {
     await click('关闭', dialog('调整条件'))
     await page.locator('.lab-reading-result').getByText(scenario.weeksResult).waitFor()
     await click('查看情景对比')
-    await dialog('查看情景对比').getByRole('button', {name:'情景对照', pressed:true}).waitFor()
-    await click('存入时间机器', dialog('查看情景对比'))
+    await dialog('方案与情景对照').getByRole('button', {name:'比较方案', pressed:true}).waitFor()
+    await click('存入时间机器', dialog('方案与情景对照'))
     await dialog('存入认知时间机器').getByRole('textbox').fill('验收情景')
     await click('确认存入时间机器')
     await page.getByText('实验情景已存入认知时间机器').first().waitFor()
 
-    await click('关闭', dialog('查看情景对比'))
+    await click('关闭', dialog('方案与情景对照'))
 
     // 路径二：勘探助手——事实更正与撤销、问答入事项（C3 第 4 条）
     await click('打开勘探助手')
     await click('确认：' + scenario.negative)
     await click('关闭', dialog('勘探助手'))
-    await click('调整条件')
+    await click('检验这条路的条件')
     await dialog('调整条件').getByText('已核实', {exact:true}).first().waitFor()
     await click('关闭', dialog('调整条件'))
     await click('打开勘探助手')

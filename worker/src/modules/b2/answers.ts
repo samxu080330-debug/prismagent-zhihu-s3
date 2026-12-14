@@ -83,6 +83,96 @@ export function recordAnswer(context: CommandContext): CommandResult {
   ] }
 }
 
+/**
+ * 回到前面的题目重新作答（C7）：按消息编号定位当时的回答，原位改写文字，
+ * 其后已提交的回答与提问保留；之后尚未输出的提问占位作废，并按原问题重新排队一次 A1.chat。
+ * 派生内容（登记的路、理由、条件）不自动重算：A1 结合新回答继续提问时会澄清或经
+ * 待确认卡重算，清单里由这条回答写入的值先按新文字覆盖（skip 则撤掉）。
+ */
+export function reviseAnswer(context: CommandContext): CommandResult {
+  const { sql, command, now } = context, matterId = context.matterId!
+  const state = sql.exec('SELECT turn_allowance,dialogue_topic_revision,topic_basis_revision FROM matter_state WHERE matter_id=?', matterId).one()
+  if (state.dialogue_topic_revision !== state.topic_basis_revision) throw new ApiError(422,'RULE_VIOLATION','请先重新梳理新题。')
+  const target = sql.exec(`SELECT message_id,slot,reply_to_message_id FROM message WHERE matter_id=? AND message_id=?
+    AND role='user' AND kind IN ('answer','skip') AND via IS NULL AND topic_revision=${CURRENT_TOPIC}`, matterId, String(command.target)).toArray()[0]
+  if (!target) throw new ApiError(404, 'NOT_FOUND', '找不到要修改的回答。')
+  if (!target.reply_to_message_id) {
+    throw new ApiError(422, 'RULE_VIOLATION', '开题原话请用「改写原始主张」修改。', { reason: 'topic_answer' })
+  }
+  const messageId = String(target.message_id), slot = target.slot ? String(target.slot) : null
+  const text = String(command.text), skip = command.skip === true
+  // 这条回答之后还没输出的提问：任务作废（晚到的收尾按已退役处理），占位收成不显示的空 note。
+  const followUps = sql.exec(`SELECT m.message_id,t.task_id FROM message m JOIN gen_task t ON t.task_id=m.task_id
+    WHERE m.matter_id=? AND m.role='ai' AND m.is_done=0 AND t.call_kind='A1' AND t.purpose='ask_next'
+    AND t.status IN ('pending','running','uncertain')
+    AND m.rowid > (SELECT rowid FROM message WHERE message_id=?)`, matterId, messageId).toArray()
+  const retired: string[] = []
+  for (const item of followUps) {
+    sql.exec(`UPDATE gen_task SET target_id=NULL,updated_at=? WHERE task_id=?`, now, String(item.task_id))
+    sql.exec(`UPDATE message SET kind='note',text='',slot=NULL,why=NULL,options_json=NULL,reflection_text=NULL,is_done=1,updated_at=?
+      WHERE message_id=?`, now, String(item.message_id))
+    retired.push(String(item.message_id))
+  }
+  sql.exec('UPDATE message SET kind=?,text=?,updated_at=? WHERE message_id=?', skip ? 'skip' : 'answer', text, now, messageId)
+  if (skip) {
+    sql.exec(`DELETE FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND source_message_id=?`, matterId, messageId)
+    sql.exec(`UPDATE strata_node SET status='irrelevant',is_picked=0,revision=revision+1,updated_at=?
+      WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND source_message_id=? AND status<>'irrelevant'`, now, matterId, messageId)
+  } else if (slot) {
+    // 这一项若已由其他回答或实验更新，保留其当前值。
+    const prior = sql.exec(`SELECT source_message_id FROM checklist_item WHERE matter_id=?
+      AND topic_revision=${CURRENT_TOPIC} AND slot=?`, matterId, slot).toArray()[0]
+    if (prior?.source_message_id === messageId || (!prior && (slot !== 'reason' || currentReasons(sql, matterId).length === 0))) {
+      saveAnswerSlot(sql, matterId, slot, text, messageId, now)
+    }
+  }
+  sql.exec("UPDATE matter_state SET loss_note='',understanding_reason='',is_understanding_enough=0,updated_at=? WHERE matter_id=?", now, matterId)
+  const noteId = uuidv7(now)
+  sql.exec(`INSERT INTO message(message_id,matter_id,role,kind,text,place,created_at,updated_at)
+    VALUES(?,?,'ai','note','这一题的回答已更新，AI 会结合新的回答继续提问；其余回答已保留。','chat',?,?)`,
+    noteId, matterId, now, now)
+  const taskId = enqueueQuestion(sql, matterId, context.userId, 'ask_next', context.requestId, now, messageId)
+  if (projectDialogue(sql, matterId).length >= Number(state.turn_allowance)) {
+    sql.exec("UPDATE message SET kind='limit' WHERE task_id=?", taskId)
+  }
+  const snapshot = projectMatter(sql, matterId, 0)
+  return { userCommit: true, data: { taskId }, events: [
+    ...retired.map(id => ({ type: 'message', payload: { message: { id, role: 'ai', kind: 'note', text: '', place: 'chat', done: true } } })),
+    { type: 'message', payload: { message: { id: messageId, role: 'user', kind: skip ? 'skip' : 'answer', text, ...(slot ? { slot } : {}), place: 'chat', done: true } } },
+    { type: 'message', payload: { message: { id: noteId, role: 'ai', kind: 'note', text: '这一题的回答已更新，AI 会结合新的回答继续提问；其余回答已保留。', place: 'chat', done: true } } },
+    pendingQuestion(sql, taskId),
+    { type: 'patch', payload: { set: { known: snapshot.known, knownNotes: snapshot.knownNotes, dialogue: snapshot.dialogue, clues: snapshot.clues,
+      loss: '', understandingReason: '', understandingEnough: false, generating: true } } },
+  ] }
+}
+
+/** 等待中的提问长时间没有输出（C8）：作废卡住的任务，按同一条回答重新排队一次 A1.chat。 */
+export function rethinkTurn(context: CommandContext): CommandResult {
+  const { sql, userId, requestId, now } = context, matterId = context.matterId!
+  const state = sql.exec('SELECT turn_allowance,dialogue_topic_revision,topic_basis_revision FROM matter_state WHERE matter_id=?', matterId).one()
+  if (state.dialogue_topic_revision !== state.topic_basis_revision) throw new ApiError(422,'RULE_VIOLATION','请先重新梳理新题。')
+  const pending = sql.exec(`SELECT m.message_id,m.reply_to_message_id,m.slot,m.kind FROM message m JOIN gen_task t ON t.task_id=m.task_id
+    WHERE m.matter_id=? AND m.topic_revision=${CURRENT_TOPIC} AND m.role='ai' AND m.is_done=0
+    AND t.purpose='ask_next' AND t.status IN ('pending','running','uncertain')
+    ORDER BY m.rowid DESC LIMIT 1`, matterId).toArray()[0]
+  if (!pending) throw new ApiError(422, 'RULE_VIOLATION', '当前没有等待输出的提问。', { reason: 'nothing_pending' })
+  sql.exec('UPDATE gen_task SET target_id=NULL,updated_at=? WHERE task_id=(SELECT task_id FROM message WHERE message_id=?)',
+    now, String(pending.message_id))
+  sql.exec(`UPDATE message SET kind='note',text='',slot=NULL,why=NULL,options_json=NULL,reflection_text=NULL,is_done=1,updated_at=?
+    WHERE message_id=?`, now, String(pending.message_id))
+  const reply = pending.reply_to_message_id ? String(pending.reply_to_message_id) : null
+  const taskId = enqueueQuestion(sql, matterId, userId, 'ask_next', requestId, now, reply)
+  if (pending.kind === 'limit') {
+    sql.exec("UPDATE message SET kind='limit' WHERE task_id=?", taskId)
+  }
+  if (pending.slot) sql.exec('UPDATE message SET slot=? WHERE task_id=?', String(pending.slot), taskId)
+  return { userCommit: true, data: { taskId }, events: [
+    { type: 'message', payload: { message: { id: String(pending.message_id), role: 'ai', kind: 'note', text: '', place: 'chat', done: true } } },
+    pendingQuestion(sql, taskId),
+    { type: 'patch', payload: { set: { generating: true } } },
+  ] }
+}
+
 export function assistFact(context: CommandContext): CommandResult {
   const { sql, command, userId, requestId, now } = context, matterId = context.matterId!
   const id = uuidv7(now), text = String(command.text)

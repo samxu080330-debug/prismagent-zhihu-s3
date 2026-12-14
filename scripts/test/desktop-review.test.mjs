@@ -1,0 +1,51 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {mkdtemp,readFile,rm} from 'node:fs/promises';
+import {createHash} from 'node:crypto';
+import {execFileSync} from 'node:child_process';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {buildCompetitionPages,connect} from '../competition-pages.mjs';
+const artwork=await readFile(new URL('../../web/artwork/PrismAgent-电脑版-V2.1.html',import.meta.url),'utf8');
+const original=/<script type="module">([\s\S]*?)<\/script>/.exec(artwork)[1];
+const updated=connect(original,'test-adapter.js');
+test('approved artwork remains unchanged and desktop updates are applied',()=>{
+ assert.equal(createHash('sha256').update(artwork).digest('hex'),'e5e87aecc039fcbbd6e64e8cd8fc841088e2edfe7216323e79b502efb3d6a73c');
+ assert.match(updated,/setRouteDialog\(\{route,point:point\?\?null\}\)/);
+ assert.match(updated,/点击不同方案，查看不同情形/);
+ assert.doesNotMatch(updated,/className:'v2-road-node painted-road-node'/);
+ const compare=updated.slice(updated.indexOf('function Ar('),updated.indexOf('function jr('));
+ assert.match(compare,/情景条件对照/);
+ assert.match(compare,/比较方案/);
+ assert.match(updated,/id:"phase4-compare-title",ref:compareTitle,tabIndex:-1\},"方案与情景对照"/);
+});
+test('packaged desktop script parses as an ES module',async(t)=>{
+ const root=fileURLToPath(new URL('../../',import.meta.url));
+ const output=await mkdtemp(join(tmpdir(),'prism-desktop-review-'));
+ t.after(()=>rm(output,{recursive:true,force:true}));
+ await buildCompetitionPages(root,output);
+ const home=await readFile(join(output,'index.html'),'utf8');
+ const desktop=/<template id="desktop-head">([\s\S]*?)<\/template>/.exec(home)?.[1];
+ assert.ok(desktop,'Missing packaged desktop head');
+ const module=/<script type="module" src="(\.\/v21\/[^"/]+\.js)">/.exec(desktop)?.[1];
+ assert.ok(module,'Missing packaged desktop module');
+ const input=await readFile(join(output,module));
+ execFileSync(process.execPath,['--input-type=module','--check'],{input,stdio:['pipe','pipe','pipe']});
+});
+test('Zhihu source detection covers URLs without marking lookalike domains',()=>{
+ const helpers=updated.slice(updated.indexOf('function prismSourceUrl('),updated.indexOf('function PrismZhihuBadge('));
+ const isZhihu=new Function(helpers+';return prismIsZhihu')();
+ for(const material of [{platform:'知乎'},{platform:'ZHIHU'},{url:'https://www.zhihu.com/question/1'},{href:'https://zhuanlan.zhihu.com/p/1'}])assert.equal(isZhihu(material),true);
+ for(const material of [{platform:'用户'},{url:'https://zhihu.com.example.org/'},{url:'javascript:alert(1)'}])assert.equal(isZhihu(material),false);
+});
+test('blind cards retain numbered disclosure, real material links and persisted review operations',()=>{
+ const blind=updated.slice(updated.indexOf('function ReviewBlind('),updated.indexOf('function ClueRelationMap'));
+ assert.match(blind,/padStart\(2,'0'\)/);
+ assert.match(blind,/open:index===0/);
+ assert.match(blind,/BlindVerificationActions/);
+ assert.match(updated,/data\.blindReviews/);
+ assert.match(blind,/openEvidence\(source.id\)/);
+ assert.match(updated,/!await annotate\(key,\{notes\}\)/);
+ assert.match(updated,/openEvidence,annotations,annotate,...navigation/);
+});

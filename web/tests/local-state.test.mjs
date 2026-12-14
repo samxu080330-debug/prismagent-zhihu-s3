@@ -18,6 +18,55 @@ beforeEach(() => {
 
 const start = async topic => (await api.execute({type:'start', topic, scenario:'research'}, null)).created
 
+test('回到前面的题目改答：原位更新，后续回答保留，rethink 重排当前提问', async () => {
+  const id = await start('线下改答验收')
+  // 首问完成，随后连续三答
+  const answers = ['第一轮：课程不错', '第二轮：更想保研', '第三轮：家里支持']
+  // 本地演示的逐字输出由活跃订阅驱动：挂一条后台订阅，轮询只读状态。
+  const stop = new AbortController()
+  let frames = 0
+  const driven = (async () => {
+    for await (const frame of api.watch(id, undefined, stop.signal)) { frames++; if (frame.type === 'gone') break }
+  })().catch(error => { if (!stop.signal.aborted) throw error })
+  try {
+  const waitPrompt = async () => {
+    for (let tick = 0; tick < 200; tick++) {
+      const matter = (await api.read()).state.matters.find(row => row.id === id)
+      const latest = matter.messages.at(-1)
+      if (latest.role === 'ai' && latest.done && ['question', 'limit', 'complete'].includes(latest.kind)) return latest
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    throw Error('本地演示没有等到下一个提示')
+  }
+  let question = await waitPrompt()
+  for (const text of answers) {
+    if (question.kind !== 'question') break
+    await api.execute({ type: 'answer', slot: question.slot, question: question.text, text, skip: false }, id)
+    question = await waitPrompt()
+  }
+  // 三答之后清单可能已齐（提示变为 complete），至少拿到三条已提交的回答即可改答。
+  const read = () => api.read().then(({ state }) => state.matters.find(row => row.id === id))
+  // 第 2 题改答
+  let matter = await read()
+  const second = matter.messages.find(x => x.role === 'user' && x.text === answers[1])
+  const third = matter.messages.find(x => x.role === 'user' && x.text === answers[2])
+  await assert.rejects(api.execute({ type: 'reviseAnswer', target: matter.messages[0].id, text: '改主张' }, id), /改写原始主张/)
+  await api.execute({ type: 'reviseAnswer', target: second.id, text: '第二轮改：推免资格够', skip: false }, id)
+  matter = await read()
+  assert.equal(matter.messages.find(x => x.id === second.id).text, '第二轮改：推免资格够')
+  assert.equal(matter.messages.find(x => x.id === third.id).text, answers[2], '后续回答保留')
+  assert.equal(matter.dialogue[1].answer, '第二轮改：推免资格够')
+  assert.equal(matter.dialogue[2].answer, answers[2])
+  assert.ok(matter.messages.some(x => x.kind === 'note' && x.text.includes('回答已更新')), '改答后给出说明，提示保持有效')
+  // rethink：离线演示按当前清单重新整理一次提示
+  await api.execute({ type: 'rethink' }, id)
+  assert.ok((await read()).messages.some(x => x.role === 'ai' && x.done && ['question', 'limit', 'complete'].includes(x.kind)))
+  } finally {
+    stop.abort()
+    await driven
+  }
+})
+
 test('the React demo saves evidence comparisons alongside the existing review', async () => {
   const topic = '先做小范围验证'
   const id = await start(topic)

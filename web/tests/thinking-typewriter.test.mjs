@@ -1,7 +1,7 @@
 // 思考过程逐字显示：队列最终输出等于收到的全部文本（无丢字、无重复）。
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { advance, apply, CATCH_UP_BACKLOG, elapsedSeconds, FINISH_TICKS, latestLine, takeCount } from '../src/ui/thinkingStore.ts'
+import { advance, apply, CATCH_UP_BACKLOG, elapsedSeconds, FINISH_TICKS, latestLine, RETHINK_AFTER_MS, rethinkDue, takeCount } from '../src/ui/thinkingStore.ts'
 
 const chunk = (message, offset, text) => ({ type: 'thinking', message, offset, chunk: text })
 const done = (message, ms) => ({ type: 'thinking', message, done: true, ms })
@@ -94,4 +94,12 @@ test('减少动态效果时一拍整段显示', () => {
   const entry = apply(undefined, chunk('m', 0, '一整段思考内容。\n'.repeat(5)), 0)
   assert.equal(advance(entry, true), true)
   assert.equal(entry.shown, entry.text.length)
+})
+
+test('等待超过门槛才提供「重新思考」，没有发出时间不算', () => {
+  assert.equal(RETHINK_AFTER_MS, 30_000)
+  assert.equal(rethinkDue(undefined, 50_000), false)
+  assert.equal(rethinkDue(1_000, 1_000 + RETHINK_AFTER_MS), true)
+  assert.equal(rethinkDue(1_000, 1_000 + RETHINK_AFTER_MS - 1), false)
+  assert.equal(rethinkDue(1_000, 1_000 + RETHINK_AFTER_MS, 10_000), true)
 })

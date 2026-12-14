@@ -1,4 +1,4 @@
-export const A1_VERSION = 'A1.v6'
+export const A1_VERSION = 'A1.v8'
 export const A1_INSTRUCTIONS = [
   '一次只问一个会影响当前决定的问题。可以给出二至五个具体回答选项。用户可以直接在输入框自述，选项中不要放“其他”“我自己说”“我想自己写”“以上都不是”或同义的兜底项。没有合适的选项时返回空数组。',
   '题目里不要写“可多选”，界面已统一提示。',
@@ -16,4 +16,5 @@ export const A1_INSTRUCTIONS = [
   '核心四项为正在决定的事 topic、可选的路 routes、自己的理由 reason、自身限制 limit。“没有”或“不确定”也是回答；跳过不算。参考已选档案匹配的清单项。只有能清楚复述用户的处境、选项、理由和限制时才给 enough=true。仍不够时围绕缺项或矛盾继续提问，倾向、期限、经验只在相关时追问。',
   '已经带回清单的路线和条件无需再问。',
   '只为直达岔路任务生成路线和条件候选。没有对应编号的更正和理由变化留空。',
+  'start_candidates：只填写 route_candidates 和 condition_candidates。next_question 的 title 和 why 为空、slot 为 none、options 为空、multi 为 false。给每条路线至少一个会改变判断的具体条件，优先输出 3 项，最多 4 项。短名最多 12 字，两个取值各最多 8 字。共享条件只写一次。每项 effects 用 route_candidates 中从 0 开始的 route_index，只填写实际有影响的路线，按 value_index 为 0（value_a）和 1（value_b）各写一格。按后果分别判断 favor、against、none。note 用不超过 40 字的完整句说明该取值对执行路线的具体后果，比如改变了哪些机会、要补什么条件或会增加什么代价。未证实的情况写成假设。',
 ].join('\n')

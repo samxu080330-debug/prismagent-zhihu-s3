@@ -133,6 +133,10 @@ export class PiRunDO extends DurableObject<Env> {
         }
       }
       const hasSearchSummary = spec.blocks.some(block => block.transient)
+      // 首问即时，仅在假上游的后续对话中模拟等待。
+      const delayRaw = Number(this.env.FAKE_DELAY_MS)
+      const fakeDelayMs = this.env.MODEL_MODE === 'fake' && spec.chat && Number.isFinite(delayRaw) && delayRaw > 0 &&
+        ((spec.state as { turn?: number } | undefined)?.turn ?? 0) > 0 ? delayRaw : 0
       const source = attemptModels(spec, messages, {
         authorizeSend,
         reserve: async params => {
@@ -158,7 +162,7 @@ export class PiRunDO extends DurableObject<Env> {
             else this.#kv.delete('submission')
           }
         },
-      }, signal, this.env.MODEL_MODE === 'fake', apiKey)
+      }, signal, this.env.MODEL_MODE === 'fake', apiKey, { fakeDelayMs })
       const definition = runTool(spec)
       const registry = createRegistry()
       let submitted = false

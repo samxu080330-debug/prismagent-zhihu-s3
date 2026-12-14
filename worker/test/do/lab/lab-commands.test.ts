@@ -194,6 +194,12 @@ it.each(scenes)('AT08 $scenario 助手提问经 A5 推送文本和历史入口�
   expect(after.conditions).toEqual(before.conditions)
   expect(after.values).toEqual(before.values)
   const explanation = after.messages.at(-1)!
+  // 三项不确定性随消息持久化，刷新后仍能区分依据与待核实事项。
+  expect(explanation.explanation).toMatchObject({
+    basis: '本次保存的条件取值',
+    cannotJudge: '尚未核实的前提',
+    howToVerify: '向当事人核实条件。',
+  })
   let streamed = ''
   for await (const frame of matterEvents(f.cookie, f.id, before.seq)) {
     if (frame.type === 'text' && frame.message === explanation.id) {
@@ -206,6 +212,64 @@ it.each(scenes)('AT08 $scenario 助手提问经 A5 推送文本和历史入口�
     }
   }
   expect(streamed).toBe(explanation.text)
+})
+
+it.each(scenes)('AT08 $scenario 结果旁按路线提问只解释该路线，结果变化后拒绝', async scene => {
+  const f = await openMatter(scene)
+  await accepted(await configureFixture(f, config(scene.route, scene.label)))
+  const before = await f.snapshot()
+  const route = before.routes[0]
+  vi.mocked(fakeCompletion).mockClear()
+  const command = { type: 'assist', mode: 'ask', place: 'lab', text: '请解释这条路线的结果。', routeId: route.id }
+  const receipt = await accepted(await f.post(command, uuidv7(), before.seq))
+  await f.wait(receipt.data.taskId)
+  const after = await f.snapshot()
+  const answer = after.messages.at(-1)!
+  expect(answer.labAsk).toEqual({ routeId: route.id, signature: expect.any(String) })
+  expect(answer.explanation).toMatchObject({
+    basis: expect.any(String), cannotJudge: expect.any(String), howToVerify: expect.any(String),
+  })
+  const spec = vi.mocked(fakeCompletion).mock.calls.at(-1)![0]
+  expect(JSON.stringify((spec.state as { plans?: unknown }).plans)).toContain(route.text)
+  // 路线结果变了还拿旧修订号提问：拒绝，而不是解释一个已经过期的结果。
+  const condition = before.conditions[0]
+  await accepted(await f.post({ type: 'correct', condition: condition.id, value: 1 }, undefined, condition.revision))
+  expect((await f.post(command, uuidv7(), before.seq)).status).toBe(409)
+})
+
+it('AT08 助手区分试算变量、受影响的路线和无关变化', async () => {
+  const scene = scenes[0]
+  const f = await openMatter({ ...scene, topic: '选择 AI 就业，还是 AI 创业？' })
+  await accepted(await configureFixture(f, config('AI方向创业', '客户付费意愿')))
+  const [startup, other] = (await f.snapshot()).routes
+  await accepted(await f.post({ type: 'labAdd', spec: {
+    label: '现金缓冲', kind: 'number', hint: '', initial: 2, min: 0, max: 12, unit: '月',
+    rule: { routeIds: [startup.id], operator: 'min', target: 3 },
+  } }))
+  await accepted(await f.post({ type: 'labAdd', spec: {
+    label: '试算期限', kind: 'number', hint: '', initial: 8, min: 1, max: 12, unit: '周',
+  } }))
+  const [cash, deadline] = (await f.snapshot()).labV2!.custom
+  await accepted(await f.post({ type: 'labValue', id: cash.id, value: 4 }))
+  await accepted(await f.post({ type: 'labValue', id: deadline.id, value: 10 }))
+  vi.mocked(fakeCompletion).mockClear()
+  const reply = await accepted(await f.post({ type: 'assist', mode: 'ask', place: 'lab', text: '为什么变了，哪条路没变？' }))
+  await f.wait(reply.data.taskId)
+  const [spec] = vi.mocked(fakeCompletion).mock.calls.find(([call]) => call.kind === 'A5')!
+  expect(spec.state).toMatchObject({
+    variables: expect.arrayContaining([{ id: cash.id, label: cash.label, kind: 'number', unit: '月', options: undefined,
+      input_kind: '实验假设', display_value: '4 月' }]),
+    comparison: {
+      changed_variables: [
+        { label: cash.label, from: '2 月', to: '4 月', checked_on_routes: [startup.text] },
+        { label: deadline.label, from: '8 周', to: '10 周', checked_on_routes: [] },
+      ],
+      routes: [
+        { route: startup.text, changed: true, reasons: [{ text: expect.stringContaining(cash.label), from: '当前未满足', to: '当前成立' }] },
+        { route: other.text, changed: false, reasons: [] },
+      ],
+    },
+  })
 })
 
 it.each(scenes)('AT08 $scenario 助手 A5 非法输出重试后回到同一条模板解释', async scene => {

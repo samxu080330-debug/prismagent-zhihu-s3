@@ -8,9 +8,9 @@ const visitor = [
   'profileSave', 'removeProfile', 'profileReflect', 'profileRemoveReflection', 'profileClear',
 ] as const
 const matter = [
-  'answer', 'retractAnswer', 'undoAnswer', 'continueChat', 'askSlot', 'editClaim', 'reframeTopic', 'detachProfile', 'carryToExplore',
+  'answer', 'retractAnswer', 'undoAnswer', 'reviseAnswer', 'rethink', 'continueChat', 'askSlot', 'editClaim', 'reframeTopic', 'detachProfile', 'carryToExplore',
   'assist', 'resolvePendingChange', 'board', 'clue', 'material', 'geoBegin', 'geoVisit', 'geoAnnotate',
-  'labCarry', 'setup', 'configure', 'route', 'labRoutes', 'condition', 'conditionEffect', 'labValue', 'labAdd', 'labRemove', 'labReset', 'reason', 'linkReason', 'useReference',
+  'labCarry', 'setup', 'configure', 'route', 'labRoutes', 'condition', 'conditionEffect', 'labValue', 'labAdd', 'labEdit', 'labRemove', 'labReset', 'reason', 'linkReason', 'useReference',
   'correct', 'undo', 'labSaveScenario', 'labArchive', 'save', 'decline', 'reference', 'revoke',
 ] as const
 const offline = ['reset', 'profileImport'] as const
@@ -18,7 +18,7 @@ const browser = ['profileAppearance'] as const
 const retired = ['switch', 'pin', 'factText', 'addClue', 'addCondition', 'labFromBoard'] as const
 const always = ['editClaim', 'reframeTopic', 'resolvePendingChange', 'setup', 'configure', 'route', 'labRoutes', 'condition', 'conditionEffect', 'reason', 'linkReason', 'correct', 'undo']
 const onEdit = ['clue', 'profile', 'profileSave', 'profileReflect']
-const added = ['openDraft', 'reframeTopic', 'resolvePendingChange', 'undoAnswer', 'linkReason', 'route', 'labRoutes', 'condition', 'conditionEffect']
+const added = ['openDraft', 'reframeTopic', 'resolvePendingChange', 'undoAnswer', 'reviseAnswer', 'rethink', 'linkReason', 'route', 'labRoutes', 'condition', 'conditionEffect', 'labEdit']
 
 const disposition = Object.fromEntries<{ channel: string | null; reject?: string }>([
   ...visitor.map(name => [name, { channel: 'V' }] as const),
@@ -116,11 +116,11 @@ const expected = {
   ...literals,
   COMMAND_SPECS: specs,
   COMMAND_DISPOSITION: disposition,
-  COMMAND_COUNTS: { original: 51, added: 9, total: 60, exposed: 51, visitorScope: 14, visitorExposed: 12, matterExposed: 39 },
+  COMMAND_COUNTS: { original: 51, added: 12, total: 63, exposed: 54, visitorScope: 14, visitorExposed: 12, matterExposed: 42 },
   COMMANDS_IMPLEMENTED: [
-    'start', 'openDraft', 'deleteDraft', 'answer', 'retractAnswer', 'undoAnswer', 'continueChat', 'askSlot', 'editClaim', 'reframeTopic',
+    'start', 'openDraft', 'deleteDraft', 'answer', 'retractAnswer', 'undoAnswer', 'reviseAnswer', 'rethink', 'continueChat', 'askSlot', 'editClaim', 'reframeTopic',
     'detachProfile', 'carryToExplore', 'assist', 'resolvePendingChange', 'board', 'clue', 'material', 'geoBegin',
-    'geoVisit', 'geoAnnotate', 'labCarry', 'setup', 'configure', 'route', 'labRoutes', 'condition', 'conditionEffect', 'labValue', 'labAdd', 'labRemove', 'labReset',
+    'geoVisit', 'geoAnnotate', 'labCarry', 'setup', 'configure', 'route', 'labRoutes', 'condition', 'conditionEffect', 'labValue', 'labAdd', 'labEdit', 'labRemove', 'labReset',
     'reason', 'linkReason', 'useReference', 'correct', 'undo', 'labSaveScenario', 'labArchive', 'labUnarchive', 'save',
     'decline', 'reference', 'revoke', 'deleteVersion', 'deleteSeries', 'profile', 'profileSave', 'removeProfile',
     'profileReflect', 'profileRemoveReflection', 'profileClear',
@@ -249,7 +249,7 @@ type InvalidErrorBody = contract.ApiErrorBody<400>
 
 type PublicContractChecks = [
   Assert<Equal<typeof contract.COMMAND_SPECS.editClaim.revision, 'always'>>,
-  Assert<Equal<typeof contract.requiresRevision, <C extends { type: Name; op?: string; id?: string; key?: string; mode?: string }>(command: C) => boolean>>,
+  Assert<Equal<typeof contract.requiresRevision, <C extends { type: Name; op?: string; id?: string; key?: string; mode?: string; routeId?: string }>(command: C) => boolean>>,
   Assert<Equal<{ readonly [K in keyof typeof literals]: (typeof contract)[K] }, typeof literals>>,
   Assert<Equal<keyof typeof contract.COMMAND_DISPOSITION, Name>>,
   Assert<Equal<(typeof contract.COMMAND_DISPOSITION)[Name], Readonly<{

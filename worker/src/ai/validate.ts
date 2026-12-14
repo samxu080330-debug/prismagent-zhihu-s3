@@ -45,6 +45,7 @@ export interface ValidationContext {
   }
   /** A3 的批次，决定节点数上限。 */
   a3Batch?: 1 | 2
+  detailedRouteAnalysis?: boolean
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +376,7 @@ function checkA4(output: A4, ctx: ValidationContext, issues: Issues): void {
 
 function checkA5(output: A5, ctx: ValidationContext, issues: Issues): void {
   if (!output.text.trim()) issues.add('text', 'missing_field')
-  if (sentenceCount(output.text) > 3) issues.add('text', 'too_many')
+  if (sentenceCount(output.text) > (ctx.detailedRouteAnalysis ? 12 : 3)) issues.add('text', 'too_many')
   const userWords = new Set(ctx.sources.said.flatMap(said => Array.from(said.matchAll(A5_FORBIDDEN), match => match[0])))
   for (const [word] of output.text.matchAll(A5_FORBIDDEN)) {
     if (userWords.has(word)) continue

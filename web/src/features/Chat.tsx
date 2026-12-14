@@ -10,6 +10,7 @@ import { I } from '../ui/art'
 import { Bar } from '../ui/Bar'
 import { Dialog } from '../ui/Dialog'
 import { AiMsg, UserMsg } from '../ui/Messages'
+import { ExplanationDetails } from '../ui/explanations'
 import { useMedia, PHONE } from '../ui/useMedia'
 import { useSpeech } from '../ui/useSpeech'
 import { ChatTrail } from './Trail'
@@ -25,12 +26,14 @@ function currentPrompt(messages: Message[]) {
 }
 
 export function Chat() {
-  const { m: active, run, go } = useSession(),
+  const { m: active, run, go, notify } = useSession(),
     m = active!
   const [answer, write] = useState(''),
     [picked, pick] = useState<string[]>([]),
     [review, setReview] = useState(false),
-    [sent, setSent] = useState('')
+    [sent, setSent] = useState(''),
+    [revising, setRevising] = useState<{ id: string; turn: number } | null>(null),
+    [rethinking, setRethinking] = useState(false)
   const claim = useClaimEditor()
   const scroller = useRef<HTMLDivElement>(null)
   const submitted = useRef('')
@@ -50,12 +53,28 @@ export function Chat() {
   const last = m.messages.at(-1)
   const retry = prompt?.retry === true
   const messageText = new Map(m.messages.map(message => [message.id, message.text]))
+  const pendingTurn = m.messages.slice().reverse().find(x => x.role === 'ai' && !x.via && !x.done && (x.kind === 'question' || x.kind === 'limit'))
   useEffect(() => pick([]), [prompt?.id])
   useLayoutEffect(() => {
     const el = scroller.current
     if (el) el.scrollTop = el.scrollHeight
   }, [m.messages.length, last?.text, ready])
   const send = async (text: string, skip = false) => {
+    if (revising) {
+      if (!text.trim() || submitted.current === revising.id) return
+      submitted.current = revising.id
+      let ok = false
+      try {
+        ok = !!(await run({ type: 'reviseAnswer', target: revising.id, text: text.trim() }))
+        if (ok) {
+          setRevising(null)
+          write('')
+        } else notify('修改没有提交，请稍后再试。')
+      } finally {
+        if (submitted.current === revising.id) submitted.current = ''
+      }
+      return
+    }
     if (!ready || !q || !text.trim() || submitted.current === q.id) return
     submitted.current = q.id
     setSent(q.id)
@@ -86,10 +105,10 @@ export function Chat() {
     else if (atLimit) void run({ type: 'continueChat' })
     else void toBoard()
   }
-  const canNext = ready && (!!q || atLimit || canBoard)
+  const canNext = ready && !revising && (!!q || atLimit || canBoard)
   // 撤回：选错选项后回到上一问重答。只在最近一次回答还在、对话没往后走远（提示已就绪）时可用。
   const [undoing, setUndoing] = useState(false)
-  const canUndo = ready && !undoing && m.dialogue.length > 0 && m.messages.at(-1)?.role === 'ai' && !m.generating
+  const canUndo = ready && !undoing && !revising && m.dialogue.length > 0 && m.messages.at(-1)?.role === 'ai' && !m.generating
   const undo = async () => {
     if (!canUndo) return
     setUndoing(true)
@@ -104,6 +123,27 @@ export function Chat() {
       setUndoing(false)
     }
   }
+  const rethink = async () => {
+    if (rethinking || !pendingTurn) return
+    setRethinking(true)
+    try {
+      if (!(await run({ type: 'rethink' }))) notify('重新思考没有成功，请稍后再试。')
+    } finally {
+      setRethinking(false)
+    }
+  }
+  // 回到前面的题目改答：预填当时的回答，提交走 reviseAnswer，其余回答保留。
+  const startRevise = (x: Message) => {
+    if (revising?.id === x.id) {
+      setRevising(null)
+      write('')
+      return
+    }
+    const answered = m.messages.filter(y => y.role === 'user' && !y.via && (y.kind === 'answer' || y.kind === 'skip'))
+    setRevising({ id: x.id, turn: answered.indexOf(x) + 1 })
+    write(x.kind === 'skip' ? '' : x.text)
+    pick([])
+  }
   const nextLabel = q ? '下一步' : atLimit ? '继续补充' : existingBoard ? '回到认知剖面' : '下一步'
   // 手机版语音输入：识别出的文字追加到输入框。
   const phone = useMedia(PHONE)
@@ -117,9 +157,20 @@ export function Chat() {
         name={i === 0 ? 'topic' : undefined}
         via={!!x.via}
       >
-        {x.text}
+        <span>{x.text}</span>
+        {i > 0 && (x.kind === 'answer' || x.kind === 'skip') && !x.via && (
+          <button
+            className="text-link revise-answer"
+            aria-pressed={revising?.id === x.id}
+            onClick={() => startRevise(x)}
+          >
+            {revising?.id === x.id ? '取消修改' : '修改回答'}
+          </button>
+        )}
       </UserMsg>
-    ) : withThinking({React:{useState,useEffect},H:createElement,matterId:m.id,message:x,active:x===last&&m.generating,node:(
+    ) : withThinking({React:{useState,useEffect},H:createElement,matterId:m.id,message:x,
+      rethink: x === pendingTurn ? { onRethink: rethink, rethinking } : undefined,
+      node:(
       <AiMsg
         key={x.id}
         text={x === prompt && atLimit && x.done ? boardLimitText(canGenerate && !existingBoard) : x.text}
@@ -129,6 +180,7 @@ export function Chat() {
         live={x === prompt || (x === last && !x.done)}
         note={x.kind === 'note' || !!x.via}
       >
+        <ExplanationDetails matter={m} message={x} />
         {x.kind === 'intro' && !!m.profiles.length && (
           <div className="profile-note">
             <p>这些来自你的个人资料，已经算进了解清单。不适用的可以去掉：</p>
@@ -198,11 +250,19 @@ export function Chat() {
       </div>
       <div className="dock">
         <div className="dock-inner">
-          {retry && <button className="pill" onClick={() => run({ type: 'continueChat' })}>重试本轮</button>}
-          {ready && prompt?.kind === 'complete' && !canBoard && (
+          {retry && !revising && <button className="pill" onClick={() => run({ type: 'continueChat' })}>重试本轮</button>}
+          {ready && !revising && prompt?.kind === 'complete' && !canBoard && (
             <button className="pill" onClick={() => run({ type: 'askSlot', slot: missing[0] ?? 'reason' })}>继续补充</button>
           )}
-          {canBoard && !atLimit && (
+          {revising && (
+            <div className="board-hint revise-banner" role="status">
+              <span>正在修改第 {revising.turn} 轮的回答；提交后 AI 会结合新的回答继续提问，其余回答保留。</span>
+              <button className="text-link" onClick={() => { setRevising(null); write('') }}>
+                取消修改
+              </button>
+            </div>
+          )}
+          {canBoard && !atLimit && !revising && (
             <div className="board-hint" role="status">
               <I name="layers" size={16} />
               <span>
@@ -213,7 +273,7 @@ export function Chat() {
               </button>
             </div>
           )}
-          {ready && (atLimit || items.length > 0) && (
+          {ready && !revising && (atLimit || items.length > 0) && (
             <div className="pills" role="group" aria-label="可选回答" key={prompt!.id}>
               {atLimit ? (
                 <>
@@ -248,7 +308,7 @@ export function Chat() {
               )}
             </div>
           )}
-          {ready && items.length > 0 && <p className="pills-note">可多选；选项不贴切也可以直接写你的情况</p>}
+          {ready && !revising && items.length > 0 && <p className="pills-note">可多选；选项不贴切也可以直接写你的情况</p>}
           {(canUndo || canNext) && (
             <div className="step-actions">
               {canUndo && (
@@ -275,17 +335,17 @@ export function Chat() {
               rows={1}
               aria-label="自己的回答"
               value={answer}
-              disabled={!q}
-              placeholder={speech.listening ? speech.interim || '正在听…' : q ? (items.length ? '也可以写下你的回答或补充' : '写下你的回答') : '对话暂停'}
+              disabled={!q && !revising}
+              placeholder={speech.listening ? speech.interim || '正在听…' : revising ? '修改这一轮的回答' : q ? (items.length ? '也可以写下你的回答或补充' : '写下你的回答') : '对话暂停'}
               onChange={(e) => write(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                   e.preventDefault()
-                  if (ready) submit()
+                  if (ready || revising) submit()
                 }
               }}
             />
-            {q && ready && (
+            {q && ready && !revising && (
               <button className="text-link skip" onClick={() => send('暂时跳过', true)}>
                 暂时跳过
               </button>
@@ -295,7 +355,7 @@ export function Chat() {
                 className={'mic' + (speech.listening ? ' on' : '')}
                 aria-label={speech.listening ? '停止语音输入' : '语音输入'}
                 aria-pressed={speech.listening}
-                disabled={!q || !ready}
+                disabled={(!q || !ready) && !revising}
                 onClick={speech.listening ? speech.stop : speech.start}
               >
                 <I name={speech.listening ? 'stop' : 'mic'} size={18} />
@@ -304,7 +364,7 @@ export function Chat() {
             <button
               className="send"
               aria-label="发送"
-              disabled={!q || !ready || (!answer.trim() && !picked.length)}
+              disabled={revising ? !answer.trim() : (!q || !ready || (!answer.trim() && !picked.length))}
               onClick={submit}
             >
               <I name="up" size={18} />

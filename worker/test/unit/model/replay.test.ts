@@ -112,8 +112,8 @@ it.each(['career', 'research'])('A1/指定追问/%s 拒绝转问其他清单项'
   expect(validateSubmission(spec, output).issues).toEqual(['next_question.slot: invalid_dependency'])
 })
 
-it('A1.v6 模拟上游从原题提取路线，已确认路线后继续问缺项', () => {
-  expect(A1_VERSION).toBe('A1.v6')
+it('A1.v8 模拟上游从原题提取路线，已确认路线后继续问缺项', () => {
+  expect(A1_VERSION).toBe('A1.v8')
   const topic = '晚饭吃面还是吃饭'
   const spec = specFor('A1', cases[0], { turn: 0, stage: 'start', user: topic })
   spec.state = { topic, scenario: 'research', purpose: 'ask_next', checklist: [{ slot: 'topic', value_text: topic }] }

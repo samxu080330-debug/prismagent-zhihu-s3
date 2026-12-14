@@ -5,7 +5,7 @@ import { type A1, type A1Chat, type A3, type ToolOutputs, type ToolKind } from '
 import { finishedQuestion } from '../modules/b2/checklist'
 import type { RunSpec } from './attempt'
 import { runTool } from './assemble'
-import { recordedQuestion } from './fixed-replay'
+import { guideConditionCandidates, recordedQuestion } from './fixed-replay'
 
 function routeOptions(topic: string): string[] {
   const separator = /还是|或者|\s+or\s+/iu
@@ -178,7 +178,7 @@ export function sampleOutput(spec: RunSpec): ToolOutputs[ToolKind] | A1Chat {
     utterance_kind: 'answer', slot_updates: [], claim: { text: '', quote: '' },
     ...assessment,
     route_candidates: candidates ? (guide?.routes ?? options.slice(0, 3).map(text => ({ text }))).map(({ text }) => ({ text })) : [],
-    condition_candidates: candidates && guide ? guide.conditions.map(({ label, values }) => ({ label, value_a: values[0], value_b: values[1] })) : [],
+    condition_candidates: candidates && guide ? guideConditionCandidates(guide) : [],
     search_queries: state?.purpose === 'ask_next' && facts.routes && topic.trim() ? [Array.from(topic.trim()).slice(0, 40).join('')] : [],
     correction: { condition_id: '', value: -1, quote: '' }, pending_change: { from_reason_id: '', to_text: '', quote: '' },
   }

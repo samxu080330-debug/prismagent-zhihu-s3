@@ -242,9 +242,12 @@ function injectLegacyOptions({ legacyOptions }) {
           if (!line.startsWith('data: ')) { output.enqueue(line + '\n'); continue }
           const frame = JSON.parse(line.slice(6))
           const held = window.testThinking
-          if (held && frame.type === 'message' && frame.message.kind === 'question') {
+          if (held?.gate && frame.type === 'message' && frame.message.kind === 'question') {
             if (!frame.message.done) held.messageId = frame.message.id
-            if (frame.message.done && frame.message.id === held.messageId) await held.gate
+            if (frame.message.done && frame.message.id === held.messageId) {
+              await held.gate
+              if (window.testThinking === held) delete window.testThinking
+            }
           }
           const assessment = sessionStorage.getItem('test-assessment')
           if (assessment && (frame.matter || frame.set)) Object.assign(frame.matter ?? frame.set, JSON.parse(assessment))
@@ -495,8 +498,122 @@ assert.ok(!published.includes('mobile'), 'Mobile artwork must stay out of the Pa
   }
 }
 
+// 回到前面的题目改答（C7）+ 思考行与回复同位 + 等待超时的重新思考（C8）。
+async function checkReviseAndRethink(page, origin) {
+  await page.goto(origin + '/')
+  // 剖面入口弹窗由 checkBoardEligibility 验证，这里保持在答题流程。
+  await page.evaluate(() => sessionStorage.setItem('test-assessment', JSON.stringify({ understanding: 0 })))
+  await page.getByLabel('此刻的问题').fill('我想比较保研还是直接就业')
+  const started = page.waitForResponse(response => response.url().endsWith('/api/commands') &&
+    response.request().postDataJSON()?.command?.type === 'start')
+  await page.getByRole('button', { name: '开始认知勘探', exact: true }).click()
+  assert.ok((await started).ok())
+  const input = page.getByRole('textbox', { name: '自己的回答' })
+  const submit = page.getByRole('button', { name: /^(提交|发送)$/ })
+  const answerOnce = async (text, holdReply = false) => {
+    // The input can be enabled before the next question is ready. Wait for the
+    // action that is only rendered when the current question accepts answers.
+    await page.getByRole('button', { name: '暂时跳过', exact: true }).waitFor()
+    if (holdReply) await page.evaluate(() => {
+      const gate = Promise.withResolvers()
+      window.testThinking = { gate: gate.promise, resolve: gate.resolve }
+    })
+    await input.fill(text)
+    const [answered] = await Promise.all([
+      page.waitForResponse(response => response.url().endsWith('/commands') &&
+        response.request().postDataJSON()?.command?.type === 'answer'),
+      submit.click(),
+    ])
+    assert.ok(answered.ok())
+  }
+  await page.locator('.answer-prompt').waitFor()
+
+  // 思考行从一开始就在回复的左缘（不先居中再跳左）：用 SSE 门让页面停在等待态。
+  await answerOnce('第一轮：课程成绩不错', true)
+  const group = page.locator('.thread .prism-thinking-group').last()
+  await group.locator('.prism-thinking[data-state="running"]').waitFor()
+  // 桌面版以棱镜标记对齐；手机版没有标记，以回复气泡左缘对齐。
+  const mobile = await page.locator('link#prism-mobile').count() > 0
+  const anchor = mobile ? '.ai-text' : '.ai-mark'
+  const markBox = await page.locator('.thread .msg.ai ' + anchor).last().boundingBox()
+  const icon = group.locator('.prism-thinking-icon')
+  const beforeBox = await icon.boundingBox()
+  assert.ok(beforeBox && markBox && Math.abs(beforeBox.x - markBox.x) <= 4,
+    'The visible thinking icon must align with the reply: ' + JSON.stringify({ beforeBox, markBox }))
+  const beforeX = beforeBox.x
+  await page.evaluate(() => window.testThinking.resolve())
+  await group.locator('.msg.ai').waitFor()
+  const afterBox = await icon.boundingBox()
+  assert.ok(afterBox && Math.abs(afterBox.x - beforeX) <= 2,
+    'the reply must continue in the same message position as the pending row: ' + JSON.stringify({ beforeX, afterBox }))
+
+  await answerOnce('第二轮：更想保研')
+  // 保持第 4 问等待，验证用户可以在这一轮尚未结束时改答。
+  await answerOnce('第三轮：家里支持', true)
+  await group.locator('.prism-thinking[data-state="running"]').waitFor()
+  // 回到第 2 题改答：预填原答案，提交后原位更新，第 3 题的回答保留。
+  const secondBubble = page.locator('.thread .msg.user', { hasText: '第二轮' }).first()
+  await secondBubble.getByRole('button', { name: '修改回答' }).click()
+  await page.getByText('正在修改这一轮的回答').waitFor()
+  assert.equal(await input.inputValue(), '第二轮：更想保研', 'the original answer is prefilled for editing')
+  await input.fill('第二轮改：推免资格和绩点都够')
+  const [revised] = await Promise.all([
+    page.waitForResponse(response => response.url().endsWith('/commands') &&
+      response.request().postDataJSON()?.command?.type === 'reviseAnswer'),
+    submit.click(),
+  ])
+  assert.ok(revised.ok())
+  await page.evaluate(() => window.testThinking.resolve())
+  await page.locator('.thread').getByText('第二轮改：推免资格和绩点都够').waitFor()
+  await page.locator('.thread').getByText('第三轮：家里支持').waitFor()
+  assert.equal(await page.getByText('正在修改这一轮的回答').count(), 0)
+  console.log('PASS revise an earlier answer in place while later answers stay')
+}
+
+// 等待超过 30 秒的「重新思考」：需要模型真的挂起，用带 FAKE_DELAY_MS 的独立预览。
+async function checkRethinkRetry(browser) {
+  const delayed = startLocalPreview('fake', () => new Response(null, { status: 403 }),
+    { competition: true, extraBindings: { FAKE_DELAY_MS: '45000' } })
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 }, reducedMotion: 'reduce' })
+  try {
+    const { origin } = await delayed.ready
+    await page.clock.install()
+    await page.goto(origin + '/')
+    await page.getByLabel('此刻的问题').fill('我想比较出国还是本校读研')
+    const created = page.waitForResponse(response => response.url().endsWith('/api/commands') &&
+      response.request().postDataJSON()?.command?.type === 'start')
+    await page.getByRole('button', { name: '开始认知勘探', exact: true }).click()
+    assert.ok((await created).ok())
+    await page.locator('.answer-prompt').waitFor()
+    const answered = page.waitForResponse(response => response.url().endsWith('/commands') &&
+      response.request().postDataJSON()?.command?.type === 'answer')
+    await page.getByRole('textbox', { name: '自己的回答' }).fill('首轮回答：想先看申请要求')
+    await page.getByRole('button', { name: /^(提交|发送)$/ }).click()
+    assert.ok((await answered).ok())
+    // 首问即时；这一轮的回答让下一问挂起 45 秒。
+    await page.locator('.thread .prism-thinking[data-state="running"]').waitFor()
+    assert.equal(await page.getByRole('button', { name: '重新思考' }).count(), 0)
+    await page.clock.fastForward(31_000)
+    const rethink = page.getByRole('button', { name: '重新思考' })
+    await rethink.waitFor()
+    const posted = page.waitForResponse(response => response.url().endsWith('/commands') &&
+      response.request().postDataJSON()?.command?.type === 'rethink')
+    await rethink.click()
+    assert.ok((await posted).ok())
+    // 重新计时：新一轮等待 30 秒后入口再次出现。
+    await rethink.waitFor({ state: 'hidden' })
+    await page.locator('.thread .prism-thinking-group').last().locator('.prism-thinking[data-state="running"]').waitFor()
+    await page.clock.fastForward(31_000)
+    await rethink.waitFor()
+    console.log('PASS rethink appears after 30 seconds, retries with a fresh timer, repeat clicks tolerated')
+  } finally {
+    await page.close()
+    await delayed.dispose()
+  }
+}
+
 async function checkPersonalCenter(browser, origin, mobile) {
-  const viewport = mobile ? { width: 390, height: 844 } : { width: 1440, height: 900 }
+  const viewport = mobile ? { width: 375, height: 812 } : { width: 1280, height: 880 }
   const page = await browser.newPage({ viewport, reducedMotion: 'reduce' })
   page.setDefaultTimeout(12_000)
   try {
@@ -559,7 +676,7 @@ async function checkPersonalCenter(browser, origin, mobile) {
         min: 0, max: 30, step: 1, unit: '天', initial: 7,
         rule: { routeIds: [routes[1].id], operator: 'min', target: 21 },
       } }, id)
-      return { id, taskId: saved.taskId, archiveId: archived.archiveId }
+      return { id, taskId: saved.taskId, archiveId: archived.archiveId, routes: routes.map(route => route.id) }
     }, { requestIds: Array.from({ length: 7 }, () => uid()), topic: guide.prompt, conditionLabel: guide.conditions[0].label })
     assert.ok(seed.taskId && seed.archiveId, JSON.stringify(seed))
     await page.goto(origin + '/#/profile/assets')
@@ -600,12 +717,48 @@ async function checkPersonalCenter(browser, origin, mobile) {
     await page.goto(origin + '/#/m/' + seed.id + '/lab')
     const adjust = page.locator('button.lab-adjust')
     await adjust.waitFor()
+    const routeIndex = page.getByRole('group', { name: '选择实验路径' })
+    const firstRoute = routeIndex.locator('[data-route="' + seed.routes[0] + '"]')
+    const secondRoute = routeIndex.locator('[data-route="' + seed.routes[1] + '"]')
+    await firstRoute.click()
+    assert.doesNotMatch(await adjust.innerText(), /条 AI 建议/)
+    let explanationRequests = 0
+    page.on('request', request => {
+      if (request.method() === 'POST' && request.url().endsWith('/commands') &&
+        request.postDataJSON()?.command?.type === 'assist' && request.postDataJSON()?.command?.mode === 'ask') {
+        explanationRequests++
+      }
+    })
+    await page.getByRole('button', { name: '解释这个结果', exact: true }).click()
+    await page.locator('.lab-explanation-answer').getByText('如何核实', { exact: true }).waitFor()
+    assert.ok(await page.locator('.lab-explanation-answer').getByText('依据', { exact: true }).count())
+    const layout = await page.locator('.lab-reading-result').evaluate(result => {
+      const copy = result.querySelector('.lab-result-copy').getBoundingClientRect()
+      const answer = result.querySelector('.lab-explanation-answer').getBoundingClientRect()
+      return { width: copy.width, answerWidth: answer.width, answerTop: answer.top, copyBottom: copy.bottom,
+        containerWidth: result.clientWidth, scrollWidth: result.scrollWidth }
+    })
+    assert.ok(layout.width > layout.containerWidth * 0.6 && layout.answerWidth > layout.containerWidth * 0.6)
+    assert.ok(layout.answerTop >= layout.copyBottom && layout.scrollWidth <= layout.containerWidth + 1)
+    const answer = page.locator('.lab-explanation-answer')
+    const originalAnswer = await answer.innerText()
+    const collapse = page.getByRole('button', { name: '收回', exact: true })
+    assert.equal(await collapse.getAttribute('aria-expanded'), 'true')
+    await collapse.click()
+    await answer.waitFor({ state: 'hidden' })
+    const reopen = page.getByRole('button', { name: '展开解释', exact: true })
+    assert.equal(await reopen.getAttribute('aria-expanded'), 'false')
+    await reopen.click()
+    await answer.waitFor()
+    assert.equal(await answer.innerText(), originalAnswer)
+    assert.equal(explanationRequests, 1, 'Reopening an explanation reuses the existing answer')
+    console.log('PASS ' + viewport.width + 'px route explanation, collapse and reopen')
+
     const compare = page.getByRole('button', { name: '查看情景对比', exact: true })
     const actions = page.locator('.lab-reading-tools').getByRole('button')
-    assert.equal(await actions.count(), 2)
-    const main = await adjust.boundingBox()
-    const secondary = await compare.boundingBox()
-    assert.ok(Math.abs(main.y + main.height / 2 - (secondary.y + secondary.height / 2)) < 1)
+    assert.equal(await actions.count(), 1)
+    await compare.waitFor()
+    await secondRoute.click()
     const label = await adjust.getAttribute('aria-label')
     const suggestionCount = label?.match(/^.+，([1-9]\d*) 条 AI 建议$/)
     assert.ok(suggestionCount, 'The adjust button announces the number of AI suggestions')
@@ -613,6 +766,18 @@ async function checkPersonalCenter(browser, origin, mobile) {
     assert.match(await adjust.innerText(), new RegExp('· ' + count + ' 条 AI 建议'))
     await adjust.click()
     const ledger = page.getByRole('dialog').getByRole('region', { name: '条件和影响表' })
+    const heads = ledger.locator('button.condition-head')
+    await heads.first().waitFor()
+    assert.equal(await heads.first().evaluate(head => getComputedStyle(head).minHeight), '44px', 'The published condition styles are loaded')
+    assert.equal(await ledger.locator('button.condition-head[aria-expanded="true"]').count(), 0, 'AI suggestion groups start collapsed')
+    assert.equal(await ledger.getByRole('button', { name:'确认并加入实验', exact:true }).count(), 0, 'Collapsed groups hide their actions')
+    await heads.first().click()
+    assert.equal(await heads.first().getAttribute('aria-expanded'), 'true')
+    assert.equal(await ledger.locator('button.condition-head[aria-expanded="true"]').count(), 1, 'Groups toggle independently')
+    await heads.first().locator('.condition-toggle').click()
+    assert.equal(await heads.first().getAttribute('aria-expanded'), 'false')
+    for (const head of await heads.all()) await head.click()
+    assert.equal(await ledger.locator('button.condition-head[aria-expanded="false"]').count(), 0, 'Several groups can be open together')
     const confirmations = ledger.getByRole('button', { name:'确认并加入实验', exact:true })
     await confirmations.first().waitFor()
     assert.equal(await confirmations.count(), count)
@@ -632,6 +797,7 @@ async function checkPersonalCenter(browser, origin, mobile) {
     assert.ok((await updated).ok())
     await page.reload()
     await adjust.waitFor()
+    await secondRoute.click()
     if (count === 1) {
       assert.equal(await adjust.locator('small').count(), 0)
       assert.equal(await adjust.getAttribute('aria-label'), null)
@@ -646,6 +812,64 @@ async function checkPersonalCenter(browser, origin, mobile) {
     assert.ok(await summary.locator('.phase4-status-tick span').first().evaluate(element =>
       element.scrollWidth <= element.clientWidth + 1 && getComputedStyle(element).textOverflow !== 'ellipsis'))
     console.log('PASS ' + viewport.width + 'px condition confirmation, custom variable and complete change summary after reload')
+
+    await page.getByRole('dialog').filter({ has: page.getByRole('region', { name: '条件和影响表' }) })
+      .getByRole('button', { name: '关闭', exact: true }).click()
+    const controls = page.getByRole('region', { name: '变量控制台', exact: true })
+    const analysis = page.getByRole('region', { name: '当前情景分析', exact: true })
+    await controls.getByRole('button', { name: /添加变量/ }).click()
+    const add = page.getByRole('dialog', { name: '添加变量', exact: true })
+    await add.getByLabel('变量名称', { exact: true }).fill('试点资金')
+    await add.getByLabel('初始值', { exact: true }).fill('2')
+    await add.getByLabel('单位', { exact: true }).fill('千元')
+    await add.getByLabel('阈值', { exact: true }).fill('2')
+    await add.getByRole('button', { name: '添加到实验', exact: true }).click()
+    await add.waitFor({ state: 'hidden' })
+    const funds = controls.locator('[data-variable-id]').filter({ has: page.getByRole('heading', { name: '试点资金', exact: true }) })
+    await funds.getByRole('button', { name: '编辑试点资金', exact: true }).click()
+    const edit = page.getByRole('dialog', { name: '编辑变量', exact: true })
+    await edit.getByLabel('变量名称').fill('试点资金储备')
+    await edit.getByLabel('单位').fill('万元')
+    const editReceipt = page.waitForResponse(res => res.url().endsWith('/commands') &&
+      res.request().method() === 'POST' && res.request().postDataJSON()?.command?.type === 'labEdit')
+    await edit.getByRole('button', { name: '保存修改', exact: true }).click()
+    const editResponse = await editReceipt
+    assert.ok(editResponse.ok(), await editResponse.text())
+    await edit.waitFor({ state: 'hidden' })
+    const edited = controls.locator('[data-variable-id]').filter({ has: page.getByRole('heading', { name: '试点资金储备', exact: true }) })
+    await edited.getByRole('heading', { name: '试点资金储备' }).waitFor()
+    assert.equal(await edited.getByLabel('试点资金储备 数值', { exact: true }).inputValue(), '2')
+
+    await secondRoute.click()
+    const change = analysis.locator('.lab-comparison-status')
+    await change.waitFor()
+    const routeSelector = analysis.getByRole('navigation', { name: '切换分析路线' })
+    await routeSelector.getByRole('button', { name: /用公开数据回答已有问题/ }).click()
+    await routeSelector.getByRole('button', { name: /用公开数据回答已有问题/, pressed: true }).waitFor()
+    await analysis.getByRole('heading', { name: '1.1 · 支持这条路线的理由', exact: true }).waitFor()
+    await controls.getByRole('button', { name: '保存实验情景', exact: true }).click()
+    const save = page.getByRole('dialog', { name: '保存实验情景', exact: true })
+    await save.getByLabel('情景名称', { exact: true }).fill('试点前已保存')
+    await save.getByRole('button', { name: '保存情景', exact: true }).click()
+    await save.waitFor({ state: 'hidden' })
+    await controls.getByRole('button', { name: '恢复初始条件', exact: true }).click()
+    await change.waitFor({ state: 'hidden' })
+    await edited.getByRole('button', { name: '移除试点资金储备', exact: true }).click()
+    await edited.getByRole('button', { name: '确认移除', exact: true }).click()
+    await edited.waitFor({ state: 'hidden' })
+    await compare.click()
+    await page.getByRole('button', { name: '比较方案', exact: true, pressed: true }).waitFor()
+    await page.getByRole('button', { name: '情景条件对照', exact: true }).click()
+    await page.getByRole('heading', { name: '方案与情景对照', exact: true }).waitFor()
+    await page.getByRole('checkbox', { name: '试点前已保存', exact: true }).check()
+    const table = page.getByRole('table')
+    assert.match(await table.innerText(), /试点前已保存/)
+    assert.match(await table.innerText(), /试点资金储备 · 2 万元/)
+    assert.match(await table.innerText(), /等待另一条路线答复的天数 · 23 天/)
+    assert.match(await table.innerText(), /等待另一条路线答复的天数 · 7 天/)
+    console.log('PASS ' + viewport.width + 'px inline variable add, edit, remove, route analysis, reset and frozen scenario comparison')
+    await page.getByRole('button', { name: '← 返回实验室', exact: true }).click()
+    await controls.waitFor()
 
     // The lab can have an active assistant task without a board chain.
     await page.evaluate(() => sessionStorage.setItem('test-assessment', JSON.stringify({ generating: true, understanding: 59 })))
@@ -666,10 +890,30 @@ async function assertOnlineCopy(page) {
   assert.doesNotMatch(await page.locator('body').innerText(), /演示|模拟对话|本地数据|固定回放/)
 }
 
+async function checkEmptyDesktopVoyage(browser, origin) {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } })
+  try {
+    await page.goto(origin)
+    await page.getByRole('button', { name: '认知时间机器', exact: true }).click()
+    await page.getByText('还没有保存的判断。', { exact: true }).waitFor()
+    const voyage = page.frameLocator('.river-voyage-frame')
+    const sail = voyage.getByRole('button', { name: '顺流而下', exact: true })
+    await sail.waitFor()
+    assert.equal(await voyage.locator('#next-stop').count(), 0)
+    assert.equal(await voyage.locator('#mooring').isVisible(), false)
+    assert.equal(await voyage.locator('#counter').innerText(), '')
+    await sail.click()
+    await voyage.getByRole('button', { name: '暂停顺流', exact: true }).waitFor()
+  } finally {
+    await page.close()
+  }
+}
+
 const browser = await chromium.launch({ channel: 'chrome', executablePath: process.env.CHROMIUM_EXECUTABLE })
 const runtime = startLocalPreview('fake', () => new Response(null, { status: 403 }), { competition: true })
 try {
   const { origin } = await runtime.ready
+  await checkEmptyDesktopVoyage(browser, origin)
   await checkPersonalCenter(browser, origin, false)
   await checkPersonalCenter(browser, origin, true)
   await checkWorkspaceRetries(browser, { viewport: { width: 1280, height: 800 } }, origin)
@@ -752,6 +996,13 @@ try {
       } finally {
         await freshVisitor.close()
       }
+      const revisePage = await browser.newPage(settings)
+      try {
+        await revisePage.addInitScript(injectLegacyOptions, { legacyOptions: [] })
+        await checkReviseAndRethink(revisePage, origin)
+      } finally {
+        await revisePage.close()
+      }
       console.log('PASS ' + width + 'px concrete answers unlock and open the board within four rounds with fake upstream')
       console.log('PASS ' + width + 'px follow-up options, multiple choices and free text in one submission')
     }
@@ -814,6 +1065,7 @@ try {
     console.log('PASS ' + viewport.width + 'px edited replay topic keeps the live failure and offers retry')
     await page.close()
   }
+  await checkRethinkRetry(browser)
   const secureRuntime = startLocalPreview('fake', () => new Response(null, { status: 403 }), { competition: true, https: true })
   try {
     await checkWebKitStartup((await secureRuntime.ready).origin)

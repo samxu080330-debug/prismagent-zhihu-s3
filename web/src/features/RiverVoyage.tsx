@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import painting from '../../artwork/river-voyage.html?raw'
 import type { Version } from '../domain/types'
+import { savedJudgmentTitle } from '@prism/shared/domain/rules'
 
 // The same offline painting runs in the standalone design, the app and the combined demo.
 // Its iframe owns the canvases and their animation lifecycle. History owns every version and action.
@@ -17,7 +18,7 @@ type Scene = {
 }
 
 export function RiverVoyage({ versions, bookmark, onOpen, active = true, restoreFocus }: {
-  versions: Pick<Version, 'id' | 'time' | 'number' | 'topic' | 'stance'>[]
+  versions: Pick<Version, 'id' | 'time' | 'number' | 'topic' | 'stance' | 'known' | 'reasons'>[]
   bookmark: RefObject<RiverPosition | null>
   onOpen: (id: string) => void
   active?: boolean
@@ -29,10 +30,11 @@ export function RiverVoyage({ versions, bookmark, onOpen, active = true, restore
   useLayoutEffect(() => { open.current = onOpen }, [onOpen])
   const rows = useMemo(() => [...versions]
     .sort((a, b) => Number(new Date(b.time)) - Number(new Date(a.time)) || b.number - a.number || a.id.localeCompare(b.id))
-    .map(v => ({
-      id: v.id, version: v.number, date: dateFormat.format(new Date(v.time)).replaceAll('/', '.'),
-      short: v.stance || v.topic, stance: v.stance || v.topic,
-    })), [versions])
+    .map(v => {
+      const title = savedJudgmentTitle(v)
+      return { id: v.id, version: v.number, date: dateFormat.format(new Date(v.time)).replaceAll('/', '.'),
+        short: title, stance: title }
+    }), [versions])
 
   useLayoutEffect(() => {
     if (!scene) return

@@ -113,8 +113,8 @@ function outbound(runId: string, kind: 'A1' | 'A3', inputBound: number) {
 const peak = Date.parse('2026-11-27T02:00:00Z')
 const date = '20261127'
 it.each([
-  { settled: 9_970_000, kind: 'A1', input: 7_600, reserve: 23_200, count: 2, sends: 1 },
-  { settled: 9_990_000, kind: 'A1', input: 7_600, reserve: 23_200, count: 2, sends: 0 },
+  { settled: 9_970_000, kind: 'A1', input: 7_600, reserve: 27_200, count: 2, sends: 1 },
+  { settled: 9_990_000, kind: 'A1', input: 7_600, reserve: 27_200, count: 2, sends: 0 },
   // A3 reserves 40,000 micro-CNY for output; input sets the exact send boundary.
   { settled: 9_700_000, kind: 'A3', input: 17_500, reserve: 75_000, count: 4, sends: 4 },
   { settled: 9_700_000, kind: 'A3', input: 22_000, reserve: 84_000, count: 4, sends: 3 },
@@ -152,10 +152,10 @@ it.each([
   await expect(attempt(runId)).rejects.toThrow('send_denied')
   expect(dispatch).toHaveBeenCalledTimes(1)
   expect(await metrics.settle({ runId })).toEqual({ actualCostMicroCny: null, releasedMicroCny: 0 })
-  expect(await balances()).toEqual([9_970_000, 23_200, 6_800])
+  expect(await balances()).toEqual([9_970_000, 27_200, 2_800])
   const usage = { runId, inputTokens: 4_000, cachedInputTokens: 0, outputTokens: 500 }
   for (let delivery = 0; delivery < 2; delivery++) {
-    expect(await metrics.settle(usage)).toEqual({ actualCostMicroCny: 12_000, releasedMicroCny: 11_200 })
+    expect(await metrics.settle(usage)).toEqual({ actualCostMicroCny: 12_000, releasedMicroCny: 15_200 })
     expect(await balances()).toEqual([9_982_000, 0, 18_000])
   }
   const [settledMicroCny,reservedMicroCny]=await balances()

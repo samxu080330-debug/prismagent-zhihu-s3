@@ -2,6 +2,7 @@ import { V2ProfileChecklist } from './profile.ts'
 import type { A1 } from '../schemas/tools.ts'
 import type {
   OfflineCondition as Condition,
+  OfflineVersion,
   Judgment,
   RuleMatter as Matter,
   Note,
@@ -14,6 +15,33 @@ import type {
 } from './types.ts'
 
 export const layers = ['表层', '中层', '深层'] as const
+
+export function recordedLeaning(matter: Pick<Matter, 'known' | 'routeLedger'>) {
+  const concrete = (text?: string) => {
+    const value = text?.trim()
+    return value && !/^(?:保持原倾向|改变判断|暂不判断|暂时没有倾向|没有倾向|尚未确定|不确定|未记录)[。.]?$/u.test(value)
+      ? value : undefined
+  }
+  return concrete(matter.known?.lean) ?? concrete(matter.routeLedger?.find(route =>
+    route.lean && route.status === 'accepted' && !route.basedOnOldTopic)?.label)
+}
+
+/** 时间机器的标签概括保存的判断，版本详情保留原文。 */
+export function savedJudgmentTitle(version: Pick<OfflineVersion, 'topic' | 'stance' | 'known' | 'reasons'>): string {
+  const firstSentence = (text: string | undefined) =>
+    text?.trim().split(/[。！？\r\n]/u).find(part => part.trim())?.trim()
+  const stance = version.stance?.trim()
+  const topic = firstSentence(version.topic)
+  const reason = version.reasons?.map(item => firstSentence(item.text)).find(Boolean)
+  if (stance === '保持原倾向') {
+    const lean = firstSentence(recordedLeaning({known:version.known ?? {}}))
+    if (lean) return lean
+    return reason ? '判断依据：' + reason : topic || '保留原判断'
+  }
+  if (stance === '改变判断') return reason ? '改判依据：' + reason : topic || '已调整判断'
+  if (stance === '暂不判断' || stance === '暂时没有倾向') return topic ? '暂缓判断：' + topic : '暂缓判断'
+  return firstSentence(stance) || topic || '未命名判断'
+}
 
 /** 追问选项只列出具体答案，自述入口由输入框提供。 */
 export function filterQuestionOptions<T extends { text: string }>(items: readonly T[]): T[] {
@@ -331,6 +359,16 @@ export function changes(a: Judgment, b: Judgment) {
     })
   })
 }
+export type JudgmentDiff = ReturnType<typeof changes>[number]
+
+/**
+ * 用户确认的变化类型绑定到这一组差异的实际内容：差异增删或文字变化即失效。
+ * 只按差异本身计算，浏览器与服务端才能算出同一个值——引用授权编号只有服务端知道。
+ */
+export function comparisonSignature(diffs: JudgmentDiff[]) {
+  return JSON.stringify(diffs.map(({ id, left, right }) => [id, left ?? null, right ?? null]).sort())
+}
+
 export function sessionNotes(m: Matter) {
   // This is the only history-backed input available to the scripted explanation.
   return {

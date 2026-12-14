@@ -7,7 +7,7 @@ import { A1_CHAT_TOOL, MODEL_TOOL_DEFINITIONS, type ToolKind } from '@prism/shar
 
 /** 02 §3.5 表：每种调用的 max_tokens（O）。A3 的两批共用同一个值。 */
 export const MAX_TOKENS: Readonly<Record<ToolKind, number>> = {
-  A1: 1000,
+  A1: 1500,
   A2: 8000,
   A3: 5000,
   A4: 6000,

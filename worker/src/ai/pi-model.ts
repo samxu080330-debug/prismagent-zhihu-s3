@@ -156,7 +156,7 @@ async function fetchDeepSeek(request: Request, signal: AbortSignal): Promise<Res
 }
 
 export function attemptModels(spec: RunSpec, messages: ChatMessage[], hooks: AttemptHooks,
-  signal: AbortSignal, fake: boolean, apiKey?: string) {
+  signal: AbortSignal, fake: boolean, apiKey?: string, seam: { fakeDelayMs?: number } = {}) {
   const models = createModels()
   models.setProvider(provider)
   const stream = models.streamSimple.bind(models)
@@ -223,7 +223,10 @@ export function attemptModels(spec: RunSpec, messages: ChatMessage[], hooks: Att
           return completionFrames(spec, output, false)
         }
         return sendAttempt(spec, new Request(input, init), hooks, signal,
-          request => fake ? request.json().then(body => fakeCompletion(spec, body))
+          request => fake ? request.json().then(async body => {
+            if (seam.fakeDelayMs) await new Promise(resolve => setTimeout(resolve, seam.fakeDelayMs))
+            return fakeCompletion(spec, body)
+          })
             : fetchDeepSeek(request, signal),
           fake ? 'fake' : 'live', step)
       },

@@ -20,7 +20,7 @@ it('预留最终 UTF-8 请求字节且许可返回后才发出原 body', async (
   const body = await request.clone().text()
   const reserve = vi.fn(async (params: ReserveParams) => {
     operations.push('reserve')
-    expect(params).toEqual({ runId: spec.runId, inputBytes: new TextEncoder().encode(body).length + 16 * 3 + 512, outputTokens: 1000 })
+    expect(params).toEqual({ runId: spec.runId, inputBytes: new TextEncoder().encode(body).length + 16 * 3 + 512, outputTokens: MAX_TOKENS.A1 })
     return { granted: true, reservedMicroCny: 10 }
   })
   await sendAttempt(spec, request, { reserve, granted: () => operations.push('granted'), fail: vi.fn() },

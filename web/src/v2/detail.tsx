@@ -183,7 +183,7 @@ export function V2DetailVariableRatings({ annotationKey, entry, annotate }: any)
   );
 }
 
-export function V2DetailClue({ item, layerIndex, entry, annotate }: any) {
+export function V2DetailClue({ item, layerIndex, blindSpotNumber, entry, annotate }: any) {
   const { m: matter, view, run, go } = E();
   const [editing, setEditing] = l.useState(false);
   const [text, setText] = l.useState("");
@@ -230,7 +230,7 @@ export function V2DetailClue({ item, layerIndex, entry, annotate }: any) {
           status && v2DetailElement("span", { className: "v2d-tag" }, status),
           condition && v2DetailElement("span", { className: "v2d-tag" }, condition.verified == null ? "条件待核实" : "条件已核实")
         ),
-        v2DetailElement("h3", null, item.text)
+        v2DetailElement("h3", null, blindSpotNumber ? `盲区 ${blindSpotNumber} · ${item.text}` : item.text)
       ),
       canPick && v2DetailElement("label", { className: "v2d-pick" },
         v2DetailElement("input", {
@@ -407,8 +407,11 @@ export function V2LayerDetail({ layerIndex, layers, explored, onBack, onOpen, on
               v2DetailElement("h3", null, "本层笔记"),
               v2DetailElement(V2DetailActions, { annotationKey: emptyKey, entry: annotations[emptyKey], annotate: onAnnotate })
             ),
-            items.map((item: any) => v2DetailElement(isEvidence && !F(item) ? V2DetailEvidence : V2DetailClue , {
-              key: item.id, item, layerIndex, entry: annotations[layerIndex + ":" + item.id], annotate: onAnnotate
+            items.map((item: any, index: number) => v2DetailElement(isEvidence && !F(item) ? V2DetailEvidence : V2DetailClue , {
+              key: item.id, item, layerIndex, entry: annotations[layerIndex + ":" + item.id], annotate: onAnnotate,
+              blindSpotNumber: layerIndex === 3 && !F(item)
+                ? items.slice(0, index + 1).filter((clue: any) => !F(clue)).length
+                : undefined
             })),
             isEvidence && v2DetailElement(V2DetailMaterial, { available: matter.clues.some((item: any) => item.status !== "不相关") })
           ),

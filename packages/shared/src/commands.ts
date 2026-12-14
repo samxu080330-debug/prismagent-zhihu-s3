@@ -19,6 +19,10 @@ export const COMMAND_SPECS = {
   answer: { channel: 'M', revision: 'never' },
   retractAnswer: { channel: 'M', revision: 'never' },
   undoAnswer: { channel: 'M', revision: 'never', added: true },
+  // 回到前面的题目修改当时的回答；其后已提交的回答保留，由 A1 结合新回答继续提问。
+  reviseAnswer: { channel: 'M', revision: 'never', added: true },
+  // 当前一轮长时间没有输出时，作废卡住的提问任务并按原上下文重新请求。
+  rethink: { channel: 'M', revision: 'never', added: true },
   continueChat: { channel: 'M', revision: 'never' },
   askSlot: { channel: 'M', revision: 'never' },
   // expectedRevision 取自主张编辑器打开时的 Matter.topicRevision。
@@ -43,6 +47,7 @@ export const COMMAND_SPECS = {
   conditionEffect: { channel: 'M', revision: 'always', added: true },
   labValue: { channel: 'M', revision: 'never' },
   labAdd: { channel: 'M', revision: 'never' },
+  labEdit: { channel: 'M', revision: 'never', added: true },
   labRemove: { channel: 'M', revision: 'never' },
   labReset: { channel: 'M', revision: 'never' },
   reason: { channel: 'M', revision: 'always' },
@@ -101,9 +106,10 @@ export const COMMANDS_NO_INTERFACE: readonly CommandName[] = commandNames.filter
 /** 无条件必填；条件命令须用 requiresRevision 检查实际操作。 */
 export const REVISION_REQUIRED_COMMANDS: readonly CommandName[] = commandNames.filter(name => specs[name].revision === 'always')
 
-export function requiresRevision<C extends { type: CommandName; op?: string; id?: string; key?: string; mode?: string }>(command: C): boolean {
+export function requiresRevision<C extends { type: CommandName; op?: string; id?: string; key?: string; mode?: string; routeId?: string }>(command: C): boolean {
   const rule = specs[command.type].revision
-  if (rule === 'onEffects') return command.mode === 'effects'
+  // 指定路线的提问绑定那一刻的实验结果；结果一变就要重新提问，不能沿用旧修订号。
+  if (rule === 'onEffects') return command.mode === 'effects' || (command.mode === 'ask' && command.routeId !== undefined)
   if (rule === 'onReview') return command.key === 'decision-review'
   if (rule === 'onEdit') return command.type === 'clue' ? command.op === 'edit' : command.id !== undefined
   return rule === 'always'

@@ -7,8 +7,11 @@ import { ConditionLedger, LedgerCompareTable, LedgerReasonEdit, RouteLedger, Top
 import * as l from 'react'
 import type { LabVariableSpec } from '../domain/types'
 import { useExperimentRecords } from '../api/competition'
+import { routeConditionSuggestions, routeLabVariables } from '../api/conditionView'
 import { Config as Ne } from '../features/Lab'
 import { Dialog as LabDialog } from '../ui/Dialog'
+import { LabScenarioWorkspace, LabVariableMetadata } from '../ui/labScenario'
+import '../ui/conditionLedger.css'
 import { useV2Session as E } from '../ui/context'
 import { G as M } from '../ui/glyphs'
 import { useMedia } from '../ui/useMedia'
@@ -16,7 +19,7 @@ import { V2ProfileReferences, V2ProfileScrollTarget } from './center'
 import { V2LabConditionLimit, V2LabFillValues, V2LabPlans, V2LabScenarioName, V2LabStateLabels, V2LabVariableText, V2LabVariables } from './labState'
 import { V2LabRoad } from './road'
 import { PdfLabRoad } from './pdfRoad'
-import { LabReading, LabLiveResults, UnassociatedReasons } from './LabReading'
+import { LabReading, LabLiveResults } from './LabReading'
 import { V2El } from './workspace'
 
 export const v2LabControlsEl = l.createElement;
@@ -125,7 +128,7 @@ export function V2LabConstraintControl({variable, value, onChange, descriptionId
   );
 }
 
-export function V2LabVariableRow({variable, value, onChange, onRemove}: any) {
+export function V2LabVariableRow({variable, value, onChange, onRemove, onEdit, order}: any) {
   const [removing, setRemoving] = l.useState(false);
   const [busy, setBusy] = l.useState(false);
   const removedButton = l.useRef<any>(null);
@@ -161,7 +164,8 @@ export function V2LabVariableRow({variable, value, onChange, onRemove}: any) {
   }
   return v2LabControlsEl("section", {className:"v2-lab-variable","data-variable-id":id,"aria-label":label || configLabel},
     v2LabControlsEl("div", {className:"v2-lab-variable-head"},
-      v2LabControlsEl("h3", null, label),
+      v2LabControlsEl("h3", null, order && v2LabControlsEl("span",{className:"lab-variable-order","aria-hidden":true},order), label),
+      custom && !locked && onEdit ? v2LabControlsEl(LabVariableMetadata,{variable,run:onEdit}) : null,
       status ? v2LabControlsEl("span", {className:"v2-lab-variable-state", "data-state":checked ? "verified" : locked ? "locked" : "empty"}, status) : null,
       custom && onRemove ? v2LabControlsEl("button", {
         type:"button", ref:removedButton, className:"v2-lab-remove-variable", hidden:removing,
@@ -312,7 +316,7 @@ export function V2LabVariableEditor({routes, onClose, onAdd}: any) {
 }
 
 export function V2LabControls({
-  variables = [], values = {}, routes = [], onChange, onAdd, onRemove, onReset, onSave, onEditSetup, ready = true, profileItems = [], initialExpanded = false
+  variables = [], values = {}, routes = [], onChange, onAdd, onRemove, onEdit, onReset, onSave, onEditSetup, onInspectRoute, ready = true, profileItems = [], initialExpanded = false
 }: any) {
   const [expanded, setExpanded] = l.useState(initialExpanded);
   l.useEffect(()=>{if(initialExpanded)setExpanded(true);},[initialExpanded]);
@@ -333,16 +337,18 @@ export function V2LabControls({
     v2LabControlsEl("header",{className:"v2-lab-controls-header"},
       v2LabControlsEl("div",{className:"v2-lab-controls-title"},
         v2LabControlsEl(V2LabControlIcon,{name:"sliders",size:19}),
-        v2LabControlsEl("h2",{id:headingId},"变量控制台")
+        v2LabControlsEl("h2",{id:headingId},"变量控制台（"+variables.length+" 项）")
       ),
-      ready && onAdd ? v2LabControlsEl("button",{type:"button",className:"v2-lab-console-add",onClick:()=>setAdding(true)},
-        v2LabControlsEl(V2LabControlIcon,{name:"plus",size:15}),"添加变量") : null
+      ready && onAdd ? v2LabControlsEl("div",{className:"lab-console-actions"},
+        v2LabControlsEl("button",{type:"button",className:"v2-lab-console-add",onClick:()=>setAdding(true)},
+          v2LabControlsEl(V2LabControlIcon,{name:"plus",size:15}),"添加变量"),
+        onInspectRoute && v2LabControlsEl("button",{type:"button",className:"lab-adjust","aria-haspopup":"dialog",onClick:onInspectRoute},"检验这条路的条件")) : null
     ),
     ready
       ? v2LabControlsEl(l.Fragment,null,
         v2LabControlsEl("div",{className:"v2-lab-controls-list",id:listId},
-          variables.slice(0,expanded ? variables.length : firstCount).map((variable: any)=>v2LabControlsEl(V2LabVariableRow,{
-            key:variable.id,variable,value:values[variable.id],onChange:change,onRemove
+          variables.slice(0,expanded ? variables.length : firstCount).map((variable: any,index: number)=>v2LabControlsEl(V2LabVariableRow,{
+            key:variable.id,variable,value:values[variable.id],onChange:change,onRemove,onEdit,order:String(index+1).padStart(2,"0")
           })),
           !variables.length ? v2LabControlsEl("p",{className:"v2-lab-controls-empty"},"添加一个变量，看看相关方案会怎样。") : null
         ),
@@ -467,12 +473,12 @@ export function V2LabSnapshot(pin: any,index: any) {
   return {id:pin.id,name:pin.name||"已固定情景 "+(index+1),inputs,plans};
 }
 
-export function V2LabComparison({matter,scenario,plans,variables,values,active}: any) {
+export function V2LabComparison({matter,scenario,plans,variables,values,active,initialMode}: any) {
   const {assetTarget}=E();
-  const [mode,setMode]=l.useState("scenarios");
+  const [mode,setMode]=l.useState(initialMode??"plans");
   const [planIds,setPlanIds]=l.useState<any>(null);
   const [snapIds,setSnapIds]=l.useState(assetTarget?.kind==="scenario"?["current",assetTarget.id]:["initial","current"]);
-  l.useEffect(()=>{if(assetTarget?.kind==="scenario"){setMode("scenarios");setSnapIds(["current",assetTarget.id]);}},[assetTarget]);
+  l.useEffect(()=>{setMode(initialMode??"plans");if(initialMode==="scenarios"&&assetTarget?.kind==="scenario")setSnapIds(["current",assetTarget.id]);},[assetTarget,initialMode]);
   const [focusRoute,setFocusRoute]=l.useState<any>(null);
   const picks=planIds??plans.map((plan: any)=>plan.route.id);
   const baseline=V2LabFillValues(matter,variables,matter.labV2?.baseline??{});
@@ -493,7 +499,7 @@ export function V2LabComparison({matter,scenario,plans,variables,values,active}:
     V2El("header",null,V2El("div",null,V2El("h2",{id:"v2-lab-compare-title"},"比较与回看"),
       V2El("p",{className:"v2-lab-muted"},"按条件和依据对照，保留各方案的不确定性。")),
       V2El("div",{className:"v2-lab-compare-tabs",role:"group","aria-label":"比较方式"},
-        [["plans","比较方案"],["scenarios","情景对照"]].map(([id,label]: any)=>V2El("button",{key:id,"aria-pressed":id===mode,onClick:()=>setMode(id)},label)))),
+        [["plans","比较方案"],["scenarios","情景条件对照"]].map(([id,label]: any)=>V2El("button",{key:id,"aria-pressed":id===mode,onClick:()=>setMode(id)},label)))),
     mode==="plans"
       ? V2El("div",{className:"v2-lab-compare-picks",role:"group","aria-label":"要比较的方案"},
         plans.map((plan: any)=>V2El("label",{key:plan.route.id},
@@ -558,10 +564,14 @@ export function V2LabPage() {
   const writes=l.useRef(new Set());
   const initialEdit=l.useRef<any>(null);
   const [panel,setPanel]=l.useState<"conditions" | "detail" | "compare" | null>(null);
+  const [compareMode,setCompareMode]=l.useState('plans');
   const ready=matter.labReady&&!matter.setup&&!setup;
   const variables=V2LabVariables(matter,scenario);
   const values=V2LabFillValues(matter,variables,Object.fromEntries(Object.entries(pending).map(([id,next]: any)=>[id,next.value])));
   const plans=ready?V2LabPlans(matter,scenario,variables,values):[];
+  const baseline=V2LabFillValues(matter,variables,matter.labV2?.baseline??{});
+  const changes=variables.filter((variable: {id:string;locked?:boolean})=>!variable.locked&&!Object.is(values[variable.id],baseline[variable.id]))
+    .map((variable: any)=>({variable,from:baseline[variable.id],to:values[variable.id]}));
   const signatures=JSON.stringify(plans.map((plan: any)=>[plan.route.id,plan.signature]));
   const previous=l.useRef<any>(null);
   const resetFlash=l.useRef<any>(null);
@@ -581,7 +591,7 @@ export function V2LabPage() {
   l.useEffect(()=>()=>clearTimeout(resetFlash.current),[]);
   l.useEffect(()=>{
     if (!ready || !assetTarget) return;
-    if (assetTarget.kind==="scenario") setPanel("compare");
+    if (assetTarget.kind==="scenario") {setCompareMode("scenarios");setPanel("compare");}
     if (assetTarget.kind==="variable") setPanel("conditions");
   },[assetTarget,ready]);
   l.useEffect(()=>{
@@ -650,7 +660,6 @@ export function V2LabPage() {
     <div className="v2-lab-setup" ref={initialEdit}>
       <div className="v2-lab-setup-intro"><p>选择同一个决策起点上的不同路径，再加入条件做比较。</p>
         {matter.labReady && !matter.setup && <button className="v2-secondary" onClick={()=>setSetup(false)}>返回实验</button>}</div>
-      <UnassociatedReasons reasons={matter.setup?.unassociatedReasons ?? matter.reasons.filter(reason => reason.associationStatus)}/>
       {matter.routeLedger
         ? <RouteLedger key={matter.id} matter={matter} run={run} React={l} H={l.createElement} entry finish={()=>setSetup(false)}/>
         : <Ne key={matter.id} finish={()=>setSetup(false)}/>}
@@ -658,28 +667,36 @@ export function V2LabPage() {
     <button className="v2-plain" onClick={assistant}>打开勘探助手</button>
   </main>;
   const Road=pdfRoad?PdfLabRoad:V2LabRoad;
+  const routeVariables=routeLabVariables(matter,variables,scenario,active.route.id);
+  const routeVariableIds=new Set(routeVariables.map(variable=>variable.id));
+  const controls=<V2LabControls variables={[...routeVariables,...variables.filter((variable: {id:string})=>!routeVariableIds.has(variable.id))]} values={values} routes={matter.routes}
+    initialExpanded={assetTarget?.kind==="variable" || variables.some((variable: {custom?:boolean})=>variable.custom)}
+    onChange={update} onAdd={async (spec: LabVariableSpec)=>!!await run({type:"labAdd",spec})} onEdit={run}
+    onRemove={(id: string)=>run({type:"labRemove",id})} onReset={reset} onSave={()=>setDialog("save")}
+    onEditSetup={toggleSetup} onInspectRoute={panel!=="conditions"?()=>setPanel("conditions"):undefined} ready/>;
   return <main className="v2-lab-page reading-page" id="v2-main" aria-labelledby="v2-lab-title">
     <TopicBasisBanner H={l.createElement} matter={matter} area="lab" run={run} go={go}/>
     <LabReading reasons={matter.reasons} changedVariable={lastVariable} topic={matter.topic} plans={plans} active={active} icon={V2LabControlIcon}
       graphic={<Road plans={plans} active={active.route.id} point={selectedPoint?.id} changed={changed} onSelect={choose}/>}
-      select={choose} adjust={()=>setPanel("conditions")} suggestionCount={matter.conditionSuggestions?.length ?? 0}
-      compare={()=>setPanel("compare")} inspect={()=>setPanel("detail")}
+      select={choose} adjust={()=>setPanel("conditions")} suggestionCount={routeConditionSuggestions(matter,active.route.id).length}
+      savingValues={Object.keys(pending).length>0}
+      compare={()=>{setCompareMode("plans");setPanel("compare");}} inspect={()=>setPanel("detail")}
+      matter={matter} run={run}
       explore={returnForClue} assistant={assistant} judge={openJudge}
       notice={lacksLink?"已记录「"+last.label+"」，暂缺它与当前道路的关联依据。":undefined}/>
+    {panel!=="conditions" && <LabScenarioWorkspace matter={matter} plan={active} plans={plans}
+      changed={changes.length>0} controls={controls}
+      onSelectRoute={(routeId: string)=>choose(routeId)}/>}
     {panel==="conditions" && <LabDialog title="调整条件" close={()=>setPanel(null)} mode="drawer">
-      <ConditionLedger matter={matter} run={run} React={l} H={l.createElement}/>
-      <V2LabControls variables={variables} values={values} routes={matter.routes}
-        initialExpanded={assetTarget?.kind==="variable" || variables.some(variable=>variable.custom)}
-        onChange={update} onAdd={async (spec: LabVariableSpec)=>!!await run({type:"labAdd",spec})}
-        onRemove={(id: string)=>run({type:"labRemove",id})} onReset={reset} onSave={()=>setDialog("save")}
-        onEditSetup={toggleSetup} ready/>
+      <ConditionLedger matter={matter} run={run} React={l} H={l.createElement} activeRoute={active.route.id}/>
+      {controls}
       <LabLiveResults plans={plans} reasons={matter.reasons} changedVariable={lastVariable}/>
       {matter.profiles.length>0 && <V2ProfileReferences compact/>}
       <V2LabReferences matter={matter}/>
     </LabDialog>}
-    {panel==="compare" && <LabDialog title="查看情景对比" close={()=>setPanel(null)} mode="drawer">
+    {panel==="compare" && <LabDialog title="方案与情景对照" close={()=>setPanel(null)} mode="drawer">
       <div className="lab-comparison-pane">
-        <V2LabComparison matter={matter} scenario={scenario} plans={plans} variables={variables} values={values} active={active.route.id}/>
+        <V2LabComparison matter={matter} scenario={scenario} plans={plans} variables={variables} values={values} active={active.route.id} initialMode={compareMode}/>
         <div className="lab-pane-actions"><button onClick={()=>setDialog("save")}>保存实验情景</button>
           <button onClick={()=>setDialog("archive")}>存入时间机器</button>
           <button className="primary" onClick={openJudge}>形成我的判断</button></div>

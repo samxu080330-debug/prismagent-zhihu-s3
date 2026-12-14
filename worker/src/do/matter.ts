@@ -14,9 +14,9 @@ import { installSelectedProfiles, type SelectedProfile } from '../modules/b7/sel
 import { detachProfile, carryToExplore } from '../modules/b2/context-return'
 import { deliverClaimTitle, editClaim, reframeTopic, repairOldClaim } from '../modules/b2/edit-claim'
 import { askSlot, retractAnswer } from '../modules/b2/targeted-question'
-import { assistLab } from '../modules/b5/assistant'
+import { assistLab, routeAskCurrent } from '../modules/b5/assistant'
 import { carryFromBoard } from '../modules/b5/carry'
-import { addVariable, removeVariable, resetLab, editReason, linkReason } from '../modules/b5/controls'
+import { addVariable, editVariable, removeVariable, resetLab, editReason, linkReason } from '../modules/b5/controls'
 import { referenceMissing, requestedLabReferences } from '../modules/b5/reference-conditions'
 import { referencesAllowed, saveScenario, sourcesAllowed } from '../modules/b5/scenario'
 import { setLabValue } from '../modules/b5/values'
@@ -24,7 +24,7 @@ import { configureLab } from '../modules/b5/configuration'
 import { changeEffect, editCondition, routeCommand } from '../modules/b5/ledger-command'
 import { correctFact, undoFact } from '../modules/b5/facts'
 import { resolvePendingChange } from '../modules/b2/pending-change'
-import { assistFact, continueChat, recordAnswer, undoAnswer } from '../modules/b2/answers'
+import { assistFact, continueChat, recordAnswer, rethinkTurn, reviseAnswer, undoAnswer } from '../modules/b2/answers'
 import { boardAction } from '../modules/b3/board-actions'
 import { flushBoardRevocations, revokeBoardReference } from '../modules/b3/board-reference'
 import { startBoard } from '../modules/b3/board'
@@ -369,8 +369,10 @@ export class MatterDO extends DurableObject<Env> {
       WHERE t.matter_id=? AND t.target_id=? AND t.purpose='assist_answer' AND m.is_done=0
       AND r.run_id=? AND r.status='running' AND t.status='running' AND r.attempt=t.attempt_count AND t.input_digest=? AND t.deadline_at>?`,
       matterId,target,runId,digest,Date.now()).toArray()[0]
-    return !!task && referencesAllowed(sql, this.env, matterId, String(task.user_id),
-      this.ctx.storage.kv.get<string[]>('lab:ask-refs:' + target) ?? [])
+    return !!task && routeAskCurrent(sql, matterId, target) &&
+      await referencesAllowed(sql, this.env, matterId, String(task.user_id),
+        this.ctx.storage.kv.get<string[]>('lab:ask-refs:' + target) ?? []) &&
+      routeAskCurrent(sql, matterId, target)
   }
 
   private async command(request: Request, traceId: string): Promise<Response> {
@@ -414,8 +416,8 @@ export class MatterDO extends DurableObject<Env> {
     const refs = requestedLabReferences(sql, matterId, command)
     const grantsValid = !refs.length || await referencesAllowed(sql, this.env, matterId, userId, refs)
     const classify = command.type === 'assist' && command.mode === 'fact'
-    const revisesClaims = ['clue', 'route', 'reason', 'configure', 'labCarry', 'resolvePendingChange', 'correct', 'undo', 'undoAnswer'].includes(command.type)
-    if (revisesClaims || classify || command.type === 'assist' && (command.mode === 'ask' || command.mode === 'effects') || ['editClaim', 'answer', 'continueChat', 'askSlot', 'retractAnswer', 'detachProfile', 'board', 'material', 'clue', 'carryToExplore', 'labSaveScenario'].includes(command.type)) await this.runs.arm(Date.now() + 1000)
+    const revisesClaims = ['clue', 'route', 'reason', 'configure', 'labCarry', 'resolvePendingChange', 'correct', 'undo', 'undoAnswer', 'reviseAnswer'].includes(command.type)
+    if (revisesClaims || classify || command.type === 'assist' && (command.mode === 'ask' || command.mode === 'effects') || ['editClaim', 'answer', 'reviseAnswer', 'rethink', 'continueChat', 'askSlot', 'retractAnswer', 'detachProfile', 'board', 'material', 'clue', 'carryToExplore', 'labSaveScenario'].includes(command.type)) await this.runs.arm(Date.now() + 1000)
     const outcome = this.ctx.storage.transactionSync(() => {
       const now = Date.now()
       const state = sql.exec('SELECT * FROM matter_state WHERE matter_id = ?', matterId).toArray()[0]
@@ -427,13 +429,13 @@ export class MatterDO extends DurableObject<Env> {
         if (!grantsValid || requestedLabReferences(sql, matterId, command).some(id => !refs.includes(id))) return referenceMissing()
         const result = command.type === 'labSaveScenario' ? saveScenario(context, baseAllowed) : this.runMatterCommand(context)
         if (revisesClaims && !(command.type === 'route' && 'targets' in command) || command.type === 'board') enqueueMaterialRechecks(sql, matterId, now)
-        if ((classify || command.type === 'answer' && !command.skip) && typeof result.data.taskId === 'string') {
+        if ((classify || ['answer', 'reviseAnswer'].includes(command.type) && !command.skip) && typeof result.data.taskId === 'string') {
           this.runs.captureClassification(result.data.taskId, matterId)
         }
         return result
       })
     })
-    if (['detachProfile','retractAnswer'].includes(command.type) || command.type === 'editClaim' && command.changeType === 'decision') this.runs.forgetSearches(command.type === 'editClaim')
+    if (['detachProfile','retractAnswer','reviseAnswer'].includes(command.type) || command.type === 'editClaim' && command.changeType === 'decision') this.runs.forgetSearches(command.type === 'editClaim')
     if (typeof outcome.data.taskId === 'string') this.runs.wake(outcome.data.taskId)
     if (command.type === 'board') this.ctx.waitUntil(this.runs.resume())
     if (command.type === 'editClaim') await deliverClaimTitle(sql, this.env, matterId)
@@ -484,6 +486,7 @@ export class MatterDO extends DurableObject<Env> {
         return assistLab(context)
       case 'labCarry': return carryFromBoard(context, this.ctx.storage.kv)
       case 'labAdd': return addVariable(context)
+      case 'labEdit': return editVariable(context)
       case 'labRemove': return removeVariable(context)
       case 'labReset': return resetLab(context)
       case 'reason': return editReason(context)
@@ -503,6 +506,8 @@ export class MatterDO extends DurableObject<Env> {
       case 'retractAnswer': return retractAnswer(context)
       case 'answer': return recordAnswer(context)
       case 'undoAnswer': return undoAnswer(context)
+      case 'reviseAnswer': return reviseAnswer(context)
+      case 'rethink': return rethinkTurn(context)
       case 'continueChat': return continueChat(context)
       case 'editClaim': return editClaim(context)
       case 'reframeTopic': return reframeTopic(context)

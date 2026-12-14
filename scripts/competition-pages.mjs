@@ -1,8 +1,10 @@
 // Compile the approved single-file artwork into Pages assets. The archive itself stays byte-for-byte intact.
 import { createHash } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { build } from 'vite'
+import { updateDesktopReview } from './desktop-review-updates.mjs'
 
 const digest = data => createHash('sha256').update(data).digest('hex')
 const approved = 'e5e87aecc039fcbbd6e64e8cd8fc841088e2edfe7216323e79b502efb3d6a73c'
@@ -96,6 +98,216 @@ function ledgerDialogueEdits(mobile) {
 
 export function connect(ui, adapter, mobile = false) {
   ui = wireEvidenceComparison(ui)
+  if (!mobile) {
+    const emptyJourney = 'if(!matches.length)return H("p",{className:"phase5-empty",role:"status"},query.trim()?"没有匹配的已保存判断。":"还没有保存的判断。");'
+    const voyage = 'H(TimeRiverVoyage,{versions:matches,bookmark:offset,onOpen:onSelect,active:!inactive})'
+    ui = replaceOnce(ui, 'if(theme!=="lavender"&&theme!=="brutal")return H(TimeThemedJourney,props);',
+      'if(matches.length&&theme!=="lavender"&&theme!=="brutal")return H(TimeThemedJourney,props);')
+    ui = replaceOnce(ui, emptyJourney+'\n  return '+voyage+';',
+      'if(!matches.length&&query.trim())return H("p",{className:"phase5-empty",role:"status"},"没有匹配的已保存判断。");\n'+
+      '  return H(y.Fragment,null,!matches.length&&H("p",{className:"phase5-empty",role:"status"},"还没有保存的判断。"),'+voyage+');')
+  }
+  const blindRowsStart = ui.indexOf('function reviewBlindGaps(')
+  const blindRowsEnd = ui.indexOf('function ReviewBlind(', blindRowsStart)
+  if (blindRowsStart < 0 || blindRowsEnd < 0) throw Error('Unexpected blind review integration point')
+  ui = ui.slice(0, blindRowsStart) + `function needsDecisionContext(text) {
+    return /尚未说清|没(?:有)?说清|未明确说明|尚未说明|未交代|未提供|信息不足以判断|(?:期限|时间点)具体(?:卡住|对应|指).*(?:哪|什么)/u.test(text);
+  }
+
+  function BlindContextQuestions({rows, annotations, annotate}) {
+    if (!rows.length) return null;
+    return H('section',{className:'prism-blind-context','aria-label':'待补充的决策背景'},
+      H('h3',null,'待补充的决策背景'),
+      H('ul',{className:'review-list'},rows.map(item=>H('li',{key:item.id},
+        H('p',null,item.text),
+        item.howToVerify&&H('p',null,item.howToVerify),
+        H(BlindContextAnswer,{item,entry:annotations?.['3:'+item.id],annotate})))));
+  }
+
+  function BlindContextAnswer({item, entry, annotate}) {
+    const [open,setOpen]=y.useState(false);
+    const [draft,setDraft]=y.useState('');
+    const [saving,setSaving]=y.useState(false);
+    const [error,setError]=y.useState('');
+    async function submit(event) {
+      event.preventDefault();
+      const note=draft.trim();
+      if (!note || saving) return;
+      setSaving(true);setError('');
+      try {
+        if (!await annotate('3:'+item.id,{notes:[...(entry?.notes??[]),note]})) throw Error();
+        setDraft('');setOpen(false);
+      } catch {setError('补充未保存，请重试。');}
+      finally {setSaving(false);}
+    }
+    return H('div',null,
+      entry?.notes?.length>0&&H('ul',{'aria-label':'我的补充'},entry.notes.map((note,index)=>H('li',{key:index},note))),
+      open?H('form',{className:'prism-blind-editor',onSubmit:submit},
+        H('label',null,'补充背景',H('textarea',{rows:3,maxLength:500,value:draft,autoFocus:true,onChange:event=>setDraft(event.target.value)})),
+        H('button',{type:'submit',disabled:saving||!draft.trim()},'保存补充'),
+        H('button',{type:'button',disabled:saving,onClick:()=>setOpen(false)},'取消'),
+        error&&H('p',{role:'alert'},error)):
+        H('button',{type:'button',className:'v2-secondary',onClick:()=>setOpen(true)},'补充信息'));
+  }
+
+  function verificationFor(item, annotations) {
+    const ids = item.memberIds ?? [item.id];
+    const records = ids.map(id=>({id,...readBlindVerification(annotations?.['3:'+id]?.notes)}));
+    const record = records.find(row=>row.status==='不相关') ?? records.find(row=>row.status==='已核对') ?? records[0];
+    return item.legacyIrrelevant ? {...record,status:'不相关'} : record;
+  }
+
+  function BlindVerificationActions({item, annotations, annotate}) {
+    const record = verificationFor(item,annotations);
+    const [editing,setEditing]=y.useState(false);
+    const [draft,setDraft]=y.useState('');
+    const [saving,setSaving]=y.useState(false);
+    const [error,setError]=y.useState('');
+    async function save(nextStatus) {
+      if(saving)return;
+      setSaving(true);setError('');
+      try {
+        const key='3:'+record.id;
+        const notes=writeBlindVerification(annotations?.[key]?.notes??[],nextStatus,
+          nextStatus==='已核对'?draft:record.text);
+        if(!await annotate(key,{notes})) throw Error('未能保存，请重试。');
+        setEditing(false);
+      } catch(problem) {setError(problem instanceof Error?problem.message:'未能保存，请重试。');}
+      finally {setSaving(false);}
+    }
+    return H('div',{className:'prism-blind-verification'},
+      record.text&&H('p',{className:'prism-blind-relevance'},H('strong',null,'核实记录：'),record.text),
+      record.status==='不相关'?H('p',null,'这条盲区不会用于后续实验。'):
+        editing?H('form',{className:'prism-blind-editor',onSubmit:event=>{event.preventDefault();void save('已核对')}},
+          H('label',null,'核实内容',H('textarea',{rows:3,maxLength:blindVerificationLimit,value:draft,autoFocus:true,disabled:saving,
+            placeholder:'写下你核实到的信息、依据或决定采取的做法',onChange:event=>setDraft(event.target.value)})),
+          H('button',{type:'submit',disabled:saving||!draft.trim()},saving?'正在保存…':'保存核实内容'),
+          H('button',{type:'button',disabled:saving,onClick:()=>{setEditing(false);setError('')}},'取消')):
+        H('div',{className:'prism-blind-actions'},
+          H('button',{type:'button',disabled:saving,onClick:()=>{setDraft(record.text);setEditing(true);setError('')}},'补充核实内容'),
+          H('button',{type:'button',disabled:saving,onClick:()=>save('不相关')},'不相关')),
+      error&&H('p',{role:'alert'},error));
+  }
+
+  function reviewBlindRows(items, data) {
+    const rows = new Map();
+    for (const item of items) {
+      if (Qe(item) || Ze(item)!==3 || item.kind!=='可能没想到' || item.status==='不相关') continue;
+      const review = data.blindReviews?.[item.id];
+      const text = (item.status==='已改' ? item.text : review?.text || item.text).trim();
+      const key = blindReviewKey(item.originalText || item.text);
+      if (!key) continue;
+      const previous = rows.get(key);
+      const materials = new Map((previous?.materials ?? []).map(material => [material.id, material]));
+      for (const material of item.materials ?? []) {
+        if (material.id && !materials.has(material.id)) materials.set(material.id, material);
+      }
+      const preferred = !previous || item.status==='已改' ||
+        (item.status==='已认可' && previous.status!=='已改') || (review?.text && previous.status!=='已改');
+      rows.set(key, {...(preferred ? item : previous), text:preferred ? text : previous.text,
+        memberIds:[...new Set([...(previous?.memberIds??[]),item.id])], materials:[...materials.values()],
+        legacyIrrelevant:previous?.legacyIrrelevant || review?.status==='不相关'});
+    }
+    const visible = [...rows.values()];
+    return {blind:visible.filter(row=>!needsDecisionContext(row.text)), context:visible.filter(row=>needsDecisionContext(row.text))};
+  }
+
+` + ui.slice(blindRowsEnd)
+  const candidatesStart = ui.indexOf('function PrismPhase3Candidates(')
+  const candidatesEnd = ui.indexOf('function ReviewLayer(', candidatesStart)
+  if (candidatesStart < 0 || candidatesEnd < 0) throw Error('Unexpected candidate variables integration point')
+  ui = ui.slice(0,candidatesStart) + `function PrismPhase3Candidates({variables,matter,navigation}) {
+    const {run}=S();
+    const [focus,setFocus]=y.useState(null);
+    const [editor,setEditor]=y.useState(null);
+    const [busy,setBusy]=y.useState(false);
+    const [error,setError]=y.useState('');
+    const staged=reviewData(matter).stagedVariables??[];
+    const {eligible,ids}=defaultLabConditionIds(matter);
+    const admitted=new Set(ids);
+    const routeOptions=(matter.routeLedger??[]).filter(route=>route.status==='accepted'&&!route.basedOnOldTopic);
+    const rows=[
+      ...eligible.map(condition=>({id:condition.id,label:condition.label,options:condition.values,condition,
+        clue:variables.find(clue=>clue.condition===condition.id)})),
+      ...staged.map(spec=>({id:spec.draftId,label:spec.label,options:spec.options,staged:spec})),
+      ...(matter.labV2?.custom??[]).map(spec=>({id:spec.id,label:spec.label,options:spec.options,custom:spec}))
+    ];
+    function edit(row) {
+      setError('');
+      setEditor({row,label:row?.label??'',first:row?.options?.[0]??'',second:row?.options?.[1]??'',
+        routeId:row?.staged?.rule?.routeIds[0]??'',target:row?.staged?.rule?.target??0});
+    }
+    async function save(event) {
+      event.preventDefault();
+      if(busy)return;
+      const {row}=editor,label=editor.label.trim(), options=[editor.first.trim(),editor.second.trim()];
+      if(!label||rows.some(other=>other.id!==row?.id&&other.label===label)) {setError('请填写一个未使用的变量名称。');return;}
+      const supportsOptions=!row?.custom&&(!row?.staged||row.staged.kind==='select'||row.staged.kind==='binary');
+      if(supportsOptions&&(!options[0]||!options[1]||options[0]===options[1])) {setError('请填写两个不同的取值。');return;}
+      const draft=supportsOptions?{draftId:row?.id??uid(),label,kind:'select',hint:'由你补充的实验变量',initial:null,options,
+        ...(editor.routeId?{rule:{routeIds:[editor.routeId],operator:'equals',target:editor.target}}:{})}:
+        {...row?.staged,label};
+      setBusy(true);setError('');
+      try {
+        const saved=row?.condition?await run({type:'condition',op:'edit',id:row.id,label,values:options}):
+          row?.custom?await run({type:'labEdit',id:row.id,label}):
+          await run({type:'geoAnnotate',key:reviewKey,stagedVariables:row
+            ?staged.map(item=>item.draftId===row.id?draft:item):[...staged,draft]});
+        if(saved)setEditor(null);else setError('未保存，请重试。');
+      } finally {setBusy(false);}
+    }
+    async function remove(row) {
+      if(busy)return;
+      setBusy(true);setError('');
+      try {
+        let saved;
+        if(row.staged)saved=await run({type:'geoAnnotate',key:reviewKey,stagedVariables:staged.filter(item=>item.draftId!==row.id)});
+        else if(row.custom)saved=await run({type:'labRemove',id:row.id});
+        else if(row.condition.status==='candidate')saved=await run({type:'condition',id:row.id,op:'reject'});
+        else if(matter.routes.length>=2)saved=await run({type:'configure',routeIds:matter.routes.map(route=>route.id),conditionIds:ids.filter(id=>id!==row.id)});
+        else if(row.clue)saved=await run({type:'clue',id:row.clue.id,op:'remove'});
+        if(!saved)setError('未删除，请重试。');
+      } finally {setBusy(false);}
+    }
+    return H('section',{className:'review-panel phase3-candidates'},
+      H('h2',null,'可能影响判断的条件'),
+      H('p',null,'这份清单会带入变量控制台。你可以补充遗漏的条件，也可以修改或删除已有变量。'),
+      H('button',{type:'button',className:'v2-secondary',disabled:busy||staged.length>=8,onClick:()=>edit()},'＋ 添加候选变量'),
+      staged.length>=8&&H('p',{role:'status'},'本次已有 8 项待带入的自定义变量，可先删除不需要的项。'),
+      error&&!editor&&H('p',{role:'alert'},error),
+      H('div',{className:'clue-workspace'},H('div',null,
+        rows.length?H('ol',{className:'review-list'},rows.map((row,index)=>H('li',{key:row.id,'data-focus':!!row.clue&&focus===row.clue.id},
+          H('p',null,H('strong',null,String(index+1).padStart(2,'0')+' · '),row.label),
+          row.clue&&row.clue.text!==row.label&&H('p',null,row.clue.text),
+          row.options?.length>0&&H('small',null,row.options.join(' / ')),
+          row.condition&&!admitted.has(row.id)&&H('p',{role:'status'},'待带入：实验室最多同时比较 8 项条件。'),
+          H('div',{className:'review-actions'},
+            row.clue&&H('button',{type:'button',className:'layer-quiet','aria-pressed':focus===row.clue.id,
+              onClick:()=>setFocus(focus===row.clue.id?null:row.clue.id)},'查看关联'),
+            H('button',{type:'button',className:'layer-quiet',disabled:busy,onClick:()=>edit(row),'aria-label':'编辑变量 '+row.label},'编辑'),
+            H('button',{type:'button',className:'layer-quiet',disabled:busy,onClick:()=>remove(row),'aria-label':'删除变量 '+row.label},'删除'))
+        ))):H('p',{className:'review-help'},'暂时没有候选变量。')),
+        H(PrismLayerLinks,{focus,rows:variables,matter})),
+      H(ReviewFooter,navigation),
+      editor&&H(Gt,{title:editor.row?'编辑候选变量':'添加候选变量',mode:'modal',close:()=>{if(!busy)setEditor(null)}},
+        H('form',{className:'review-form',onSubmit:save},
+          H('label',null,'变量名称',H('input',{required:true,value:editor.label,maxLength:editor.row?.condition?12:100,
+            onChange:event=>setEditor({...editor,label:event.target.value})})),
+          !editor.row?.custom&&(!editor.row?.staged||editor.row.staged.kind==='select'||editor.row.staged.kind==='binary')&&H('label',null,'第一个取值',H('input',{required:true,value:editor.first,maxLength:editor.row?.condition?8:100,
+            onChange:event=>setEditor({...editor,first:event.target.value})})),
+          !editor.row?.custom&&(!editor.row?.staged||editor.row.staged.kind==='select'||editor.row.staged.kind==='binary')&&H('label',null,'第二个取值',H('input',{required:true,value:editor.second,maxLength:editor.row?.condition?8:100,
+            onChange:event=>setEditor({...editor,second:event.target.value})})),
+          !editor.row?.condition&&!editor.row?.custom&&(!editor.row?.staged||editor.row.staged.kind==='select'||editor.row.staged.kind==='binary')&&routeOptions.length>0&&
+            H('label',null,'该变量影响的路线（可选）',H('select',{value:editor.routeId,onChange:event=>setEditor({...editor,routeId:event.target.value})},
+              H('option',{value:''},'暂不关联路线'),routeOptions.map(route=>H('option',{key:route.id,value:route.id},route.label)))),
+          editor.routeId&&!editor.row?.condition&&!editor.row?.custom&&
+            H('label',null,'哪个取值支持这条路线？',H('select',{value:editor.target,onChange:event=>setEditor({...editor,target:Number(event.target.value)})},
+              H('option',{value:0},editor.first.trim()||'第一个取值'),H('option',{value:1},editor.second.trim()||'第二个取值'))),
+          error&&H('p',{role:'alert'},error),
+          H('button',{type:'submit',className:'primary',disabled:busy},'保存变量'))));
+  }
+
+` + ui.slice(candidatesEnd)
   const profileExperimentsStart = ui.indexOf('function PrismExperimentContents(')
   const profileExperimentsEnd = ui.indexOf('function hn(', profileExperimentsStart)
   if (profileExperimentsStart < 0 || profileExperimentsEnd < 0) throw Error('Unexpected profile experiment integration point')
@@ -105,20 +317,51 @@ export function connect(ui, adapter, mobile = false) {
     ...boardWaitEdits(mobile),
     ...ledgerDialogueEdits(mobile),
     ['    if(await run({type:"labCarry"}))go("lab");',
-     '    if(matter.labEntry?.mode!=="auto"&&!matter.labReady){go("lab");return}if(await run({type:"labCarry"}))go("lab");'],
-    ['const reply=matter.messages.find(message=>message.role==="ai"&&!message.done);\n  const last=matter.messages.at(-1);',
-     'const last=matter.messages.at(-1);\n  const reply=last?.role==="ai"&&last.done===false&&matter.generating?last:null;'],
+     '    if(matter.labEntry?.mode!=="auto"&&!matter.labReady){go("lab");return}\n    const currentRoutes=matter.routes.map(route=>route.id);\n    const routeIds=currentRoutes.length>=2?currentRoutes:matter.labEntry?.routeIds??[];\n    const {ids:conditionIds}=defaultLabConditionIds(matter);\n    const command=routeIds.length>=2?{type:"configure",routeIds,conditionIds}:{type:"labCarry"};\n    if(await run(command))go("lab");'],
     ['  function renderMessage(message) {\n    if(message.role==="user")',
-     '  function renderMessage(message) {\n    const node=renderMessageBody(message);\n    return message.role==="user"?node:withThinking({React:y,H,matterId:matter.id,message,node,active:message===reply});\n  }\n  function renderMessageBody(message) {\n    if(message.role==="user")'],
+     '  function renderMessage(message) {\n    const node=renderMessageBody(message);\n    return message.role==="user"?node:withThinking({React:y,H,matterId:matter.id,message,node,\n      rethink:message===reply&&!message.via?{onRethink:rethink,rethinking}:undefined});\n  }\n  function renderMessageBody(message) {\n    if(message.role==="user")'],
+    // 回到前面的题目改答（C7）与等待超时后的重新思考（C8）：状态与提交都在对话组件里。
+    ['  const [pending,setPending]=y.useState(false);\n  const [editing,setEditing]=y.useState(null);',
+     '  const [pending,setPending]=y.useState(false);\n  const [revising,setRevising]=y.useState(null);\n  const [rethinking,setRethinking]=y.useState(false);\n  const [editing,setEditing]=y.useState(null);'],
+    ['async function answer(value,skip=false,button=null){\n    if(!question?.slot||!value.trim()||!ready||lock.current)return;',
+     'async function answer(value,skip=false,button=null){\n    if(revising){\n      if(!value.trim()||lock.current)return;\n      lock.current=true;setPending(true);\n      try{\n        if(await run({type:"reviseAnswer",target:revising.id,text:value.trim(),skip:!!skip})){setRevising(null);setText("")}\n        else notify("修改没有提交，请稍后再试。")\n      }finally{lock.current=false;setPending(false)}\n      return\n    }\n    if(!question?.slot||!value.trim()||!ready||lock.current)return;'],
+    ['  async function send(){\n    if(!ready||lock.current)return;',
+     '  async function rethink(){\n    if(rethinking)return;\n    setRethinking(true);\n    try{if(!await run({type:"rethink"}))notify("重新思考没有成功，请稍后再试。")}\n    finally{setRethinking(false)}\n  }\n  async function send(){\n    if(revising){await answer(text);return}\n    if(!ready||lock.current)return;'],
+    ['if(message.role==="user")return H(Mn,{key:message.id,muted:message.kind==="skip",via:!!message.via},message.text);',
+     'if(message.role==="user")return H(Mn,{key:message.id,muted:message.kind==="skip",via:!!message.via},H("span",null,message.text),\n      message!==matter.messages[0]&&H(ReviseAnswer,{H,message,active:revising?.id===message.id,\n        onStart:()=>{setRevising({id:message.id});setText(message.kind==="skip"?"":message.text);setSelected([])},\n        onCancel:()=>{setRevising(null);setText("")}}));'],
+    ['function PrismChatConversation({matter,view,run,go}) {',
+     'function PrismChatConversation({matter,view,run,go,notify}) {'],
+    ['function Un(){\n  const {m:matter,view,run,go}=x();\n  return H(PrismChatConversation,{key:matter.id,matter,view,run,go});\n}',
+     'function Un(){\n  const {m:matter,view,run,go,notify}=x();\n  return H(PrismChatConversation,{key:matter.id,matter,view,run,go,notify});\n}'],
+    ['H("textarea",{ref:textarea,rows:2,"aria-label":"自己的回答",value:text,disabled:!question,',
+     'H("textarea",{ref:textarea,rows:2,"aria-label":"自己的回答",value:text,disabled:!question&&!revising,'],
+    ['const showCard=ready&&cardItems.length>0&&!dismissed;',
+     'const showCard=!revising&&ready&&cardItems.length>0&&!dismissed;'],
+    ['question&&ready&&H("button",{type:"button",className:"answer-skip"',
+     'question&&ready&&!revising&&H("button",{type:"button",className:"answer-skip"'],
+    ['{event.preventDefault();if(ready)send()}',
+     '{event.preventDefault();if(ready||revising)send()}'],
+    ['H("div",{className:"dock"},H("div",{className:"dock-inner answer-dock",ref:answerDock},',
+     'H("div",{className:"dock"},H("div",{className:"dock-inner answer-dock",ref:answerDock},\n      revising&&H("div",{role:"status",style:{display:"flex",flexWrap:"wrap",gap:"10px",alignItems:"center",margin:"0 2px 12px",padding:"8px 12px",border:"1px solid rgba(23,62,52,.3)",borderRadius:"10px",fontSize:"13px",color:"#173e34",background:"rgba(250,247,238,.92)"}},\n        "正在修改这一轮的回答；提交后 AI 会结合新的回答继续提问，其余回答保留。",\n        H("button",{type:"button",className:"text-link",onClick:()=>{setRevising(null);setText("")}},"取消修改")),'],
     ['H(`p`,null,e.text),H(Cr,{text:`关联条件`',
      'H(`p`,null,e.text),H(LedgerReasonEdit,{React:y,H,reason:e,run:command=>n(command)}),H(Cr,{text:`关联条件`'],
     ['H(PrismPhase4Console,{rule:weekRule',
-     'H(ConditionLedger,{React:y,H,matter:e,run:command=>n(command)}),H(PrismPhase4Console,{rule:weekRule'],
+     'H(ConditionLedger,{React:y,H,matter:e,activeRoute:te.route.id,run:command=>n(command)}),H(PrismPhase4Console,{rule:weekRule'],
+    ['function labExperiment(plan,variables,scenario,sources){',
+     'function labExperiment(plan,variables,scenario,matter){'],
+    ['  const ids=new Set(sources.filter(source=>source.route===plan?.route.id).flatMap(source=>source.links.map(link=>link.condition)));\n  const linked=variables.filter(variable=>ids.has(variable.id)||variable.rule?.routeIds.includes(plan?.route.id));',
+     '  const linked=plan?routeLabVariables(matter,variables,scenario,plan.route.id):[];'],
+    ['if(weekRule)return {rule:weekRule,label:weekRule.actionLabel||"试算这条路的时间安排",ids:[]};\n  const linked=plan?routeLabVariables(matter,variables,scenario,plan.route.id):[];',
+     'const linked=plan?routeLabVariables(matter,variables,scenario,plan.route.id):[];\n  if(weekRule)return {rule:weekRule,label:weekRule.actionLabel||"试算这条路的时间安排",ids:linked.map(variable=>variable.id)};'],
+    ['const experiment=labExperiment(te,D,s,e.reasons);', 'const experiment=labExperiment(te,D,s,e);'],
+    ...(mobile ? [['suggestionCount:e.conditionSuggestions?.length??0', 'suggestionCount:routeConditionSuggestions(e,te.route.id).length']] : []),
     ...(mobile ? [] : [
       ['adjust,adjustLabel,compare,inspect,explore,assistant,',
        'adjust,adjustLabel,suggestions,compare,inspect,explore,assistant,'],
       ['H(LabReading,{adjustLabel,',
-       'H(LabReading,{adjustLabel,suggestions:e.conditionSuggestions?.length?e.conditionSuggestions.length+" 条 AI 建议":"",'],
+       'H(LabReading,{adjustLabel,suggestions:suggestionCount?suggestionCount+" 条 AI 建议":"",'],
+      ['const experiment=labExperiment(te,D,s,e);',
+       'const experiment=labExperiment(te,D,s,e),suggestionCount=te?routeConditionSuggestions(e,te.route.id).length:0;'],
       ['onClick:adjust},H(Icon,{name:"sliders",size:17}),adjustLabel),',
        '"aria-label":suggestions?adjustLabel+"，"+suggestions:undefined,onClick:adjust},H(Icon,{name:"sliders",size:17}),suggestions?H("span",null,adjustLabel,H("small",null,"· "+suggestions)):adjustLabel),'],
     ]),
@@ -176,7 +419,7 @@ export function connect(ui, adapter, mobile = false) {
      'E=T&&s.page==="board"&&!hasCurrentBoard(T)&&!T.topicBasis?.boardBasedOnOldTopic?"chat":s.page??(T?xi(T):"chat")'],
     ['await n({type:`carryToExplore`})&&i(e.cursor||e.generating?`board`:`chat`)',
      'await n({type:`carryToExplore`})&&i(hasCurrentBoard(e)?`board`:`chat`)'],
-    ['let r=await e.execute(t,n)', `const revision=commandRevision(t,${mobile ? 'T??timeMatter' : 'T'},viewState());let r=await e.execute(t,n,revision);if(["labAdd","labValue","route","configure","setup","labRoutes","condition","conditionEffect"].includes(t.type)&&r.seq)await waitForMatterSeq(()=>g.current.matter,n,r.seq);if(t.type==="geoAnnotate"&&t.key==="decision-review")await waitForReview(()=>g.current.matter,n,revision+1)`],
+    ['let r=await e.execute(t,n)', `const revision=commandRevision(t,g.current.matter?.id===n?g.current.matter:${mobile ? '(T??timeMatter)' : 'T'},viewState());let r=await e.execute(t,n,revision);if(["geoVisit","labAdd","labEdit","labRemove","labReset","labSaveScenario","labValue","route","configure","setup","labRoutes","condition","conditionEffect"].includes(t.type)&&r.seq)await waitForMatterSeq(()=>g.current.matter,n,r.seq);if(t.type==="geoAnnotate"&&t.key==="decision-review")await waitForReview(()=>g.current.matter,n,revision+1)`],
     ['async function M(t,n=T?.id??', 'function viewState(){return t?.state}async function M(t,n=T?.id??'],
     ['prismHomeScene="general", prismDraftBlocked=false','prismHomeScene="general", prismHomeSample=null, prismDraftBlocked=false'],
     ['prismHomeDraft=e.prompt;prismHomeScene=e.id;','prismHomeDraft=e.prompt;prismHomeScene=e.id;prismHomeSample=e.id;'],
@@ -222,7 +465,8 @@ export function connect(ui, adapter, mobile = false) {
     ['H(PrismChatMessage,{key:message.id,message,phase,live,reveal,openEvidence:setEvidence}',
      'H(PrismChatMessage,{key:message.id,message:message===active&&limit&&message.done?{...message,text:limitText}:message,phase,live,reveal,openEvidence:setEvidence}'],
     ['if(!selected.length)return;\n      lock.current=true;', 'if(!cardItems.some(item=>item.text===selected[0]))return;\n      lock.current=true;'],
-    ['ready&&(selected.length||question&&text.trim())', 'ready&&(limit?cardItems.some(item=>item.text===selected[0]):selected.length||question&&text.trim())'],
+    ['const sendState=pending||reply?', 'const sendState=pending||(!revising&&reply)?'],
+    ['ready&&(selected.length||question&&text.trim())', '(revising?!!text.trim():ready&&(limit?cardItems.some(item=>item.text===selected[0]):selected.length||question&&text.trim()))'],
     ...(mobile ? [] : [
       ['H("p",{className:"ai-text dots","aria-label":thinking?"正在思考":undefined},\n      H("i",null),H("i",null),H("i",null))',
        'H("p",{className:"ai-text",role:"status"},"正在想…")'],
@@ -243,7 +487,7 @@ export function connect(ui, adapter, mobile = false) {
     ['function Le(e){let t=Ie(e);return Object.keys(Fe).reduce((e,n)=>e+(t[n]?Fe[n]:0),0)}', 'function Le(e){return progress(e)}'],
     ['eligible&&(!limit||milestone!==null)&&H("div"', 'matter.messages.slice().reverse().find(message=>!message.via)?.retry&&H("button",{className:"pill",onClick:()=>run({type:"continueChat"})},"重试本轮"),ready&&active?.kind==="complete"&&!eligible&&H("button",{className:"pill",onClick:()=>run({type:"askSlot",slot:missing[0]?.slot??"reason"})},"继续补充"),eligible&&!limit&&H("div"'],
     ['scenario.questions.filter(question=>!known[question.slot])', 'missingCoreSlots(known).map(slot=>({slot}))'],
-    ['if(!ready||score<60||matter.cursor||matter.generating', 'if(!canGenerate||limit||existingBoard){setMilestone(null);return}\n    if(!ready||matter.generating'],
+    ['if(!ready||score<60||matter.cursor||matter.generating', 'if(revising||!canGenerate||limit||existingBoard){setMilestone(null);return}\n    if(!ready||matter.generating'],
     ['[matter.id,matter.cursor,matter.generating,ready,score]', '[matter.id,existingBoard,matter.generating,ready,canGenerate,limit,score]'],
     ['milestone!==null&&H(PrismChatMilestone', 'canGenerate&&!existingBoard&&!limit&&milestone!==null&&H(PrismChatMilestone'],
     ['"包含开场问题和引用的个人资料。已有效补充 "+confirmed+" 项。"', 'matter.understandingReason||"包含开场问题和引用的个人资料。已有效补充 "+confirmed+" 项。"'],
@@ -305,8 +549,25 @@ export function connect(ui, adapter, mobile = false) {
      "        limitation:evidenceLimitation(material,other),"],
     ['judgment:{...o,uncertainty:', 'judgment:{stance:o.stance,conditions:o.conditions,next:o.next,confidence:o.confidence,uncertainty:'],
     ['experiment:t.labReady?{matter:t.id','experiment:t.labReady?{seq:t.seq,matter:t.id'],
+    ['const initial=ht(t,n.scenarios[t.scenario]);return prior?{...initial,stance:prior.stance,reasons:prior.reasons,confidence:prior.confidence,next:prior.next}:initial',
+     'const guide=labGuide(n.scenarios[t.scenario],t.labCandidates,t.topic);const initial=ht(t,n.scenarios[t.scenario]);const variables=V2LabVariables(t,guide);const checks=t.labReady?labVerificationNotes(t,V2LabPlans(t,guide,variables,V2LabFillValues(t,variables,{}))):[];const reasons=[...(prior?.reasons??initial.reasons).filter(reason=>!reason.id.startsWith("blind-check-")),...checks];return prior?{...initial,stance:prior.stance,reasons,confidence:prior.confidence,next:prior.next}:{...initial,reasons}'],
     ['PrismLabSnapshot(t,n.scenarios[t.scenario])', 'PrismLabSnapshot(t,labGuide(n.scenarios[t.scenario],t.labCandidates,t.topic))'],
-    ['H("button",{onClick:()=>{e();if(saved)i("saved")}},saved?"查看历史判断":"返回")', 'H("button",{onClick:async()=>{if(saved){e();i("saved")}else if(await r({type:"decline"})){e();i("drafts")}}},saved?"查看历史判断":"不保存，返回草稿")'],
+    ['[uncertainty,setUncertainty]=y.useState(prior?.uncertainty??"");return',
+     '[uncertainty,setUncertainty]=y.useState(prior?.uncertainty??"");const savedRedirect=y.useRef(null),stanceInput=y.useRef(null);const [leanHint,setLeanHint]=y.useState("");y.useEffect(()=>()=>clearTimeout(savedRedirect.current),[]);return'],
+    ['value:o.stance,onChange:e=>s({...o,stance:e.target.value})',
+     'ref:stanceInput,value:o.stance,onChange:e=>{s({...o,stance:e.target.value});setLeanHint("")}'],
+    ['onClick:()=>s({...o,stance:e}),children:e},e))}),(0,w.jsx)(`h3`,{children:`我的理由`})',
+     'onClick:()=>{if(e!=="保持原倾向"){s({...o,stance:e});setLeanHint("");return}const lean=recordedLeaning(t);s({...o,stance:lean??recordedLeaning({known:{lean:o.stance}})??""});setLeanHint(lean?"已填入你记录的原倾向，请确认或修改。":"这次还没记录具体倾向，请在上方填写你原来更倾向的做法。");stanceInput.current?.focus()},children:e},e))}),leanHint&&H("p",{role:"status",className:"muted"},leanHint),(0,w.jsx)(`h3`,{children:`我的理由`})'],
+    ['if(result)setSaved(true)}finally{setSaving(false)}', 'if(result){setSaved(true);savedRedirect.current=setTimeout(()=>{e();i("saved")},850)}}finally{setSaving(false)}'],
+    ['H("button",{onClick:()=>{e();if(saved)i("saved")}},saved?"查看历史判断":"返回")', 'H("button",{disabled:saving||!!saved,onClick:async()=>{if(await r({type:"decline"})){e();i("drafts")}}},"不保存，返回草稿")'],
+    ['(0,w.jsx)(`h3`,{children:e.stance}),(0,w.jsx)(gn,{profiles:e.profiles})',
+     '(0,w.jsx)(`h3`,{children:e.stance}),H("p",null,H("strong",null,"原倾向："),e.known?.lean?.trim()||"当时未记录原倾向"),(0,w.jsx)(gn,{profiles:e.profiles})'],
+    ...(mobile ? [
+      ['const title=record.stance&&record.stance!=="暂时没有倾向"?record.stance:record.topic;', 'const title=savedJudgmentTitle(record);'],
+    ] : [
+      ['.map((v) => ({\n    id: v.id,\n    version: v.number,\n    date: dateFormat.format(new Date(v.time)).replaceAll("/", "."),\n    short: v.stance || v.topic,\n    stance: v.stance || v.topic\n  }))',
+       '.map((v) => {const title=savedJudgmentTitle(v);return {id:v.id,version:v.number,date:dateFormat.format(new Date(v.time)).replaceAll("/", "."),short:title,stance:title}})'],
+    ]),
     ['close:()=>setAssistantOpen(false)},H(vi,{place:"lab"})','close:()=>setAssistantOpen(false)},H(vi,{place:"lab"}),H("details",null,H("summary",null,"纠正或补充事实"),H(CompetitionFacts,{matter:e,run:n}))'],
 
     mobile
@@ -315,14 +576,19 @@ export function connect(ui, adapter, mobile = false) {
       : ['e===`time`?D({id:null,page:null,layer:null,workspace:`time`})', 'e===`time`?(T?f({kind:"history",tab:"saved"}):D({id:null,page:null,layer:null,workspace:`time`}))'],
     ['function ReviewBlind({matter,data,items,materials,openEvidence,onBack,continueTo})','function ReviewBlind({matter,data,items,materials,openEvidence,onBack,continueTo,annotations,annotate})'],
     ['H(ReviewBlind,{matter,data,items,materials,openEvidence,...navigation})','H(ReviewBlind,{matter,data,items,materials,openEvidence,annotations,annotate,...navigation})'],
-    ["H('p',null,'入选理由 · '+reason),", 'H("p",null,"入选理由 · "+reason), ...items.filter(node=>node.kind==="可能没想到"&&node.status!=="不相关"&&(node.id===item.id||item.source&&item.materials[0]?.from?.some(source=>source.id===node.id))).map(node=>H(an,{key:node.id,item:node,layerIndex:3,entry:annotations?.["3:"+node.id],annotate})),'],
     ...(mobile ? [
-      ['question?"输入你的回答…"', 'question?(cardItems.length?"也可以写下你的回答或补充":"写下你的回答")'],
+      ['  const gaps=reviewBlindGaps(matter,data,materials);\n  const names=new Set(gaps.map(item=>item.text));\n  const additional=items.filter(item=>!Qe(item)&&!names.has(item.text)).map(item=>(\x7b\n    ...item,materials:(item.materials??[]).filter(material=>material.id)\n  }));\n  const rows=[...gaps,...additional];', '  const {blind:rows,context}=reviewBlindRows(items,data);'],
+      ["H('h2',null,'对照后还有哪些盲区？'),", "H('h2',null,'对照后还有哪些盲区？'),H(BlindContextQuestions,{rows:context,annotations,annotate}),"],
+      ["H('p',null,'入选理由 · '+reason),", "item.howToVerify&&H('p',null,'建议核实：'+item.howToVerify),\n      H(BlindVerificationActions,{item,annotations,annotate}),"],
+      ["comparison?.status==='存在差异'?'存在差异':'待核对'", "verificationFor(item,annotations).status"],
+      ["H('h3',null,item.text,H('small'", "H('h3',null,String(index+1).padStart(2,'0')+' · '+item.text,H('small'"],
+      ['remaining.map(renderItem)', 'remaining.map((item,index)=>renderItem(item,index+shown.length))'],
+      ['question?"输入你的回答…"', 'question?(revising?"修改这一轮的回答":cardItems.length?"也可以写下你的回答或补充":"写下你的回答")'],
       ['const {view,home,navigate}=x();', 'const {m:currentMatter,home,navigate}=x();'],
       ['chatLayout?H("div",{className:"mobile-bar-status"},children):\n      H("div",{className:"mobile-bar-status"},actions??(view.demo?H("small",null,"演示"):null))',
        'H("div",{className:"mobile-bar-status"},chatLayout?children:actions,currentMatter?.modelMode==="replay"&&H("small",{title:exampleNotice},"示例 · 预先生成"))'],
     ] : [
-      ['ready&&cardItems.length?"输入你自己的回答，或留空以使用选中的选项":"输入你的回答…"', 'cardItems.length?"也可以写下你的回答或补充":"写下你的回答"'],
+      ['ready&&cardItems.length?"输入你自己的回答，或留空以使用选中的选项":"输入你的回答…"', 'revising?"修改这一轮的回答":cardItems.length?"也可以写下你的回答或补充":"写下你的回答"'],
       ['view.demo&&H("span",{className:"env",title:"当前为本地演示数据"},"演示")','matter?.modelMode==="replay"&&H("span",{className:"env",title:exampleNotice},"示例 · 预先生成")'],
     ]),
     [',{id:`api`,label:`自定义 API`,icon:`link`}',''],
@@ -372,7 +638,92 @@ export function connect(ui, adapter, mobile = false) {
   if(compareStart<0||compareEnd<0)throw Error('Unexpected comparison table integration point')
   ui=ui.slice(0,compareStart)+'function Or({columns:e,scenario:t=!1}){return H(LedgerCompareTable,{H,columns:e,scenario:t})}'+ui.slice(compareEnd)
   for (const [from,to] of edits) ui = replaceOnce(ui,from,to)
-  return `import {ModelSettings,createCompetitionClient,observeWorkspace,commandRevision,labGuide,uid,onlineDataPanel,useExperimentRecords,waitForReview,waitForMatterSeq,exampleWeeks,filterQuestionOptions,boardLimitText,canGenerateBoard,hasCurrentBoard,missingCoreSlots,progress,isPending,layerOf,pendingSlotOf,evidenceRelation,evidenceLimitation,EVIDENCE_FOLD,EvidenceComparison,savedEvidenceComparison,BoardWaitLayer,lockedLayers,LOCK_HINT,presentLabConditions,RouteLedger,ConditionLedger,LedgerCompareTable,LedgerNotebookReasons,LedgerReasonEdit,TopicBasisBanner,TopicChangeChoices,duplicateScenarioNotice,withThinking,V2LabPlans} from "./${adapter}";\nconst competition=createCompetitionClient();
+  ui = replaceOnce(ui, 'tabIndex:-1},"查看情景对比"),', 'tabIndex:-1},"方案与情景对照"),')
+  ui = replaceOnce(ui, '[[`plans`,`比较方案`],[`scenarios`,`情景对照`]]', '[[`plans`,`比较方案`],[`scenarios`,`情景条件对照`]]')
+  ui = replaceOnce(ui, 'const compareButton=y.useRef(null),compareTitle=y.useRef(null),',
+    'const [compareEntryMode,setCompareEntryMode]=y.useState(()=>o?.kind==="scenario"?"scenarios":"plans");\n    const compareButton=y.useRef(null),compareTitle=y.useRef(null),')
+  ui = replaceOnce(ui, 'if(o.kind==="scenario"){setConditionsOpen(false);setReviewCompare(true)}',
+    'if(o.kind==="scenario"){setCompareEntryMode("scenarios");setConditionsOpen(false);setReviewCompare(true)}')
+  ui = replaceOnce(ui, 'function openReviewCompare(){\n      labScroll',
+    'function openReviewCompare(){\n      setCompareEntryMode("plans");\n      labScroll')
+  ui = replaceOnce(ui, 'function Ar({matter:e,scenario:t,plans:n,variables:r,values:i,active:a}){let{assetTarget:o}=S(),[s,c]=y.useState("scenarios")',
+    'function Ar({matter:e,scenario:t,plans:n,variables:r,values:i,active:a,initialMode}){let{assetTarget:o}=S(),[s,c]=y.useState(initialMode??"plans")')
+  ui = replaceOnce(ui, 'y.useEffect(()=>{o?.kind===`scenario`&&(c(`scenarios`),f([`current`,o.id]))},[o])',
+    'y.useEffect(()=>{c(initialMode??"plans")},[initialMode]);y.useEffect(()=>{if(initialMode==="scenarios"&&o?.kind==="scenario")f(["current",o.id])},[initialMode,o])')
+  ui = replaceOnce(ui, 'H(Ar,{matter:e,scenario:s,plans:k,variables:D,values:O,active:te?.route.id})',
+    'H(Ar,{matter:e,scenario:s,plans:k,variables:D,values:O,active:te?.route.id,initialMode:compareEntryMode})')
+  const toolsStart = ui.indexOf('className:"lab-reading-tools"',ui.indexOf('function LabReading('))
+  const adjustStart = ui.indexOf('H("button",{type:"button",className:"lab-adjust"',toolsStart)
+  const compareButtonStart = ui.indexOf('H("button",{type:"button",className:"lab-text-action",ref:compareRef,onClick:compare}',adjustStart)
+  if (toolsStart < 0 || adjustStart < 0 || compareButtonStart < 0) throw Error('Unexpected route inspection button integration point')
+  ui = ui.slice(0,adjustStart) + ui.slice(compareButtonStart)
+  const historyStart = ui.indexOf('function Yr({v:e,target:t,onTargetChange:n})')
+  const historyEnd = ui.indexOf('function Xr(', historyStart)
+  if (historyStart < 0 || historyEnd < 0) throw Error('Unexpected change explanation integration point')
+  ui = ui.slice(0, historyStart) + `function Yr({v:e,target:t,onTargetChange:n}) {
+    const {view:r,m:i}=x(), others=r.state.versions.filter(row=>row.id!==e.id);
+    const other=t==="current"&&i?Ge(i,r.scenarios[i.scenario]):others.find(row=>row.id===t);
+    const [older,newer]=other&&other.time&&other.time<e.time?[other,e]:[e,other];
+    const diffs=newer?Ke(older,newer):[];
+    return H("section",{className:"compare"},H("h3",null,"对比两次判断"),
+      H("label",null,"对照内容",H("select",{value:t,onChange:event=>n(event.target.value)},
+        i&&H("option",{value:"current"},"当前事项"),
+        others.map(row=>H("option",{key:row.id,value:row.id},row.topic+" · V"+row.number)))),
+      newer&&H("div",{className:"compare-stance"},H("p",null,"原判断 · "+older.stance),H("p",null,"对照判断 · "+newer.stance)),
+      H(ChangeComparison,{api:competition,sourceId:older.id,target:other?.time?newer.id:t,matterId:i?.id??null,diffs}),
+      newer&&!diffs.length&&H("p",null,"两者的理由和条件一致。"));
+  }` + ui.slice(historyEnd)
+  ui = replaceOnce(ui, 'function it(e,t){let n=', 'function it(e,t){if(e.routeLedger)return V2LabVariables(e,t);let n=')
+  ui = replaceOnce(ui, 'function st(e,t,n){let r=', 'function st(e,t,n){if(e.routeLedger)return V2LabFillValues(e,t,n);let r=')
+  ui = replaceOnce(ui, 'function LabReading({topic,', 'function LabReading({matter,run,savingValues,topic,')
+  ui = replaceOnce(ui, 'H(LabReading,{adjustLabel,', 'H(LabReading,{matter:e,run:command=>n(command),savingValues:Object.keys(m).length>0||restoring,adjustLabel,')
+  ui = replaceOnce(ui, 'H("div",{className:"lab-result-actions"},',
+    'H("div",{className:"lab-result-actions"},H(LabResultExplanation,{matter,plan:active,run,disabled:savingValues}),')
+  ui = replaceOnce(ui, 'function br({variable:e,value:t,baseline,onChange:n,onRemove:r,onExplain,compact=false})',
+    'function br({variable:e,value:t,baseline,onChange:n,onRemove:r,onEdit,onExplain,order,compact=false})')
+  ui = replaceOnce(ui, 'V(`h3`,null,d),compact&&V(PrismPhase4VariableInfo',
+    'V(`h3`,null,order&&V("span",{className:"lab-variable-order","aria-hidden":true},order),d),_&&!h&&onEdit&&V(LabVariableMetadata,{variable:e,run:onEdit}),compact&&V(PrismPhase4VariableInfo')
+  ui = replaceOnce(ui, 'function PrismPhase4Console({variables,values,routes,onChange,onAdd,onRemove,onReset,onSave,onEditSetup,',
+    'function PrismPhase4Console({variables,values,routes,onChange,onAdd,onRemove,onEdit,onReset,onSave,onEditSetup,onInspectRoute,suggestions,inline=false,')
+  ui = replaceOnce(ui, 'onRemove,onExplain,compact:true});', 'onRemove,onEdit,onExplain,order:ordinal(variable),compact:true});')
+  ui = replaceOnce(ui, 'const other=variables.filter(variable=>!inputIds.includes(variable.id)&&variable.id!==refId);',
+    'const routeConditions=rule?variables.filter(variable=>linkedIds.includes(variable.id)&&!inputIds.includes(variable.id)&&variable.id!==refId):[];\n  const other=variables.filter(variable=>!inputIds.includes(variable.id)&&variable.id!==refId&&!routeConditions.includes(variable));\n  const hasOther=!inline&&other.length>0;\n  const displayOrder=new Map([...primary,...(reference?[reference]:[]),...routeConditions,...other].map((item,index)=>[item.id,String(index+1).padStart(2,"0")]));\n  const ordinal=variable=>inline?displayOrder.get(variable.id):undefined;')
+  ui = replaceOnce(ui, 'H("span",null,reference.label),', 'H("span",null,inline&&H("span",{className:"lab-variable-order","aria-hidden":true},ordinal(reference)),reference.label),')
+  ui = replaceOnce(ui, 'H("span",null,cover?"上手期 ":"期限 ",values[reference.id]," 周",',
+    'H("span",null,inline&&H("span",{className:"lab-variable-order","aria-hidden":true},ordinal(reference)),cover?"上手期 ":"期限 ",values[reference.id]," 周",')
+  ui = replaceOnce(ui, '      results,\n      H("button",{type:"button",className:"lab-other-toggle"',
+    '      routeConditions.length>0&&H("section",{className:"lab-route-inputs","aria-label":"这条路的条件"},routeConditions.map(row)),\n      inline&&other.length>0&&H("section",{className:"lab-route-inputs","aria-label":"其余实验变量"},other.map(row)),\n      results,\n      hasOther&&H("button",{type:"button",className:"lab-other-toggle"')
+  ui = replaceOnce(ui, '      H("div",{id:title,hidden:!othersOpen},\n      H("header",{className:"phase4-console-head"},',
+    '      !hasOther&&H("div",{className:"lab-console-actions"},H("button",{type:"button",className:"v2-secondary lab-add-empty",onClick:()=>setAdding(true)},"＋ 添加变量"),\n        onInspectRoute&&H("button",{type:"button",className:"lab-adjust","aria-haspopup":"dialog",onClick:onInspectRoute,"aria-label":suggestions?"检验这条路的条件，"+suggestions:undefined},"检验这条路的条件",suggestions&&H("small",null,"· "+suggestions))),\n      !inline&&H("div",{id:title,hidden:!othersOpen},\n      H("header",{className:"phase4-console-head"},')
+  ui = replaceOnce(ui, 'const [othersOpen,setOthersOpen]=y.useState(()=>variables.some(variable=>variable.custom));',
+    'const [othersOpen,setOthersOpen]=y.useState(()=>inline||variables.some(variable=>variable.custom));')
+  ui = replaceOnce(ui, '  const effect=affected.length?affected.length+" 条路径推演有变化":changes.length?"当前推演结果尚无变化":"拖动滑块或选择取值查看变化";',
+    '  const effect=affected.length?affected.length+" 条路径推演有变化":changes.length?"当前推演结果尚无变化":"拖动滑块或选择取值查看变化";\n  const changedReasons=plan=>{const initial=initialPlans.find(item=>item.route.id===plan.route.id);const before=new Map(initial?.reasons.map(reason=>[reason.id,reason]));return plan.reasons.filter(reason=>{const previous=before.get(reason.id);return previous&&(previous.state!==reason.state||previous.text!==reason.text||previous.context!==reason.context)});};')
+  ui = replaceOnce(ui, '    H("span",{className:"phase4-status-result"},effect),',
+    '    H("span",{className:"phase4-status-result"},effect),\n    affected.length&&H("ul",{className:"phase4-status-routes","aria-label":"受影响路线"},affected.map(plan=>H("li",{key:plan.route.id},H("strong",null,plan.route.text),changedReasons(plan).slice(0,3).map(reason=>H("span",{key:reason.id},reason.text+"（"+reason.state+"）"))))),')
+  ui = replaceOnce(ui, 'H("aside",{className:"v2-lab-controls phase4-console","aria-label":"实验条件"},',
+    'H("aside",{className:"v2-lab-controls phase4-console","aria-label":"实验条件"},inline&&H("h2",null,"变量控制台（"+variables.length+" 项）"),')
+  const consoleActions = 'onAdd:async spec=>!!await n({type:"labAdd",spec}),onRemove:id=>n({type:"labRemove",id}),onReset:N,'
+  ui = replaceOnce(ui, consoleActions, consoleActions+'onEdit:command=>n(command),')
+  const conditionDrawer = '          conditionsOpen&&H(Gt,{title:adjustLabel,mode:"drawer",close:()=>setConditionsOpen(false)},'
+  ui = replaceOnce(ui, '[["variables","实验变量"],["constraints","现实约束"]]', '[["variables","实验变量"],["constraints","固定实验条件"]]')
+  ui = replaceOnce(ui, conditionDrawer, `          !conditionsOpen&&H(LabScenarioWorkspace,{matter:e,plan:te,plans:k,changed:changes.length>0,onSelectRoute:route=>d({route,point:null}),
+            controls:H(PrismPhase4Console,{inline:true,linkedIds:experiment.ids,activeRoute:te.route.id,rule:weekRule,suggestions:routeConditionSuggestions(e,te.route.id).length?routeConditionSuggestions(e,te.route.id).length+" 条 AI 建议":"",onInspectRoute:()=>setConditionsOpen(true),
+              variables:D,values:O,routes:e.routes,onChange:re,${consoleActions}onEdit:command=>n(command),
+              onSave:()=>p("save"),onEditSetup:oe,baseline:initialValues,changes,restoring,onExplain:setExplainedVariable})}),
+`+conditionDrawer)
+  if (mobile) {
+    ui = replaceOnce(ui, 'openRoute:route=>{\n              selectLabRoute(route,null);\n              setRouteDialog({route,point:null});\n            },',
+      'openRoute:route=>selectLabRoute(route,null),')
+    ui = replaceOnce(ui, '"aria-haspopup":"dialog",onClick:()=>openRoute(route.id)', 'onClick:()=>openRoute(route.id)')
+  } else {
+    ui = replaceOnce(ui, 'compareRef:compareButton,select:selectLabRoute,',
+      'compareRef:compareButton,select:route=>d({route,point:null}),')
+  }
+
+  if (!mobile) ui = updateDesktopReview(ui)
+
+  return `import {blindReviewKey,blindVerificationLimit,labVerificationNotes,readBlindVerification,writeBlindVerification,recordedLeaning,savedJudgmentTitle,defaultLabConditionIds,routeConditionSuggestions,routeLabVariables,LabScenarioWorkspace,LabVariableMetadata,ModelSettings,setCompetitionReact,ExplanationDetails,LabResultExplanation,ChangeComparison,createCompetitionClient,observeWorkspace,commandRevision,labGuide,uid,onlineDataPanel,useExperimentRecords,waitForReview,waitForMatterSeq,exampleWeeks,filterQuestionOptions,boardLimitText,canGenerateBoard,hasCurrentBoard,missingCoreSlots,progress,isPending,layerOf,pendingSlotOf,evidenceRelation,evidenceLimitation,EVIDENCE_FOLD,EvidenceComparison,savedEvidenceComparison,BoardWaitLayer,lockedLayers,LOCK_HINT,presentLabConditions,RouteLedger,ConditionLedger,LedgerCompareTable,LedgerNotebookReasons,LedgerReasonEdit,TopicBasisBanner,TopicChangeChoices,duplicateScenarioNotice,ReviseAnswer,withThinking,V2LabVariables,V2LabFillValues,V2LabPlans} from "./${adapter}";\nsetCompetitionReact(()=>y);const competition=createCompetitionClient();
 function filteredReviewData(matter) {
   const data=matter.geoV2?.annotations?.[reviewKey]?.review ?? {};
   if(!data.premises?.length) return data;
@@ -433,8 +784,14 @@ export async function buildCompetitionPages(root, output) {
   if (digest(original) !== approved) throw Error('Unrecognized competition design')
   const dir = join(output,'v21')
   await mkdir(dir,{recursive:true})
-  const bundle = await build({configFile:false,root:join(root,'web'),logLevel:'error',
-    define:{'process.env.NODE_ENV':'"production"'},
+  const bundle = await build({configFile:false,define:{'process.env.NODE_ENV':JSON.stringify('production')},plugins:[{
+    name:'artwork-react-hooks',
+    enforce:'pre',
+    transform(code,id) {
+      if (!/web\/src\/ui\/(explanations|Dialog|labScenario)\.tsx$/.test(id)) return
+      return code.replace(/from ['"]react['"]/g, 'from "./competitionReact"')
+    },
+  }],root:join(root,'web'),logLevel:'error',
     build:{target:'safari16.4',lib:{entry:join(root,'web/src/api/competition.ts'),formats:['es'],fileName:'adapter'},write:false,minify:true}})
   const assets = new Map()
   function put(bytes, ext) {
@@ -444,7 +801,12 @@ export async function buildCompetitionPages(root, output) {
   }
   const chunks = (Array.isArray(bundle) ? bundle[0] : bundle).output
   const adapter = put(chunks.find(chunk=>chunk.type==='chunk'&&chunk.isEntry).code,'js')
-  const desktop = compileArtwork(original.toString(), put)
+  const river = await readFile(join(root, 'web/artwork/river-voyage.html'), 'utf8')
+  const desktopArtwork = original.toString()
+  const embeddedRiver = desktopArtwork.match(/^const painting=.*;$/m)?.[0]
+  if (!embeddedRiver) throw Error('Missing embedded river artwork')
+  const riverLiteral = JSON.stringify(river).replaceAll('<', '\\u003c')
+  const desktop = compileArtwork(replaceOnce(desktopArtwork, embeddedRiver, 'const painting='+riverLiteral+';'), put)
   const mobileDir = join(root, 'web/artwork/mobile')
   let mobileSource = await readFile(join(mobileDir, 'index.html'), 'utf8')
   for (const [id, file] of [['prism-danqing-dialogue', 'dialogue.css'], ['prism-danqing-type', 'typography.css']]) {
@@ -457,15 +819,25 @@ export async function buildCompetitionPages(root, output) {
   const comparisonCss = put(await readFile(join(root, 'web/src/ui/evidenceComparison.css')), 'css')
   const labSummaryCss = put(await readFile(join(root, 'web/src/ui/labSummary.css')), 'css')
   const labActionsCss = put(await readFile(join(root, 'web/src/ui/labActions.css')), 'css')
+  const conditionLedgerCss = put(await readFile(join(root, 'web/src/ui/conditionLedger.css')), 'css')
   const thinkingCss = put(await readFile(join(root, 'web/src/ui/thinking.css')), 'css')
+  const desktopReviewCss = put(await readFile(join(root, 'web/src/ui/desktopReview.css')), 'css')
+  const labScenarioCss = put(await readFile(join(root, 'web/src/ui/labScenario.css')), 'css')
   const template = (name, design) => {
-    const module = put(connect(design.ui, adapter, name === 'mobile'), 'js')
+    const source = connect(design.ui, adapter, name === 'mobile')
+    const checked = spawnSync(process.execPath, ['--input-type=module','--check'],
+      { input:source, encoding:'utf8', windowsHide:true })
+    if (checked.error) throw checked.error
+    if (checked.status !== 0) throw Error(`Invalid ${name} application script\n${checked.stderr}`)
+    const module = put(source, 'js')
     const head = /<head>([\s\S]*?)<\/head>/.exec(design.html)[1].replace('<!-- competition module -->', moduleTag(module))
     const body = /<body>([\s\S]*?)<\/body>/.exec(design.html)[1]
-    return '<template id="'+name+'-head">'+head+'<link rel="stylesheet" href="./v21/'+comparisonCss+'">'+
+    return '<template id="'+name+'-head">'+head+(name==='desktop'?'<link rel="stylesheet" href="./v21/'+desktopReviewCss+'">':'')+'<link rel="stylesheet" href="./v21/'+comparisonCss+'">'+
       '<link rel="stylesheet" href="./v21/'+labSummaryCss+'">'+
       '<link rel="stylesheet" href="./v21/'+labActionsCss+'">'+
-      '<link rel="stylesheet" href="./v21/'+thinkingCss+'"></template>'+
+      '<link rel="stylesheet" href="./v21/'+conditionLedgerCss+'">'+
+      '<link rel="stylesheet" href="./v21/'+thinkingCss+'">'+
+      '<link rel="stylesheet" href="./v21/'+labScenarioCss+'"></template>'+
       '<template id="'+name+'-body">'+body+'</template>'
   }
   const home = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">

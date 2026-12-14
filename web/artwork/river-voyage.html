@@ -55,7 +55,6 @@ h1{font:400 min(var(--title-size),calc((var(--stage-height,660px) - var(--title-
 #mooring:focus-visible{outline:none}
 #mooring:focus-visible .river-seal{outline:2px solid #fff4cf;outline-offset:2px;box-shadow:0 0 0 5px #24483e}
 @media(max-width:600px){#mooring{grid-template-columns:32px max-content;gap:9px;padding:7px 23px 8px 5px;min-height:66px}#mooring .river-seal{width:30px;height:42px;font-size:15px}#mooring strong{font-size:19px}#mooring small{font-size:13px}}
-#next-stop{position:absolute;top:0;left:0;z-index:2;padding:5px 9px;color:#203e34;background:#f6efdbeb;border:1px solid #836c45;border-radius:3px;min-height:32px;font:600 12px/1.25 var(--reading);white-space:nowrap}
 html[data-river-host] header .brand,html[data-river-host] #browse{display:none}
 html[data-river-host] header{justify-content:flex-end;pointer-events:none}
 html[data-river-host] header button{pointer-events:auto}
@@ -105,7 +104,6 @@ dialog::backdrop{background:#17372838;backdrop-filter:blur(2px)}
 <header><span class="brand"><svg viewBox="0 0 30 30" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.55"><path d="M3 20.5 12.2 5l5 8.6 3.4-5.1L28 21.2 12.5 25z"/><path d="m3 20.5 12.3-2.7 5.3-9.3m-8.4-3.5.3 20L17.2 13.6"/></svg>PrismAgent</span>
 <div class="actions"><button type="button" class="soft" id="browse"><svg class="icon"><use href="#search"/></svg>查找记录</button><button type="button" class="round" id="full" aria-label="进入全屏" title="进入全屏"><svg class="icon"><use href="#expand"/></svg></button></div></header>
 <div class="inscription"><h1>认知时间机器</h1><p>沿河回看已保存的判断</p></div>
-<button id="next-stop" type="button" hidden></button>
 <button id="mooring" type="button" hidden><span class="river-seal" aria-hidden="true">查看</span><span class="legend"><small></small><strong></strong></span></button>
 <footer class="controls"><div class="controlGroup"><button class="play" id="sail" type="button" aria-pressed="false"><svg class="icon"><use href="#playicon"/></svg><span>顺流而下</span></button><span id="hint">滚轮或拖动，沿河前行</span></div>
 <div class="sequence"><button type="button" class="round" id="reset" aria-label="回到源头" title="回到源头" hidden><svg class="icon"><use href="#home"/></svg></button><span id="counter" aria-label="当前记录"></span><button type="button" class="round" id="previous" aria-label="上一条判断" title="上一条判断"><svg class="icon"><use href="#prev"/></svg></button><button type="button" class="round" id="following" aria-label="下一条判断" title="下一条判断"><svg class="icon"><use href="#next"/></svg></button></div></footer>
@@ -4647,7 +4645,7 @@ function chooseBank(slot,p,bw,bh){
  }
  return best;
 }
-let previewPlacement=null,previewSlot=-1,focusWhenPainted=false;
+let focusWhenPainted=false;
 // Keep the last bank reached until the boat actually passes the next one, in either direction.
 function reachedStation(d){
  const phase=d/STATION_GAP,rounded=Math.round(phase);
@@ -4655,35 +4653,8 @@ function reachedStation(d){
  const lower=Math.floor(phase),upper=lower+1;
  return stationHint>=upper?upper:lower;
 }
-function paintNextStation(slot,current){
- const tag=$('next-stop');
- if(records.length<2){tag.hidden=true;return}
- const row=records[slot%records.length];
- if(previewSlot!==slot){
-  previewSlot=slot;tag.textContent='下一站　'+row.date+' · V'+row.version;
-  tag.setAttribute('aria-label','前往下一条判断：'+row.stance);
- }
- if(tag.hidden)tag.hidden=false;
- const bw=tag.offsetWidth,bh=tag.offsetHeight;
- if(!previewPlacement||previewPlacement.slot!==slot||previewPlacement.width!==width||previewPlacement.height!==height||previewPlacement.bw!==bw){
-  previewPlacement=chooseBank(slot,reach(departure+slot*STATION_GAP),bw,bh);
- }
- const pos=screen(previewPlacement),right=width-bw-10,bottom=height-bh-67;
- const x=clamp(pos.x,10,right),y=clamp(pos.y,64,bottom);
- // When the following bank is outside the frame, pin its date to the downstream edge.
- const choices=[[x,y],[x,bottom],[right,bottom],[10,bottom],[right,64],[10,64]];
- const point=choices.find(([cx,cy])=>{
-  const box={left:cx-5,right:cx+bw+5,top:cy-5,bottom:cy+bh+5};
-  return !overlap(box,current)&&(!boatEnvelope||!overlap(box,boatEnvelope))
-   &&(distance>=360||!titleBox||!overlap(box,titleBox));
- });
- if(!point){tag.hidden=true;return}
- tag.style.transform='translate('+point[0].toFixed(1)+'px,'+point[1].toFixed(1)+'px)';
-}
-$('next-stop').onclick=()=>moveTo(previewSlot*STATION_GAP);
-
 function updateStation(){
- if(!records.length){$('mooring').hidden=true;$('next-stop').hidden=true;return}
+ if(!records.length){$('mooring').hidden=true;$('counter').textContent='';return}
  const nearest=reachedStation(distance),idx=nearest%records.length,row=records[idx],tag=$('mooring');
  if(stationHint!==nearest||currentRecord!==idx){
   stationHint=nearest;currentRecord=idx;tag.querySelector('small').textContent=row.date+' · V'+row.version;
@@ -4705,7 +4676,6 @@ function updateStation(){
  y=clamp(y,64,Math.max(64,height-bh-67));
  tag.style.opacity=1-.10*smooth(separation/STATION_GAP);
  tag.style.transform='translate('+x.toFixed(2)+'px,'+y.toFixed(2)+'px)';
- paintNextStation(nearest+1,rect());
  if(focusWhenPainted){focusWhenPainted=false;tag.focus({preventScroll:true})}
 }
 
@@ -4919,7 +4889,7 @@ if(hosted){
    const index=rows.findIndex(row=>row.id===preferred);
    const base=first?(bookmark?.slot??0):oldSlot;
    records=rows;openSaved=onOpen;stationHint=-1;
-   $('previous').disabled=$('following').disabled=rows.length<2;previewSlot=-1;placedNote=null;previewPlacement=null;
+   $('previous').disabled=$('following').disabled=rows.length<2;placedNote=null;
    if(rows.length){
     const same=rows[mod(base,rows.length)]?.id===preferred;
     const slot=same?base:Math.max(0,index);

@@ -26,6 +26,7 @@ export interface RunSpec extends AssembleInput {
   deadlineAt?: number
   batch?: 1 | 2
   ask?: { matterId: string; target: string }
+  detailedRouteAnalysis?: boolean
   snapshot?: { matterId: string; snapshotId: string }
   comparison?: ComparisonGrant
   boardSources?: BoardSourceGuard
@@ -59,6 +60,7 @@ export function validationContext(spec: RunSpec): ValidationContext {
     },
     ids: Object.fromEntries(Object.entries(spec.ids ?? {}).map(([key, ids]) => [key, new Set(ids)])),
     a3Batch: spec.batch,
+    detailedRouteAnalysis: spec.detailedRouteAnalysis,
   }
 }
 

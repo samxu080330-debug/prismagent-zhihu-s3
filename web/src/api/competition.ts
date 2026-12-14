@@ -1,8 +1,11 @@
+export { setCompetitionReact } from '../ui/competitionReact'
+export { LabScenarioWorkspace, LabVariableMetadata } from '../ui/labScenario'
+export { ExplanationDetails, LabResultExplanation, ChangeComparison } from '../ui/explanations'
 export { ModelSettings } from '../v2/ModelSettings'
 export { ConditionLedger, LedgerCompareTable, LedgerNotebookReasons, LedgerReasonEdit, RouteLedger, Thinking, TopicBasisBanner, TopicChangeChoices, duplicateScenarioNotice, withThinking } from '../ui/ledger'
 import type { ConditionSuggestions } from './conditionView'
-export { presentLabConditions } from './conditionView'
-export { V2LabPlans,V2LabMakePin } from '@prism/shared/domain/lab'
+export { defaultLabConditionIds, presentLabConditions, routeConditionSuggestions, routeLabVariables } from './conditionView'
+export { V2LabPlans,V2LabVariables,V2LabFillValues,V2LabMakePin } from '@prism/shared/domain/lab'
 // Adapter for the frozen competition artwork. Directory entries never stand in for an SSE snapshot.
 import { createRemoteClient } from './remote'
 import { isFullMatter, type AnyPrismClient, type ClientView, type Command } from './client'
@@ -11,12 +14,37 @@ import { weeks } from '@prism/shared/domain/rules'
 import { uid } from '@prism/shared/domain/id'
 
 export { uid }
+export { recordedLeaning, savedJudgmentTitle } from '@prism/shared/domain/rules'
+export { blindReviewKey, blindVerificationLimit, labVerificationNotes, readBlindVerification, writeBlindVerification } from '@prism/shared/domain/lab'
 export { isPending, layerOf, pendingSlotOf } from '../features/board-layers'
 export { observeWorkspace } from './workspace'
 export { boardLimitText, canGenerateBoard, filterQuestionOptions, hasCurrentBoard, missingCoreSlots, progress } from '@prism/shared/domain/rules'
 export { EVIDENCE_FOLD, evidenceLimitation, evidenceRelation } from './evidence'
 export { EvidenceComparison, savedEvidenceComparison } from '../ui/evidenceComparison'
 export { BoardWaitLayer, lockedLayers, LOCK_HINT } from '../ui/boardWait'
+
+type ArtworkH = (type: string, props: Record<string, unknown> | null, ...children: unknown[]) => unknown
+
+/**
+ * 历史回答气泡里的「修改回答」入口（回到前面的题目重新作答）。
+ * 状态与提交都在定稿对话组件里，这里只渲染按钮：激活时变成取消。
+ */
+export function ReviseAnswer({ H, message, active, onStart, onCancel }: {
+  H: ArtworkH
+  message: { id: string; kind: string; via?: string; text: string }
+  active?: boolean
+  onStart: () => void
+  onCancel: () => void
+}) {
+  if (message.via || (message.kind !== 'answer' && message.kind !== 'skip')) return null
+  return H('button', {
+    type: 'button',
+    className: 'text-link prism-revise-entry',
+    style: { display: 'block', marginTop: '5px', fontSize: '12.5px' },
+    'aria-pressed': active ? true : undefined,
+    onClick: active ? onCancel : onStart,
+  }, active ? '取消修改' : '修改回答')
+}
 
 export function labGuide(guide: ScenarioGuide, candidates: LabCandidate[] = [], topic = ''): ScenarioGuide {
   const routes = candidates.filter(row => row.kind === 'route').map(({id,text}) => ({id,text}))
@@ -64,7 +92,9 @@ export function commandRevision(command: Command, matter?: Matter, state?: Works
       ?.conditionSuggestions?.find(c=>c.id===command.id)?.revision ?? matter?.conditions.find(c=>c.id===command.id)?.revision ??
       matter?.clues.find(c=>c.condition===command.id)?.conditionRevision
     case 'conditionEffect': return matter?.conditions.find(c=>c.id===command.conditionId)?.revision
-    case 'assist': return command.mode==='effects' ? matter?.conditions.find(c=>c.id===command.conditionId)?.revision : undefined
+    case 'assist': return command.mode==='effects' ? ((matter as (Matter & ConditionSuggestions) | undefined)
+      ?.conditionSuggestions?.find(c=>c.id===command.conditionId)?.revision ?? matter?.conditions.find(c=>c.id===command.conditionId)?.revision)
+      : command.mode==='ask' && 'routeId' in command ? matter?.seq : undefined
     case 'reason': return matter?.reasons.find(row => row.id === command.id)?.revision
     case 'linkReason': return matter?.reasons.find(row => row.id === command.reasonId)?.revision ??
       matter?.setup?.unassociatedReasons?.find(row => row.id === command.reasonId)?.revision

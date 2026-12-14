@@ -19,7 +19,7 @@ it('DC01 转用户研究的首问围绕事项原话', () => {
 it('A1 截断超出本轮上限的方案、条件、检索词', () => {
   const a1 = sampleOutput(spec) as A1
   a1.route_candidates = Array(4).fill({ text: '产品' })
-  a1.condition_candidates = Array(9).fill({ label: '渠道', value_a: '已有', value_b: '待定' })
+  a1.condition_candidates = Array(9).fill({ label: '渠道', value_a: '已有', value_b: '待定', effects: [] })
   a1.search_queries = ['x'.repeat(41)]
   const result = validateSubmission(spec, a1)
   expect(result.output).toMatchObject({ route_candidates: a1.route_candidates.slice(0, 3),

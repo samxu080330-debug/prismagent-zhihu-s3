@@ -6,6 +6,7 @@ import type { MetricsDO } from '../../../src/do/metrics'
 import type { PiRunDO } from '../../../src/do/pi-run'
 
 import { settleCommittedAttempt } from '../../../src/ai/accounting'
+import { MAX_TOKENS } from '../../../src/ai/config'
 import { uuidv7 } from '../../../src/lib/ids'
 
 const bindings = env as unknown as {
@@ -38,7 +39,7 @@ it.each(['我要比较产品和研发方向', '我在比较读研和进实验室
   await settleCommittedAttempt(metrics, { runId, usage: result.usage, reserved: result.reserved,
     metric: { metricId: runId, callKind: 'A1', createdAt: Date.now(), promptVersion: spec.promptVersion } })
   await runInDurableObject(metrics, (_, state) => {
-    expect(state.storage.kv.get('reserve:' + runId)).toMatchObject({ outputTokens: 1000 })
+    expect(state.storage.kv.get('reserve:' + runId)).toMatchObject({ outputTokens: MAX_TOKENS.A1 })
     expect(state.storage.kv.get('settle:' + runId)).toMatchObject({ state: 'settled' })
   })
   await evictDurableObject(run)

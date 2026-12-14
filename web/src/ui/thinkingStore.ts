@@ -2,6 +2,9 @@
 // 服务端按短句推送；这里把收到的文字放进待显示队列，按字吐出（打字机），不丢字、不重复。
 import type { ThinkingEvent } from '@prism/shared'
 
+/** 等待多久仍没有正文就提供「重新思考」（C8）。 */
+export const RETHINK_AFTER_MS = 30_000
+
 /** 每个事件最多留多少字（从尾部保留，和服务端展示上限一致）。 */
 export const KEEP_CHARS = 16000
 /** 逐字显示的节拍。 */
@@ -86,6 +89,11 @@ export function latestLine(shownText: string): string {
 export function elapsedSeconds(entry: ThinkingEntry, now: number, over: boolean): number {
   const ms = entry.ms ?? (over ? entry.lastAt - entry.startedAt : now - entry.startedAt)
   return Math.max(1, Math.round(ms / 1000))
+}
+
+/** 本轮从发出请求起等了多久；还没有记录发出时间时不算超时。 */
+export function rethinkDue(since: number | undefined, now: number, threshold = RETHINK_AFTER_MS): boolean {
+  return typeof since === 'number' && now - since >= threshold
 }
 
 type Listener = () => void

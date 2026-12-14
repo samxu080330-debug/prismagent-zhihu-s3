@@ -27,6 +27,30 @@ export function addVariable({ sql, command, matterId: scope, now }: CommandConte
   return { data: {}, userCommit: true, events: [eventPatch({ labV2: projectControls(sql, matterId).labV2 })] }
 }
 
+export function editVariable({ sql, command, matterId: scope, now }: CommandContext): CommandResult {
+  const matterId = scope!, id = String(command.id)
+  assertLabReady(sql, matterId)
+  const variable = sql.exec(`SELECT kind,spec_json FROM lab_variable
+    WHERE matter_id=? AND topic_revision=${LAB_TOPIC} AND variable_id=? AND origin='custom'`, matterId, id).toArray()[0]
+  if (!variable) throw new ApiError(404, 'NOT_FOUND', '找不到该自定义变量。')
+  const label = String(command.label).trim()
+  if (!label || label.includes('\0') || sql.exec(`SELECT 1 FROM lab_variable
+    WHERE matter_id=? AND topic_revision=${LAB_TOPIC} AND label=? AND variable_id<>?
+    UNION ALL SELECT 1 FROM lab_condition WHERE matter_id=? AND in_lab=1 AND label=? LIMIT 1`,
+    matterId, label, id, matterId, label).toArray().length) {
+    throw new ApiError(400, 'INVALID_ARGUMENT', '请填写一个尚未使用的变量名。', { field: 'label' })
+  }
+  const spec = JSON.parse(String(variable.spec_json))
+  if (typeof command.unit === 'string') {
+    if (variable.kind !== 'number' || command.unit.includes('\0'))
+      throw new ApiError(400, 'INVALID_ARGUMENT', '只有数值变量可以编辑单位。', { field: 'unit' })
+    spec.unit = command.unit.trim()
+  }
+  sql.exec('UPDATE lab_variable SET label=?,spec_json=?,updated_at=? WHERE matter_id=? AND variable_id=?',
+    label, JSON.stringify(spec), now, matterId, id)
+  return { data: { id }, userCommit: true, events: [eventPatch(projectControls(sql, matterId))] }
+}
+
 export function removeVariable({ sql, command, matterId: scope, now }: CommandContext): CommandResult {
   const matterId = scope!
   const removed = sql.exec(`DELETE FROM lab_variable WHERE matter_id=? AND topic_revision=${LAB_TOPIC} AND variable_id=? AND origin='custom' RETURNING variable_id`,

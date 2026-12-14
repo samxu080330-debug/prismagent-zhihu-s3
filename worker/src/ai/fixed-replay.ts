@@ -62,6 +62,19 @@ export function recordedQuestion(guide: ScenarioGuide, confirmed: readonly strin
     options: question.choices.map(text => ({ text, alone: Boolean(question.alone?.includes(text)) })) }
 }
 
+export function guideConditionCandidates(guide: ScenarioGuide): A1['condition_candidates'] {
+  return guide.conditions.map(condition=>({
+    label:condition.label,value_a:condition.values[0],value_b:condition.values[1],
+    effects:guide.results.filter(result=>result.condition===condition.id).flatMap(result=>{
+      const route_index=guide.routes.findIndex(route=>route.id===result.route)
+      return [
+        {route_index,value_index:0,effect:'favor' as const,note:result.yes},
+        {route_index,value_index:1,effect:'against' as const,note:result.no},
+      ]
+    }),
+  }))
+}
+
 function guideQuestion(guide: ScenarioGuide, turn: number, candidates: boolean, state: GuideState): A1 {
   const [score, reason] = recordedAssessments[turn]
   const unclearRoutes = state.checklist?.some(row => row.slot === 'routes' && row.value_text === '我还想梳理一下选项')
@@ -73,7 +86,7 @@ function guideQuestion(guide: ScenarioGuide, turn: number, candidates: boolean, 
     enough: turn >= 4 && !unclearRoutes,
     next_question: recordedQuestion(guide, guide.questions.slice(0, turn).map(q => q.slot)),
     route_candidates: candidates ? guide.routes.map(({ text }) => ({ text })) : [],
-    condition_candidates: candidates ? guide.conditions.map(c => ({ label: c.label, value_a: c.values[0], value_b: c.values[1] })) : [],
+    condition_candidates: candidates ? guideConditionCandidates(guide) : [],
     search_queries: [], correction: { condition_id: '', value: -1, quote: '' },
     pending_change: { from_reason_id: '', to_text: '', quote: '' },
   }

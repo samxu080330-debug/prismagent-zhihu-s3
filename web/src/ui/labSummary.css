@@ -23,6 +23,31 @@
   overflow-wrap: anywhere;
 }
 
+#root .phase4-status-routes {
+  flex: 1 0 100%;
+  display: grid;
+  gap: 3px;
+  margin: 0;
+  padding-inline-start: 1.2em;
+  color: var(--reading-ink);
+}
+
+#root .phase4-status-routes li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  min-width: 0;
+}
+
+#root .phase4-status-routes li > strong {
+  flex: 0 1 auto;
+}
+
+#root .phase4-status-routes li > span {
+  color: var(--reading-muted);
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 620px) {
   #root .phase4-status .phase4-status-value {
     order: 1;
