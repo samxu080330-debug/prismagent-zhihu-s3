@@ -1,0 +1,11 @@
+{
+  "name": "@prism/db",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "dependencies": {
+    "kysely": "0.29.9",
+    "mysql2": "3.26.6"
+  }
+}

@@ -1,0 +1,44 @@
+import { CompiledQuery, Kysely, MysqlDialect, sql } from 'kysely'
+import { Migrator } from 'kysely/migration'
+import { createPool } from 'mysql2'
+import * as baseline from '../migrations/000.ts'
+
+const migrations = { '000': baseline }
+export interface Database {}
+export type Db = Kysely<Database>
+
+export function connect(env = process.env): Db {
+  const database = env.P1_DB_NAME ?? 'prism_p1'
+  const port = Number(env.P1_DB_PORT ?? 33084)
+  if (!/^prism_p1(_[a-z0-9_]+)?$/.test(database) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error('请检查 P1_DB_NAME 和 P1_DB_PORT')
+  }
+  const pool = createPool({
+    host: '127.0.0.1', port, database, user: 'prism',
+    password: env.P1_DB_PASSWORD ?? 'prism-local', charset: 'utf8mb4_0900_bin',
+    // 仅本机 Compose 的公开开发口令允许现场取公钥。自定义口令使用指定的 PEM。
+    allowPublicKeyRetrieval: !env.P1_DB_PASSWORD, serverPublicKey: env.P1_DB_PUBLIC_KEY,
+    timezone: 'Z', connectionLimit: 8, connectTimeout: 3000,
+  })
+  return new Kysely<Database>({
+    dialect: new MysqlDialect({
+      pool,
+      async onCreateConnection(connection) {
+        await connection.executeQuery(CompiledQuery.raw("set time_zone = '+00:00'"))
+      },
+    }),
+  })
+}
+
+export async function migrate(db: Db) {
+  const migrator = new Migrator({ db, provider: { getMigrations: async () => migrations } })
+  const { error } = await migrator.migrateToLatest()
+  if (error) throw error
+  await checkSchema(db)
+}
+
+export async function checkSchema(db: Db) {
+  const latest = Object.keys(migrations).sort().at(-1)
+  const { rows } = await sql`select name from kysely_migration where name = ${latest}`.execute(db)
+  if (rows.length !== 1) throw new Error('待执行迁移')
+}
