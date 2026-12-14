@@ -64,8 +64,8 @@ export function saveNote(sql: SqlExecutor, matterId: string, note: A1Chat['notes
     profile_id=NULL,updated_at=excluded.updated_at`,
     matterId, note.slot, background.value, note.source_message_id, note.status, now, background.carriedFrom)
   if (note.slot==='reason' && note.status==='answered') {
-    const source=sql.exec("SELECT text FROM message WHERE matter_id=? AND message_id=? AND role='user'",matterId,note.source_message_id).toArray()[0]
-    if (source && !sql.exec("SELECT 1 FROM strata_node WHERE matter_id=? AND said='reason' AND status<>'irrelevant'",matterId).toArray().length) {
+    const source=sql.exec(`SELECT text FROM message WHERE matter_id=? AND message_id=? AND topic_revision=${CURRENT_TOPIC} AND role='user'`,matterId,note.source_message_id).toArray()[0]
+    if (source && !sql.exec(`SELECT 1 FROM strata_node WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND said='reason' AND status<>'irrelevant'`,matterId).toArray().length) {
       const id=uuidv7(now)
       sql.exec(`INSERT INTO strata_node(node_id,matter_id,kind,layer,depth,origin,said,text,quote,status,source_message_id,created_at,updated_at)
         VALUES(?,?,'cause','claim','surface','user','reason',?,?,'accepted',?,?,?)`,id,matterId,note.value,source.text,note.source_message_id,now,now)
