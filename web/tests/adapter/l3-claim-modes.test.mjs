@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { after, before, test } from 'node:test'
+import test from 'node:test'
 import { chromium } from 'playwright-core'
 import { build } from 'vite'
 
@@ -18,19 +18,19 @@ const bundle = await build({
 const code = bundle.output.find(item => item.type === 'chunk' && item.isEntry).code
 const origin = 'http://127.0.0.1:17393'
 const mac = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-let browser
-before(async () => {
-  browser = await chromium.launch({ executablePath: process.env.CHROMIUM_EXECUTABLE || (existsSync(mac) ? mac : undefined) })
-})
-after(async () => browser?.close())
+// --test-isolation=none 会让顶层 before/after 作用到其他文件。浏览器只归这两个场景使用。
+test('L3 保存改题前要求选择类型', { timeout: 30_000 }, async t => {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_EXECUTABLE || (existsSync(mac) ? mac : undefined),
+    timeout: 15_000,
+  })
+  t.after(() => browser.close())
+  await t.test('1440px chat', sub => checkChoice(sub, 1440, 'chat', '只是换个说法', 'wording'))
+  await t.test('375px board/1', sub => checkChoice(sub, 375, 'board/1', '换了要决定的事', 'decision'))
 
-for (const [width, screen, choice, changeType] of [
-  [1440, 'chat', '只是换个说法', 'wording'],
-  [375, 'board/1', '换了要决定的事', 'decision'],
-]) {
-  test(`L3 ${width}px ${screen} 保存改题前要求选择类型`, async t => {
+  async function checkChoice(sub, width, screen, choice, changeType) {
     const page = await browser.newPage({ viewport: { width, height: 900 } })
-    t.after(() => page.close())
+    sub.after(() => page.close())
     page.setDefaultTimeout(3000)
     const writes = []
     await page.route(origin + '/**', route => {
@@ -60,5 +60,5 @@ for (const [width, screen, choice, changeType] of [
     assert.equal(writes.length, 1)
     assert.equal(writes[0].expectedRevision, 7)
     assert.deepEqual(writes[0].command, { type: 'editClaim', text: '修改后的题目', changeType })
-  })
-}
+  }
+})
