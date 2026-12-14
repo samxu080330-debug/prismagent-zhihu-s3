@@ -53,6 +53,39 @@ test('重复采纳只新增一条账本记录，旧版本、同号异参和跨�
   assert.equal((await write(session, 'open', open)).version, 1)
 })
 
+test('两名访客有相同候选 ID，各自的来源和确认状态互不影响', async () => {
+  const a = await ready()
+  const { session: b } = await sessionFor(db)
+  await write(b, 'open', { ...open, text: '📋周六可以访谈五人。' })
+  await write(b, 'propose', { ...propose(), claim: '可访谈五人', quote: '访谈五人' })
+  await Promise.all([write(a, 'answer', accept), write(b, 'answer', { ...accept, kind: 'reject' })])
+  const left = await readMatter(db, a, 'same')
+  const right = await readMatter(db, b, 'same')
+  assert.deepEqual(left.ledger.map(e => e.claim), ['可访谈两人'])
+  assert.equal(left.candidates[0].quote, '访谈两人')
+  assert.deepEqual(right.ledger, [])
+  assert.equal(right.candidates[0].quote, '访谈五人')
+  assert.equal(right.candidates[0].status, 'rejected')
+})
+
+test('编辑保留原始版本，使依赖旧原文的候选失效，过期后也不能写入', async () => {
+  const session = await ready()
+  await write(session, 'edit', edit)
+  await assert.rejects(write(session, 'late', { ...accept, expectedVersion: 3, candidateVersion: 2 }), { code: 'conflict' })
+  const row = await db.selectFrom('guest_session').select('owner_id')
+    .where('token_hash', '=', session.tokenHash).executeTakeFirstOrThrow()
+  const versions = await db.selectFrom('matter_message').select('body').where('owner_id', '=', row.owner_id)
+    .where('matter_id', '=', 'same').orderBy('version').execute()
+  assert.deepEqual(versions.map(m => m.body), [open.text, edit.text])
+  const another = await ready()
+  const actor = await db.selectFrom('guest_session').select('owner_id')
+    .where('token_hash', '=', another.tokenHash).executeTakeFirstOrThrow()
+  await db.updateTable('candidate').set({ expires_at_ms: 1 }).where('owner_id', '=', actor.owner_id)
+    .where('matter_id', '=', 'same').where('topic', '=', 1).where('candidate_id', '=', 'c1').execute()
+  await assert.rejects(write(another, 'late', accept), { code: 'conflict' })
+  assert.equal((await readMatter(db, another, 'same')).version, 2)
+})
+
 test('两个编辑与重复确认争同一版本，只有一个变更生效', async () => {
   const session = await ready()
   const results = await Promise.allSettled([
@@ -73,6 +106,16 @@ test('两个编辑与重复确认争同一版本，只有一个变更生效', as
   assert.equal(snapshot.messages[0].version, accepted ? 1 : 2)
 })
 
+test('多名新访客在相同请求号下并发开题和确认，互不阻塞回执插入', async () => {
+  const sessions = await Promise.all(Array.from({ length: 24 }, () => sessionFor(db)))
+  await Promise.all(sessions.map(({ session }) => write(session, 'start', open)))
+  await Promise.all(sessions.map(({ session }) => write(session, 'p', propose())))
+  const receipts = await Promise.all(sessions.flatMap(({ session }) =>
+    [write(session, 'confirm', accept), write(session, 'confirm', accept)]))
+  assert.equal(receipts.length, 48)
+  for (const receipt of receipts) assert.equal(receipt.version, 3)
+})
+
 test('错误切片、过期引用和旧候选版本不落账，失败请求不会占用回执', async () => {
   const { session } = await sessionFor(db)
   await write(session, 'open', open)
@@ -88,7 +131,11 @@ test('错误切片、过期引用和旧候选版本不落账，失败请求不�
 
 test('重新启动 API 和数据库连接后会话与多轮原话仍然可读，伪造会话无效', async (t) => {
   const first = await startApi(process.env, 0)
+  t.after(first.close)
   const endpoint = '/api/session'
+  const injected = await fetch(first.origin + endpoint, { method: 'POST', body: JSON.stringify({ ownerId: 'other' }) })
+  assert.equal(injected.status, 400)
+  assert.equal(injected.headers.has('set-cookie'), false)
   const res = await fetch(first.origin + endpoint, { method: 'POST' })
   assert.equal(res.status, 204)
   const header = res.headers.get('set-cookie')!
@@ -112,4 +159,7 @@ test('重新启动 API 和数据库连接后会话与多轮原话仍然可读，
     assert.equal(response.status, 401)
     assert.equal(response.headers.has('set-cookie'), false)
   }
+  await again.db.deleteFrom('guest_session').where('token_hash', '=', session.tokenHash).execute()
+  await assert.rejects(readMatter(again.db, session, 'same'), { code: 'unauthenticated' })
+  await assert.rejects(changeMatter(again.db, session, 'start', open), { code: 'unauthenticated' })
 })
