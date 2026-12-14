@@ -27,6 +27,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build:p1
+      - run: npm run test:core
       - run: npm run db:p1
       - run: npm run migrate:p1
       - run: npm run test:p1
