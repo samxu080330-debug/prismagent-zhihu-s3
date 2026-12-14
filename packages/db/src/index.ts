@@ -2,9 +2,15 @@ import { CompiledQuery, Kysely, MysqlDialect, sql } from 'kysely'
 import { Migrator } from 'kysely/migration'
 import { createPool } from 'mysql2'
 import * as baseline from '../migrations/000.ts'
+import * as visitors from '../migrations/001.ts'
+import type { Database } from './schema.ts'
 
-const migrations = { '000': baseline }
-export interface Database {}
+export type { Database } from './schema.ts'
+export { createGuest, verifySession, DataError, type Session } from './matter/session.ts'
+export { changeMatter, type Change } from './matter/write.ts'
+export { readMatter } from './matter/read.ts'
+
+const migrations = { '000': baseline, '001': visitors }
 export type Db = Kysely<Database>
 
 export function connect(env = process.env): Db {

@@ -1,8 +1,9 @@
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { healthy } from '@prism/contracts/health'
-import { checkSchema, connect } from '@prism/db'
+import { checkSchema, connect, DataError } from '@prism/db'
 import { assertFakeOnly, dbHelp } from './config.ts'
+import { sessionFor } from './session/index.ts'
 
 export async function startApi(env = process.env, port = 8790) {
   assertFakeOnly(env)
@@ -14,6 +15,22 @@ export async function startApi(env = process.env, port = 8790) {
     throw new Error(dbHelp)
   }
   const server = createServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/api/session') {
+      res.setHeader('Cache-Control', 'no-store')
+      if (req.headers['sec-fetch-site'] === 'cross-site') return res.writeHead(403).end()
+      if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
+        req.resume()
+        return res.writeHead(400).end()
+      }
+      try {
+        const { setCookie } = await sessionFor(db, req.headers.cookie, false)
+        if (setCookie) res.setHeader('Set-Cookie', setCookie)
+        res.writeHead(204).end()
+      } catch (error) {
+        res.writeHead(error instanceof DataError && error.code === 'unauthenticated' ? 401 : 503).end()
+      }
+      return
+    }
     if (req.method !== 'GET' || req.url !== '/api/health') {
       res.writeHead(404).end()
       return
