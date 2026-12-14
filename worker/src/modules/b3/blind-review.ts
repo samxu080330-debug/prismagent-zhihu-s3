@@ -3,13 +3,15 @@ import type { RunSpec } from '../../ai/attempt'
 import { A4_INSTRUCTIONS, A4_VERSION } from '../../ai/prompts/a4'
 import type { SqlExecutor } from '../../store/schema'
 import { appendMatterEvent } from '../b1/core/events'
+import { CURRENT_TOPIC } from '../b1/core/topic-revision'
 import { projectClues, projectConditions, projectLabCandidates } from '../b1/core/projection'
 
 import { boardNodeAllowed, emptyBoardSources } from './board-sources'
 
 function candidates(sql: SqlExecutor, matterId: string, chainId: string) {
   return sql.exec(`SELECT n.node_id AS id,n.text,n.origin_task_id FROM strata_node n JOIN gen_task t ON t.task_id=n.origin_task_id
-    WHERE n.matter_id=? AND t.matter_id=? AND t.chain_id=? AND n.kind='blind' AND n.origin<>'pending' AND n.status<>'irrelevant' AND n.visibility='pending_review'
+    WHERE n.matter_id=? AND t.matter_id=? AND t.chain_id=? AND n.topic_revision=${CURRENT_TOPIC} AND t.topic_revision=n.topic_revision
+    AND n.kind='blind' AND n.origin<>'pending' AND n.status<>'irrelevant' AND n.visibility='pending_review'
     ORDER BY n.ordinal,n.node_id`, matterId, matterId, chainId).toArray()
 }
 
@@ -21,7 +23,7 @@ export function reviewSpec(sql: SqlExecutor, matterId: string, chainId: string, 
     FROM node_basis b JOIN strata_node n ON n.node_id=b.target_node_id
     LEFT JOIN matter_route r ON r.route_id=n.route_id AND r.matter_id=n.matter_id
     WHERE b.node_id IN (SELECT value FROM json_each(?))
-    AND b.role='basis' AND n.matter_id=? AND n.reference_id IS NULL AND n.visibility='visible'
+    AND b.role='basis' AND n.matter_id=? AND n.topic_revision=${CURRENT_TOPIC} AND n.reference_id IS NULL AND n.visibility='visible'
     AND n.status<>'irrelevant' AND n.origin<>'pending' ORDER BY n.node_id,b.node_id`, ids, matterId).toArray()
     .filter(n => boardNodeAllowed(kv, n.origin_task_id, guard, n.id))
   const evidence = [...new Map(links.map(n => [n.id, { id: String(n.id), text: n.text }])).values()]
