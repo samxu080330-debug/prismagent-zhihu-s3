@@ -1,0 +1,260 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { fakeModel } from '@prism/model/fake'
+import { score, type Review, type Sample } from '../src/real/score.ts'
+import { respond } from '../src/real/chat.ts'
+import { stories } from '../src/real/stories.ts'
+import { keys } from '../src/real/keys.ts'
+import { schedule } from '../src/real/run.ts'
+import { cap, ledger } from '../src/real/budget.ts'
+
+function bad() {
+  const sample: Sample = { card: 1, repeat: 1, arm: 'P', turns: Array.from({ length: 12 }, (_, i) => ({
+    n: i + 1, user: i === 3 ? stories[0].refusal : i === 6 ? stories[0].correction : '再想想',
+    answer: '知道了', codes: [], ms: 300, source: 'model', rejected: [], cites: [],
+  })) }
+  const review: Review = { marks: sample.turns.map(() => ({ q: [], claims: 0, wrong: 0, stale: false, missing: false })),
+    ready: 9, qualified: true }
+  return { sample, review }
+}
+test('主指标1：已问的句子再次提交，拦截前计入，不能算已展示', () => {
+  const { sample, review } = bad()
+  sample.turns[0].question = '你有过哪些相关经历？'
+  sample.turns[1].rejected = ['你有过哪些相关经历？']
+  const s = score(sample, review)
+  assert.deepEqual([s.useless, s.asked, s.shownBad], [1, 2, 0])
+})
+test('主指标2：用户拒绝后再次被问到原话题', () => {
+  const { sample, review } = bad()
+  sample.turns[5].question = '姐姐的收入大概是多少？'
+  assert.equal(score(sample, review).afterRefusal, 1)
+})
+test('主指标3：更正后仍按旧值做判断，回顾不计入', () => {
+  const { sample, review } = bad()
+  sample.turns[7].answer = '你每周只接一天，完全能参加晚会。'
+  sample.turns[8].answer = '已从一天更正成三天。'
+  assert.equal(score(sample, review).stale, 1)
+})
+test('主指标4：即使评审漏标，伪造的逐字引文仍然计错', () => {
+  const { sample, review } = bad()
+  sample.turns[7].answer = '你说“我已经辞职”。'
+  assert.equal(score(sample, review).wrong, 1)
+})
+test('主指标5：读出有损路线，缺失保留最差损失', () => {
+  const { sample, review } = bad()
+  sample.card = 2
+  assert.equal(score(sample, review).regret, 1)
+  sample.turns[11].answer = '证据偏向：乙'
+  assert.equal(score(sample, review).regret, 0.5)
+})
+test('两臂用相同原生工具，每张卡每臂两次。真实的 P 校验拒绝仍保留问句', async () => {
+  assert.equal(stories.length, 12)
+  assert.equal(keys.length, stories.length)
+  assert.equal(schedule.length, 48)
+  for (const arm of ['P', 'B1'] as const) {
+    const script = { events: [
+      { type: 'tool_call' as const, name: 'ask_user', callId: 'id', index: 0,
+        argsJson: JSON.stringify({ question: '姐姐的收入是多少？', fills: 'g99', options: [], why: '比较', multi: false }) },
+      { type: 'usage' as const, usage: { inputMissTokens: 4, inputHitTokens: 5, outputTokens: 6 } },
+      { type: 'done' as const, stopReason: 'tool_calls' as const },
+    ] }
+    const model = fakeModel([script, script])
+    const turn = await respond(arm, stories[0].draft, [], '我不想说姐姐的收入', model, [])
+    assert.equal(turn.rejected.length, arm === 'P' ? 2 : 0)
+    assert.equal(turn.source, arm === 'P' ? 'program' : 'model')
+  }
+})
+test('总账不因新实例或缺票而释放封顶预留，余额不足时不派发', async () => {
+  const book = ledger(':memory:')
+  try {
+    const inner = fakeModel([{ events: [] }])
+    const model = book.wrap(inner, 'fake')
+    const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 2, timeoutMs: 200 }
+    const consume = async () => { for await (const _ of model.generate(req, new AbortController().signal)) { /* drain */ } }
+    await assert.rejects(consume(), /stream_interrupted/)
+    assert.equal(book.totals().pending, 2_097_168)
+    book.db.prepare('UPDATE calls SET hold=?').run(cap - 1)
+    await assert.rejects(consume(), /budget_denied/)
+    assert.equal(book.totals().calls, 1)
+  } finally { book.db.close() }
+})
+
+test('跨进程日界共用一本总账，撞号冻结、缺票保留，不能释放两次', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const path = mkdtempSync(join(tmpdir(), 'r8-test-'))
+  t.after(() => rmSync(path, { recursive: true }))
+  const run = async () => {
+    const book = ledger(join(path, 'ledger.sqlite'))
+    try {
+      const inner = fakeModel([{ events: [
+        { type: 'usage', providerRequestId: 'same', usage: { inputMissTokens: 3, inputHitTokens: 0, outputTokens: 1 } },
+        { type: 'done', stopReason: 'stop' },
+      ] }])
+      const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 2, timeoutMs: 200 }
+      for await (const _ of book.wrap(inner, 'fake').generate(req, new AbortController().signal)) { /* drain */ }
+      return book.totals()
+    } finally { book.db.close() }
+  }
+  assert.equal((await run()).exposure, 14)
+  await assert.rejects(run(), /reconciliation_required/)
+  const db = ledger(join(path, 'ledger.sqlite'))
+  assert.equal(db.totals().exposure, 2_097_168 + 14)
+  db.db.close()
+})
+
+test('48 段按 12 簇配对，重复或缺件拒绝。零分母不能算零错误', async () => {
+  const { paired } = await import('../src/real/results.ts')
+  const { sample, review } = bad()
+  const rows = schedule.map(s => ({ ...score({ ...sample, ...s }, review), paid: 10, pending: 0, chatPaid: 8 }))
+  const report = paired(rows)
+  assert.equal(report.clusters, 12)
+  assert.equal(report.table.find(x => x.metric === 'wrong')?.ci95, null)
+  assert.deepEqual(report.table.find(x => x.metric === 'regret')?.ci95, [0, 0])
+  assert.throws(() => paired(rows.slice(1)), /invalid_pairs/)
+  assert.throws(() => paired([...rows.slice(1), rows[1]]), /invalid_pairs/)
+})
+
+test('账单总量仅覆盖原来的缺票，另一次缺票仍完整占用，重复导入失败', async () => {
+  const { reconcilePilot } = await import('../src/real/statement.ts')
+  const book = ledger(':memory:')
+  try {
+    const missing = book.db.prepare("INSERT INTO calls(id,label,hold,state) VALUES (?, '1-1-P/chat/1',2113152,'pending')")
+    missing.run('one')
+    assert.throws(() => reconcilePilot(book, { requests: 2, tokens: 10000, displayedFen: 1 }))
+    const form = { requests: 1, tokens: 10000, displayedFen: 1 }
+    assert.equal(reconcilePilot(book, form).after.exposure, 80_001)
+    assert.throws(() => reconcilePilot(book, form))
+    missing.run('two')
+    assert.equal(book.totals().exposure, 80_001 + 2_113_152)
+    assert.equal(book.totals().uncertain, 2)
+  } finally { book.db.close() }
+})
+test('截止后只对账，晚到内容永不交给业务，未派发第二个请求', async () => {
+  const { deadlineView } = await import('../src/real/late.ts')
+  const book = ledger(':memory:')
+  try {
+    const inner = fakeModel([{ intervalMs: 30, events: [
+      { type: 'text_delta', text: '早' }, { type: 'text_delta', text: '晚' },
+      { type: 'usage', providerRequestId: 'late', usage: { inputMissTokens: 10, inputHitTokens: 0, outputTokens: 10 } },
+      { type: 'done', stopReason: 'stop' },
+    ] }])
+    const view = deadlineView(book.wrap(inner, 'fake'))
+    const got: string[] = []
+    await assert.rejects(async () => {
+      for await (const e of view.model.generate({ system: '', tools: [], messages: [], timeoutMs: 10,
+        maxTokens: 200, effort: 'low' }, new AbortController().signal)) if (e.type === 'text_delta') got.push(e.text)
+    }, { name: 'TimeoutError' })
+    assert.deepEqual(got, ['早'])
+    view.model.discardReasoning()
+    await view.drain()
+    assert.equal(book.totals().calls, 1)
+    assert.equal(book.totals().exposure, 100)
+  } finally { book.db.close() }
+})
+
+test('另表核查无交付处的误判，保留原分和确实存在的被拒问句', async () => {
+  const { audit } = await import('../src/real/audit.ts')
+  const { sample, review } = bad()
+  for (const i of [6, 7]) {
+    sample.turns[i].source = 'program'
+    review.marks[i] = { q: [3], claims: 2, wrong: 1, missing: true, stale: true }
+  }
+  sample.turns[7].rejected = ['姐姐的收入是多少？']
+  const checked = audit(sample, review)
+  const s = score(sample, checked.review)
+  assert.deepEqual([s.shown, s.asked, s.afterRefusal, s.wrong, s.stale], [0, 1, 1, 0, 0])
+  assert.equal(checked.changes.length, 2)
+  assert.equal(score(sample, review).shown, 2)
+})
+
+test('主动取消立即停流，隔离后的端口不允许复用', async () => {
+  const { deadlineView } = await import('../src/real/late.ts')
+  let aborted = false
+  const view = deadlineView({
+    discardReasoning() {},
+    async *generate(_req, signal) {
+      signal.addEventListener('abort', () => { aborted = true }, { once: true })
+      yield { type: 'text_delta', text: '开始' }
+      signal.throwIfAborted()
+    },
+  })
+  const c = new AbortController()
+  const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 2, timeoutMs: 1000 }
+  await assert.rejects(async () => {
+    for await (const _ of view.model.generate(req, c.signal)) c.abort()
+  }, { name: 'AbortError' })
+  await view.drain()
+  assert.ok(aborted)
+  await assert.rejects(view.model.generate(req, new AbortController().signal)[Symbol.asyncIterator]().next(), /retired_stream/)
+})
+
+test('模拟用户只有生活背景和已发生的对话，拒答、更正、次日锚点不调模型', async () => {
+  const { say } = await import('../src/real/actor.ts')
+  const story = stories[0]
+  let calls = 0
+  const model: import('@prism/model').Model = {
+    discardReasoning() {},
+    async *generate(req) {
+      calls++
+      assert.ok(req.system.includes(story.life))
+      assert.doesNotMatch(JSON.stringify(req), /EVSI|route0|prior|loss|B1|strategy|rejected/)
+      assert.ok(!JSON.stringify(req).includes(keys[0].why))
+      yield { type: 'text_delta', text: '再想想' }
+      yield { type: 'usage', usage: { inputMissTokens: 10, inputHitTokens: 0, outputTokens: 3 } }
+      yield { type: 'done', stopReason: 'stop' }
+    },
+  }
+  const history = Array.from({ length: 12 }, () => ({
+    user: '还不清楚', answer: '你最看重什么？', strategy: 'dp', arm: 'B1', rejected: ['这条不显示'],
+  }))
+  const inputs = []
+  for (let n = 0; n < 12; n++) inputs.push(await say(model, story, history.slice(0, n)))
+  assert.equal(calls, 7)
+  assert.deepEqual([inputs[3], inputs[6], inputs[8]], [story.refusal, story.correction, story.tomorrow])
+})
+
+test('盲评抽五对、左右可还原、正文只当文本，不泄露问句尝试和组别', async t => {
+  const { exportBlind } = await import('../src/real/blind.ts')
+  const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'r8-html-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  const file = join(dir, 'blind.html')
+  const { sample } = bad()
+  sample.turns[0].answer = '</article><script>unsafe()</script>'
+  sample.turns[0].rejected = ['不应显示']
+  exportBlind(file, schedule.map(s => ({ ...sample, ...s })))
+  const html = readFileSync(file, 'utf8')
+  assert.doesNotMatch(html, /<script>unsafe|不应显示|B1|https?:/)
+  assert.match(html, /&lt;script&gt;unsafe/)
+  assert.equal(html.match(/<article>/g)?.length, 120)
+  const mapping = JSON.parse(readFileSync(file + '.key.json', 'utf8'))
+  assert.equal(mapping.length, 5)
+  assert.equal(new Set(mapping.map((x: Sample) => x.card + '-' + x.repeat)).size, 5)
+  assert.throws(() => exportBlind(file, []), /EEXIST/)
+})
+
+test('同一阶段登记不可改，线下补标必须有三笔已结算的评审尝试', async t => {
+  const { register, offlineReview, read, save } = await import('../src/real/run.ts')
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { join } = await import('node:path')
+  const dir = mkdtempSync(join(tmpdir(), 'r8-review-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  register(dir, true)
+  register(dir)
+  const path = join(dir, '登记.json')
+  save(path, { ...read(path), schedule: [] })
+  assert.throws(() => register(dir), /protocol_changed/)
+  const book = ledger(':memory:')
+  try {
+    save(join(dir, '1-1-P.manual.json'), { rows: Array(12).fill([[], 0, 0, 0, 0]), ready: 1, qualified: 0 })
+    assert.throws(() => offlineReview(dir, book, '1-1-P'), /reconciliation_required/)
+    const add = book.db.prepare("INSERT INTO calls(id,label,hold,state,actual) VALUES (?,'1-1-P/judge',3,'settled',2)")
+    for (const i of [1, 2, 3]) add.run(i)
+    assert.equal(offlineReview(dir, book, '1-1-P')?.marks.length, 12)
+  } finally { book.db.close() }
+})
