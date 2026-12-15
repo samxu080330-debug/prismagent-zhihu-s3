@@ -44,8 +44,9 @@ export function bindTurn(input: Context, profile: RunProfile, matterVersion: num
     const nowMs = now()
     if (!sameScope(context.scope, a.scope) || a.matterVersion !== matterVersion || a.grantVersion !== context.grantVersion
       || a.role !== 'main' || !(a.remainingActions > 0) ||
-      context.refs.some(({ row: r }) => r.expiresAtMs !== undefined && r.expiresAtMs <= nowMs ||
-        (r.kind === 'memory' || r.kind === 'source') && a.readableIds && !a.readableIds.includes(r.id))) {
+      context.dependencies.some(r => r.expiresAtMs !== undefined && r.expiresAtMs <= nowMs ||
+        (r.kind === 'memory' || r.kind === 'source' || r.kind === 'message' && r.material)
+        && a.readableIds && !a.readableIds.includes(r.id))) {
       throw new Error('stale_authority')
     }
     const p = forReview(a, nowMs, context.askable, context.review)

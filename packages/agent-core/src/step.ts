@@ -6,7 +6,7 @@ import { buildContext, sameScope, type ContextInput, type ContextRead } from './
 import { continuation } from './continuation.ts'
 import { toolScope } from './policy.ts'
 import type {
-  AgentPorts, BillingIdentity, ModelMessage, ModelRequest, Receipt, RunRecord, RunStore, WriteGuard,
+  AgentPorts, BillingIdentity, ModelMessage, ModelRequest, Observation, Receipt, RunRecord, RunStore, WriteGuard,
 } from './ports.ts'
 import { retryDelay, type Failure, type modelCircuit } from './retry.ts'
 import { answerPreview, collect, type PreviewEvent } from './stream.ts'
@@ -27,9 +27,11 @@ interface StepInput extends LoopInput {
   signal: AbortSignal
   until: number
   tail?: readonly ModelMessage[]
+  tailSources?: ContextInput['tailSources']
   preview?(event: PreviewEvent): void
   previous?: readonly ToolIdentity[]
   completed?: readonly string[]
+  checkpoint?(turn: BoundTurn, batch: Awaited<ReturnType<typeof checkActions>>): Observation
 }
 
 export function guardFor(r: RunRecord): WriteGuard {
@@ -84,6 +86,7 @@ async function prepare(run: RunRecord, ports: LoopPorts, input: StepInput, tail:
   const capability = [rules, input.capability, '可申请读取的历史代号 ' + JSON.stringify(Object.keys(auth.history ?? {}))].filter(Boolean).join('\n')
   const ctx = await buildContext(ports.read, {
     scope: run.scope, purpose: input.purpose, nowMs: now(), grantVersion: run.grantVersion, invocation,
+    signal: input.signal, tailSources: input.tailSources,
     currentId: input.currentId, capability, countTokens: input.countTokens, tools: [], tail, view: input.view,
     review: { ...input.review, continueRequested: auth.continueRequested },
     catalog: (askable, review) => visibleTools(toolScope(profile, forReview(auth, now(), askable, review), invocation, input.purpose, [])),
@@ -202,6 +205,7 @@ export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepI
         checked = await checkActions(turn, { invocation: turn.context.invocation, calls: result.calls }, {
           retry: attempt === 2, plan: run.plan, completed: input.completed, previous: input.previous,
         })
+        if (input.checkpoint) checked.update.notes = [input.checkpoint(turn, checked)]
         if (preview?.displayed && (checked.end?.name !== 'answer' || !checked.end.args.text.startsWith(preview.displayed))) {
           throw new Error('invalid_output')
         }
@@ -219,11 +223,19 @@ export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepI
     finishCircuit(failure && ['rate_limit', 'transient', 'network'].includes(failure.kind) ? 'transient'
       : failure ? 'other' : 'ok')
     const commit = checked && !failure ? checked : undefined
+    // 先决定重试资格，和本次只结算的决定一起落盘。重启不能绕过过滤、取消或 Retry-After。
+    const delay = failure && result ? retryDelay(failure, {
+      mode: profile.mode, calls: budget.calls + attempt - first + 1, attempt,
+      remainingMs: remaining(), uncertain: !receipt, planApproved: profile.mode === 'task' && !!run.plan.length,
+      permitted: !staleStep(code), affordable: true,
+    }) : null
+    const retry = profile.mode !== 'task' || (staleStep(code) && code !== 'stale_reference') ? undefined
+      : code === 'cancelled' ? 'cancelled' : delay === null ? 'stop' : { delayMs: delay }
     let finished
     try {
       finished = await ports.runs.finishAttempt(commit
         ? { ...key, receipt, kind: 'commit', guard: begin.guard, update: commit.update }
-        : { ...key, receipt, kind: 'charge_only', reason: code === 'cancelled' ? 'cancelled' : code === 'timeout' ? 'expired'
+        : { ...key, receipt, kind: 'charge_only', retry, reason: code === 'cancelled' ? 'cancelled' : code === 'timeout' ? 'expired'
           : staleStep(code) ? 'stale' : failure?.kind === 'validation' ? 'invalid' : 'failed' })
     } catch (e) { preview?.reset(); throw e }
     trace(finished.charge.state, code || undefined)
@@ -231,14 +243,10 @@ export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepI
       return { ok: true, run: finished.run, batch: commit, calls: result.calls, turn }
     }
     preview?.reset()
-    if (commit || staleStep(code)) return stop('stale_authority', turn)
+    if (commit) return stop('stale_authority', turn)
+    if (staleStep(code)) return stop(code, turn)
     if (interrupted()) return stop(interrupted(), turn)
     if (!failure || !result || finished.charge.state === 'frozen') return stop(code || 'frozen', turn)
-    const delay = retryDelay(failure, {
-      mode: profile.mode, calls: budget.calls + attempt - first + 1, attempt,
-      remainingMs: remaining(), uncertain: !receipt, planApproved: profile.mode === 'task' && !!run.plan.length,
-      permitted: !staleStep(code), affordable: true, // 重试仍必须通过新的 beginAttempt 三层检查。
-    })
     if (delay === null) return stop(code, turn)
     if (failure.kind === 'validation') feedback = correction(result, code)
     trace('retry', code)

@@ -52,6 +52,7 @@ export interface AttemptCharge extends AttemptKey {
   call: ModelCall
   amount: number
   state: 'started' | 'pending' | 'settled' | 'frozen'
+  retry?: 'stop' | 'cancelled' | { atMs: number } // 业务裁定独立于票据状态，补票不能重开自动重试
   receipt?: Receipt
 }
 export type BudgetDenial = 'conflict' | 'frozen' | 'time' | 'calls' | 'actions' | 'input' | 'team' | 'user' | 'run'
@@ -107,14 +108,15 @@ export type FinishAttempt = AttemptKey & {
   receipt: Receipt | null // 缺回执不代表免费
 } & (
   | { kind: 'commit', guard: Omit<WriteGuard, 'runId'>, update: StepUpdate }
-  | { kind: 'charge_only', reason: 'invalid' | 'cancelled' | 'expired' | 'stale' | 'failed' | 'reconcile' }
+  | { kind: 'charge_only', reason: 'invalid' | 'cancelled' | 'expired' | 'stale' | 'failed' | 'reconcile',
+    retry?: 'stop' | 'cancelled' | { delayMs: number } }
 )
 export interface FinishResult { charge: AttemptCharge, advanced: boolean, run?: RunRecord }
 
 // 适配器绑定已鉴权的会话。锁序为会话/主体、事项、团队日额、个人日额、运行、步骤/尝试。
 // 转手递增 generation。任务含暂停期，同一事项最多一个。
 export interface RunStore {
-  create(input: { scope: Scope, matterVersion: number, grantVersion?: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[] }): Promise<RunRecord>
+  create(input: { scope: Scope, matterVersion: number, grantVersion?: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[], protocolHash?: string }): Promise<RunRecord>
   get(scope: Scope, runId: string): Promise<RunRecord>
   claim(target: RunTarget, owner: string, ttlMs: number): Promise<RunRecord>
   renew(guard: WriteGuard, ttlMs: number): Promise<Lease>
@@ -122,7 +124,7 @@ export interface RunStore {
   beginAttempt(input: BeginAttempt): Promise<BeginResult>
   // 短事务二按原预留日结算。仅首次且校验仍有效时提交动作、存档和推进（含暂停）。
   finishAttempt(input: FinishAttempt): Promise<FinishResult>
-  resume(target: RunTarget, requestId: string, owner: string, ttlMs: number): Promise<RunRecord>
+  resume(target: RunTarget, requestId: string, owner: string, ttlMs: number, replyId?: string): Promise<RunRecord>
   cancel(target: RunTarget): Promise<RunRecord>
   finish(guard: WriteGuard, status: 'done' | 'failed', result: Observation): Promise<RunRecord>
 }

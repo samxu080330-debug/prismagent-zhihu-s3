@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./ports": "./src/ports.ts"
+    "./ports": "./src/ports.ts",
+    "./run-store": "./src/run-store.ts"
   },
   "dependencies": {
     "@prism/contracts": "0.1.0",
