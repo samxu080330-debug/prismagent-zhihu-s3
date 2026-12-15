@@ -234,3 +234,14 @@ test('引文两次都不唯一时交给用户自行选中，无候选入账', as
   assert.match(JSON.stringify(f.shown), /选中/)
   assert.equal(f.accounts.run.actions, 0)
 })
+
+test('本轮授权失效时按领取版本终止对话，不再发布正文', async () => {
+  const f = fixture([complete(answer())])
+  let closed = 0
+  const cancel = f.ports.runs.cancel
+  f.ports.runs.cancel = async target => { closed++; assert.equal(target.expectedVersion, 2); return cancel(target) }
+  f.hook.onFrame = e => { if (e.type === 'usage') Object.assign(f.access, { grantVersion: 2 }) }
+  assert.equal((await f.execute()).source, 'stale')
+  assert.equal(closed, 1)
+  assert.deepEqual(f.shown, [])
+})

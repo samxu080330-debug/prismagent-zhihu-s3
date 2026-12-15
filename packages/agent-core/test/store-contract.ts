@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { sweepTasks } from '@prism/agent-core'
 import { test, type TestContext } from 'node:test'
 import type {
   AttemptKey, BeginAttempt, FinishAttempt, ModelCall, Receipt, RunRecord, RunTarget, Scope, StepUpdate, WriteGuard,
@@ -65,6 +66,7 @@ export interface Fixture {
   a: Scope
   b: Scope
   advance(ms: number): void
+  dailyHolds(): Promise<number[][]>
   restart(): Promise<RecoverableRunStore>
   edit(topic: number): Promise<void>
   reply(): Promise<void>
@@ -73,6 +75,40 @@ type Setup = (t: TestContext, options?: StoreOptions) => Promise<Fixture>
 
 export function storeContract(name: string, setup: Setup) {
   const check = (title: string, fn: (t: TestContext) => Promise<void>) => test(name + ' · ' + title, fn)
+
+  for (const interrupted of [false, true]) check('对话预留后失联，跨日超时转待核，迟到票只结算' +
+    (interrupted ? '（回收后再次断线）' : ''), async t => {
+    const { left, a, restart, advance, dailyHolds } = await setup(t)
+    const created = await left.create({ ...input(a, 'chat'), plan: [], profile: { mode: 'chat', funding: 'team' } })
+    const run = await left.claim(target(created), 'chat-worker', interrupted ? 60_000 : 1000)
+    const req = begin(run, 1, { ...call, inputTokens: 200, inputLimit: 8000, maxTokens: 2000 })
+    assert.equal((await left.beginAttempt(req)).kind, 'started')
+    advance(7999)
+    assert.deepEqual(await sweepTasks(left, a), [])
+    assert.equal((await left.get(a, run.runId)).budget.money.reserved, 32_000)
+    advance(1)
+    if (interrupted) await left.expire(target(run))
+    const fresh = await restart()
+    const swept = await sweepTasks(fresh, a)
+    assert.deepEqual(swept.map(x => x.state), interrupted ? [] : ['expired'])
+    const ended = await fresh.get(a, run.runId)
+    assert.equal(ended.status, 'failed')
+    assert.equal(ended.lease, undefined)
+    assert.equal(ended.budget.money.reserved, 0)
+    assert.equal(ended.budget.money.pending, 32_000)
+    assert.deepEqual(await dailyHolds(), [[0, 32_000, 0], [0, 32_000, 0]])
+    assert.deepEqual((await fresh.unsettled(a)).map(x => x.state), ['pending'])
+    assert.deepEqual(await sweepTasks(fresh, a), [])
+    const receipt = { ...bill(run.runId), usage: { inputMissTokens: 100, inputHitTokens: 0, outputTokens: 10 } }
+    assert.equal((await fresh.finishAttempt(only(req, receipt))).advanced, false)
+    assert.equal((await fresh.finishAttempt(only(req, receipt))).advanced, false)
+    const paid = await fresh.get(a, run.runId)
+    assert.equal(paid.status, 'failed')
+    assert.equal(paid.budget.money.pending, 0)
+    assert.equal(paid.budget.money.settled, 280)
+    assert.deepEqual(await dailyHolds(), [[0, 0, 280], [0, 0, 280]])
+    assert.deepEqual(await fresh.unsettled(a), [])
+  })
 
   check('禁止重试的业务裁定经过断线、补票和转手仍有效', async t => {
     const { left, a, restart, advance } = await setup(t)

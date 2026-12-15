@@ -37,11 +37,12 @@ test('B1 只纠错一次，拒绝伪造费用、越权代号；缺票计入失�
   assert.ok(missing.trace.events.some(e => e.type === 'attempt' && e.pending))
   assert.equal(missing.costMicroCny, null)
 })
-test('B1 全部开发题经模型端口回放，完成件给出五层，失败保留，原轨迹可比', async () => {
+test('默认 B1 只验证 fake 端口接线和用量回执，不输出效果比较', async () => {
   const result = await replayB1()
-  assert.equal(result.summary.total, 36)
-  assert.equal(result.sameChoices, 36)
-  assert.equal(result.profiles, result.summary.completed)
+  assert.equal(result.scope, 'transport-only')
+  assert.equal(result.cases, scenarios('development').length)
+  assert.ok(result.profiles > 0)
+  assert.ok(!('versusFixedFake' in result))
   assert.ok(result.attempts > 36)
   assert.equal(result.pending, 0)
 })

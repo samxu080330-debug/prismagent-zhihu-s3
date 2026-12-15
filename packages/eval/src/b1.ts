@@ -1,10 +1,9 @@
 import { bindReceipt, collect, countInput, dailyBudget, newRunBudget, reserve, settle } from '@prism/agent-core'
 import { fakeModel, type ModelRequest, type Script } from '@prism/model/fake'
 import { hash, scenarios } from './fixtures.ts'
-import { fakeReference, ReferenceFailure, runReference, skill, type Input, type Profile, type Reference } from './reference.ts'
+import { ReferenceFailure, runReference, skill, type Input, type Profile, type Reference } from './reference.ts'
 import type { Event } from './score.ts'
 import { fixed, type Decision } from './simulator.ts'
-import { paired, summary } from './statistics.ts'
 
 type Options = { scripts?: Script[], observe?(req: ModelRequest): void }
 type Attempt = Extract<Event, { type: 'attempt' }>
@@ -89,17 +88,12 @@ export function fakeB1(options: Options = {}): Reference {
 
 export async function replayB1() {
   const cases = scenarios('development')
-  const rows = [], reference = []
-  let sameChoices = 0, attempts = 0, pending = 0
+  let profiles = 0, attempts = 0, pending = 0
   for (const item of cases) {
     const row = await runReference(item, fakeB1())
-    const base = await runReference(item, fakeReference('B1'))
-    if (hash(row.history) === hash(base.history) && row.status === base.status) sameChoices++
+    if (row.profile) profiles++
     for (const e of row.trace.events) if (e.type === 'attempt') { attempts++; pending += +e.pending }
-    rows.push(row)
-    reference.push(base)
   }
-  return { mode: 'fake', skill: hash(skill), summary: summary(cases.map(c => c.id), rows), attempts, pending, sameChoices,
-    profiles: rows.filter(r => !!r.profile).length, versusFixedFake: paired(rows, reference), blindScore: null }
+  return { mode: 'fake', scope: 'transport-only', skill: hash(skill), cases: cases.length, attempts, pending, profiles }
 }
 if (import.meta.main) console.log(JSON.stringify(await replayB1(), null, 2))

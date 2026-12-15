@@ -79,6 +79,11 @@ async function fixture(t: TestContext, options?: StoreOptions) {
       await changeMatter(second, session, 'reply-cmd', { kind: 'append', matterId: a.matterId, topic: 1,
         expectedVersion: 1, messageId: 'reply', text: '周日' })
     },
+    async dailyHolds() {
+      const rows = await second.withTables<RunTables>().selectFrom('budget_bucket').select(['reserved', 'pending', 'settled'])
+        .where('layer', 'in', ['user', 'team']).where('subject_key', 'in', [teamId, a.userId]).execute()
+      return rows.map(b => [b.reserved, b.pending, b.settled])
+    },
     async restart() {
       await first.destroy()
       pools.delete(first)

@@ -171,7 +171,8 @@ export async function matrix(repetitions = 10) {
     const base = baseline.find(r => r.timing === row.timing)!
     rows.push({ ...row, extraCalls: row.dispatches - base.dispatches })
   }
-  return { cases: rows.length, seed, done: rows.filter(r => r.status === 'done').length,
+  return { storage: 'memory', deterministic: true, scenarios: cuts.length * receipts.length * 2,
+    repetitions, cases: rows.length, seed, done: rows.filter(r => r.status === 'done').length,
     partial: rows.filter(r => r.status === 'partial').length, pending: rows.filter(r => r.pending > 0).length,
     twoDispatches: rows.filter(r => r.dispatches > 1).length, moreThanBaseline: rows.filter(r => r.extraCalls > 0).length,
     pendingMicroCny: rows.reduce((n, r) => n + r.pending, 0),
@@ -283,5 +284,5 @@ if (import.meta.main) {
   const n = process.argv.includes('--short') ? 1 : 10
   const main = await matrix(n)
   const extra = await extras(n)
-  console.log(JSON.stringify({ ...main, extra, durationMs: performance.now() - start }))
+  console.log(JSON.stringify({ ...main, extraScenarios: new Set(extra.map(r => r.order)).size, extra, durationMs: performance.now() - start }))
 }

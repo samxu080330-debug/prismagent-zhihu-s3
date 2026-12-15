@@ -158,17 +158,17 @@ export async function sweepTasks(runs: RecoverableRunStore, scope: Scope) {
   for (const key of await runs.recoverable(scope)) {
     try {
       const r = await runs.get(key.scope, key.runId)
-      if (r.budget.profile.mode !== 'task' || r.version !== key.expectedVersion) continue
+      if (r.version !== key.expectedVersion) continue
       const expired = await expire(runs, key)
       if (expired) list.push({ target: key, state: 'expired' })
-      else if (r.status === 'running') list.push({ target: key, state: 'ready' })
+      else if (r.budget.profile.mode === 'task' && r.status === 'running') list.push({ target: key, state: 'ready' })
     } catch (e) { if (!controlled(e)) throw e }
   }
   // 回收与对账各为一个短事务。执行者可能刚结束运行就中断，下一次扫描补齐第二笔。
   for (const item of await runs.unsettled(scope)) {
     if (item.state !== 'started') continue
     const r = await runs.get(scope, item.runId)
-    if (r.budget.profile.mode === 'task' && (r.status === 'failed' || r.status === 'cancelled')) await reconcile(runs, r)
+    if (r.status === 'failed' || r.status === 'cancelled') await reconcile(runs, r)
   }
   return list
 }

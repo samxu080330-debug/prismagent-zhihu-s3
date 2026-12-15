@@ -68,9 +68,14 @@ function live(rows: readonly ContextRow[], scope: Scope, filter: Access) {
     if (!old || r.version > old.version) latest.set(r.id, r)
   }
   // 先选最新版本，再排除墓碑。不能因为新版本已撤回就恢复旧版。
-  const currentFacts = new Map<string, string>()
-  for (const row of latest.values()) if (row.kind === 'fact') currentFacts.set(row.slot, row.id)
-  return [...latest.values()].filter(r => (r.kind !== 'fact' || currentFacts.get(r.slot) === r.id) && !r.deleted && !r.withdrawn
+  const currentFacts = new Map<string, FactRow>()
+  for (const row of latest.values()) if (row.kind === 'fact') {
+    const prior = currentFacts.get(row.slot)
+    if (!prior || row.version > prior.version || (row.version === prior.version && row.id > prior.id)) {
+      currentFacts.set(row.slot, row)
+    }
+  }
+  return [...latest.values()].filter(r => (r.kind !== 'fact' || currentFacts.get(r.slot) === r) && !r.deleted && !r.withdrawn
     && (r.expiresAtMs === undefined || r.expiresAtMs > filter.nowMs)
     && (r.grantVersion === undefined || r.grantVersion === filter.grantVersion)
     && (r.kind !== 'memory' && r.kind !== 'source' || (r.allowed && r.purpose === filter.purpose

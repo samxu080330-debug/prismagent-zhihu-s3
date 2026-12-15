@@ -4,7 +4,10 @@ import { extras, matrix } from './recovery-matrix.ts'
 
 test('十个断点 × 三种回执 × 两种租约 × 十次重建，逐件核对效果、尝试与三层余额', async () => {
   const result = await matrix()
-  assert.equal(result.cases, 600)
+  assert.equal(result.storage, 'memory')
+  assert.equal(result.scenarios, 60)
+  assert.equal(result.repetitions, 10)
+  assert.equal(result.cases, result.scenarios * result.repetitions)
   assert.equal(result.done, 560)
   assert.equal(result.partial, 40)
   assert.equal(result.pending, 280)

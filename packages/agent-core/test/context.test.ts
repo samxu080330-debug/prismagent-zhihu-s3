@@ -129,3 +129,13 @@ test('读取器丢失当前原话、找不到真实关联或代号来源时，�
   await assert.rejects(cases([{ ...row, kind: 'condition', id: 'c', text: '问题', reasonIds: ['不存在'] }]), /invalid_reference/)
   await assert.rejects(cases([{ ...row, kind: 'route', id: 'last', text: '同号' }]), /duplicate_id/)
 })
+
+test('同一事实槽跨 ID 倒序读取仍选最高版本，删除新版本不复活旧值', async () => {
+  const old = { ...row, kind: 'fact', slot: 'limit', state: 'known', id: 'z', text: '周二' } as const
+  const fresh = { ...old, id: 'a', version: 2, text: '周五' }
+  for (const data of [[fresh, old], [old, fresh]]) {
+    const ctx = await cases(data)
+    assert.deepEqual(ctx.refs.filter(x => x.row.kind === 'fact').map(x => x.row.text), ['周五'])
+  }
+  assert.ok(!(await cases([{ ...fresh, deleted: true }, old])).refs.some(x => x.row.kind === 'fact'))
+})

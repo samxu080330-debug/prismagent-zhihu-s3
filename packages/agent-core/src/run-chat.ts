@@ -46,7 +46,13 @@ export async function runChat(run: RunRecord, ports: LoopPorts, input: LoopInput
       return discard('cancelled')
     }
     if (!result.ok) {
-      if (staleStep(result.code)) return discard('stale')
+      if (staleStep(result.code)) {
+        // 重放或冲突可能来自仍在执行的同一尝试。只由持有当前版本的执行者收尾。
+        if (result.code !== 'replay' && result.code !== 'conflict') {
+          try { await ports.runs.cancel(guard) } catch { /* 已换代或已终止，超时交扫描回收。 */ }
+        }
+        return discard('stale')
+      }
       try {
         await ports.runs.finish(guard, 'failed', { callId: 'fallback', text: result.code })
       } catch { return discard('stale') }

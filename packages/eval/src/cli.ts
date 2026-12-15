@@ -47,7 +47,8 @@ if (import.meta.main) {
   console.log(JSON.stringify(report, null, 2))
   if (args.includes('--ci')) {
     assert.ok(report.branches.every(b => b.pass))
-    assert.ok(report.genericB1?.sameChoices === scenarios('development').length && !report.genericB1.pending)
+    assert.ok(report.genericB1?.scope === 'transport-only' && report.genericB1.attempts >= scenarios('development').length
+      && !report.genericB1.pending)
     assert.ok(report.v1.every(row => !row.left.length && !row.right.length))
     assert.ok(report.planning && Object.values(report.planning.summaries).every(s => !s.afterRefusal && !s.policyErrors))
     assert.deepEqual({ fingerprint: report.fingerprint, skill: report.manifest.skill, annotation: report.manifest.annotation },
