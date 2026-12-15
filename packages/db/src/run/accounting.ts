@@ -54,7 +54,13 @@ export function decodeAttempt(
     usage: { inputMissTokens: receipt.input_miss, inputHitTokens: receipt.input_hit, outputTokens: receipt.output_tokens },
   }
   if (charge.state === 'settled' && !receipt) throw new Error('missing_receipt')
-  return { charge, guard: JSON.parse(row.guard), startedAt: row.started_at, missingReceipt: row.decision === 'missing' }
+  const [reason, retry] = (row.decision ?? '').split('/')
+  if (retry === 'stop' || retry === 'cancelled') charge.retry = retry
+  else if (retry !== undefined) {
+    if (!/^\d+$/.test(retry) || !Number.isSafeInteger(Number(retry))) throw new Error('invalid_retry')
+    charge.retry = { atMs: Number(retry) }
+  }
+  return { charge, guard: JSON.parse(row.guard), startedAt: row.started_at, missingReceipt: reason === 'missing' }
 }
 
 export async function receiptOwner(tx: RunTx, receipt?: Receipt | null): Promise<AttemptKey | undefined> {
@@ -88,10 +94,12 @@ async function saveAttempt(tx: RunTx, write: LedgerWrite, now: number, paid: num
     return
   }
   // 迟到票不改变原业务裁定、结束时间或步骤结果。
+  const retry = typeof charge.retry === 'object' ? charge.retry.atMs : charge.retry
+  const decision = retry === undefined ? write.reason! : write.reason + '/' + retry
   await tx.updateTable('run_attempt').set(e => ({
     settlement: charge.state,
     closed_at: e.fn.coalesce('closed_at', e.val(now)),
-    decision: e.fn.coalesce('decision', e.val(write.reason!)),
+    decision: e.fn.coalesce('decision', e.val(decision)),
   })).where(e => e.and(id)).execute()
   if (kind === 'settle') {
     const receipt = charge.receipt!

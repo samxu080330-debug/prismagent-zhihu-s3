@@ -74,6 +74,10 @@ export function memoryRunStore(userId: string, options: MemoryOptions) {
         scope: item.scope, matterVersion: item.version, active: db.tasks.get(sk), prior, saved,
         now: nonnegative(now()), grantVersion: db.grants.get(sk),
       }
+      if (input.replyId) {
+        const response = item.messages.get(input.replyId)
+        if (response?.version === 1) s.replyPosition = response.position
+      }
       const keys: [string, 'team' | 'user'][] = []
       if (input.accounting && saved) {
         const { stage, key: attempt, receipt } = input.accounting

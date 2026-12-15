@@ -67,11 +67,70 @@ export interface Fixture {
   advance(ms: number): void
   restart(): Promise<RecoverableRunStore>
   edit(topic: number): Promise<void>
+  reply(): Promise<void>
 }
 type Setup = (t: TestContext, options?: StoreOptions) => Promise<Fixture>
 
 export function storeContract(name: string, setup: Setup) {
   const check = (title: string, fn: (t: TestContext) => Promise<void>) => test(name + ' · ' + title, fn)
+
+  check('禁止重试的业务裁定经过断线、补票和转手仍有效', async t => {
+    const { left, a, restart, advance } = await setup(t)
+    const r = await start(left, a)
+    const req = begin(r)
+    await left.beginAttempt(req)
+    await left.finishAttempt({ ...key(req), kind: 'charge_only', receipt: null, reason: 'failed', retry: 'stop' })
+    const db = await restart()
+    await db.finishAttempt(only(req, bill()))
+    advance(61_000)
+    const current = await db.claim(target(r), 'replacement', 10_000)
+    assert.equal(current.latest?.retry, 'stop')
+    assert.equal(current.latest?.state, 'settled')
+    assert.equal((await db.beginAttempt(begin(current, 2))).kind, 'denied')
+  })
+
+  check('退避截止时刻按存储端时间记账，重启后同一时刻才允许第二次尝试', async t => {
+    const { left, a, restart, advance } = await setup(t)
+    const r = await start(left, a)
+    const req = begin(r)
+    await left.beginAttempt(req)
+    await left.finishAttempt({ ...key(req), kind: 'charge_only', receipt: bill(), reason: 'failed',
+      retry: { delayMs: 65_000 } })
+    const db = await restart()
+    advance(64_999)
+    const current = await db.claim(target(r), 'replacement', 10_000)
+    assert.deepEqual(current.latest?.retry, { atMs: startMs + 65_000 })
+    assert.equal((await db.beginAttempt(begin(current, 2))).kind, 'denied')
+    advance(1)
+    assert.equal((await db.beginAttempt(begin(current, 2))).kind, 'started')
+  })
+
+  check('恢复只能消费原暂停之后紧接着新增的同题用户答复，重复唤醒不升代次', async t => {
+    const { left, peer, a, reply } = await setup(t)
+    const r = await start(left, a)
+    const req = begin(r)
+    await left.beginAttempt(req)
+    const p = (await left.finishAttempt(commit(req, bill(), paused))).run!
+    await reply()
+    await assert.rejects(left.resume(target(p), 'bad', 'owner', 5000, 'first'))
+    const next = await left.resume(target(p), 'continue', 'owner', 5000, 'reply')
+    assert.equal(next.matterVersion, 2)
+    assert.deepEqual(next.notes, paused.notes)
+    assert.equal((await peer.resume(target(p), 'continue', 'owner', 5000, 'reply')).lease?.generation, next.lease?.generation)
+    await assert.rejects(peer.resume(target(p), 'continue', 'owner', 5000, 'first'))
+  })
+
+  check('换题后可以终止旧任务，不能取回旧内容或错把编辑当作答复', async t => {
+    const { left, a, edit } = await setup(t)
+    const r = await start(left, a)
+    const req = begin(r)
+    await left.beginAttempt(req)
+    const p = (await left.finishAttempt(commit(req, bill(), paused))).run!
+    await edit(2)
+    await assert.rejects(left.resume(target(p), 'wake', 'owner', 5000, 'first'))
+    const old = await left.expire(target(p))
+    assert.deepEqual([old.status, old.notes, old.plan, old.pause], ['failed', [], [], undefined])
+  })
 
   check('运行请求按本人幂等，异参冲突，与活跃指针一起锁定', async t => {
     const { a, left, peer, other } = await setup(t)

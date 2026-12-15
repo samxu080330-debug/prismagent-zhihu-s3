@@ -92,6 +92,12 @@ async function lock(tx: RunTx, user: string, options: StoreOptions, keys: LockRe
     scope: scopeOf(matter), matterVersion: matter.version, active: active?.run_id,
     grantVersion: grant?.version, prior, now: await dbNow(tx),
   }
+  if (keys.replyId && sameScope(scope, state.scope)) {
+    const row = await tx.selectFrom('matter_message').select(['position', 'version'])
+      .where(e => e.and(k)).where('message_id', '=', keys.replyId).orderBy('version', 'desc')
+      .limit(1).forUpdate().executeTakeFirst()
+    if (row?.version === 1) state.replyPosition = row.position
+  }
   let dailyKeys: BucketKey[] = []
   if (!runId || !info) return { state, dailyKeys }
   const a = keys.accounting

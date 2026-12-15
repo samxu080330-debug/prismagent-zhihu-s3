@@ -36,9 +36,10 @@ interface SnapshotReader extends ScopedReader {
   snapshot(filter: Access): Promise<readonly ContextRow[]>
 }
 export interface ContextRead extends ReadPort {
-  scoped(scope: Scope): SnapshotReader
+  scoped(scope: Scope, signal?: AbortSignal): SnapshotReader
 }
 export interface ContextInput extends Access {
+  signal?: AbortSignal
   scope: Scope
   invocation: string
   currentId: string
@@ -49,6 +50,7 @@ export interface ContextInput extends Access {
   view?: { name: string, selectedId: string }
   inputLimit?: number
   tail?: readonly ModelMessage[]
+  tailSources?: readonly ContextRow[]
   review?: Parameters<typeof assess>[1]
 }
 
@@ -130,7 +132,7 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
   const { scope, currentId, purpose, grantVersion, nowMs, invocation } = input
   const limit = Math.min(input.inputLimit ?? 8_000, 8_000)
   if (!invocation.trim() || !purpose.trim() || !Number.isSafeInteger(limit) || limit <= 0) throw new Error('invalid_context')
-  const reader = read.scoped({ ...scope })
+  const reader = read.scoped({ ...scope }, input.signal)
   const access = { purpose, grantVersion, nowMs }
   const data = live(await reader.snapshot(access), scope, access)
   const current = data.find(r => r.kind === 'message' && r.role === 'user' && r.id === currentId)
@@ -224,7 +226,9 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
       if (row.kind !== 'source' && (row.kind !== 'message' || row.role !== 'user')) return []
       return [{ ref, id: row.id, version: row.version, kind: row.kind === 'message' && !row.material ? 'user_message' : 'source' }]
     })
-    return { system, messages, inputTokens, reader, refs, sources: readable, gaps, askable, review, tools,
+    // 续传中可能携带上一步原文。即使本次因长度或排序未再次分配代号，也要独立核权。
+    const dependencies = [...refs.map(x => x.row), ...(input.tailSources ?? [])]
+    return { system, messages, inputTokens, reader, refs, sources: readable, dependencies, gaps, askable, review, tools,
       reviewOptions: { ...reviewOptions, counters: undefined },
       scope: { ...scope }, purpose, grantVersion, invocation }
   }
@@ -236,8 +240,11 @@ export async function recheckContext(ctx: Context, nowMs: number) {
   const access = { nowMs, purpose: ctx.purpose, grantVersion: ctx.grantVersion }
   const rows = live(await ctx.reader.snapshot(access), ctx.scope, access)
   const current = new Map(rows.map(r => [r.id, r]))
-  for (const { row } of ctx.refs) {
+  for (const row of ctx.dependencies) {
     const r = current.get(row.id)
-    if (!r || r.kind !== row.kind || r.text !== row.text || r.version !== row.version) throw new Error('stale_reference')
+    if (!sameScope(row.scope, ctx.scope) || !r || r.kind !== row.kind || r.text !== row.text || r.version !== row.version ||
+      r.kind === 'message' && row.kind === 'message' && (r.role !== row.role || !!r.material !== !!row.material)) {
+      throw new Error('stale_reference')
+    }
   }
 }

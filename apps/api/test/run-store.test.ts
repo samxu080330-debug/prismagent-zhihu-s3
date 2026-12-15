@@ -3,10 +3,17 @@ import { randomUUID } from 'node:crypto'
 import { before, test, type TestContext } from 'node:test'
 import { sql } from 'kysely'
 import { changeMatter, connect, migrate, mysqlRunStore, type Db, type Session } from '@prism/db'
+import {
+  memoryRead, modelCircuit, restoreTask, resumeTask, runChat, runTask, taskProtocol,
+  type ContextRow, type TaskPorts,
+} from '@prism/agent-core'
+import { fakeModel } from '@prism/model/fake'
 import type { RecoverableRunStore, StoreOptions } from '@prism/agent-core/run-store'
 import {
-  begin, bill, commit, firstMessage, only, op, report, start, startMs, storeContract,
+  begin, bill, commit, firstMessage, input as createTask, only, op, report, start, startMs, storeContract, target,
 } from '../../../packages/agent-core/test/store-contract.ts'
+import { report as taskReport, script } from '../../../packages/agent-core/test/task-fixture.ts'
+import { answer, ask, authority, call, message, options } from '../../../packages/agent-core/test/turn-fixture.ts'
 import type { RunTables } from '../../../packages/db/src/run/schema.ts'
 import { up } from '../../../packages/db/migrations/002.ts'
 import { sessionFor } from '../src/session/index.ts'
@@ -68,6 +75,10 @@ async function fixture(t: TestContext, options?: StoreOptions) {
     a, b, first, second, teamId, session, client,
     left: client(first, session), peer: client(second, session), other: client(second, another),
     advance(amount: number) { ms += amount },
+    async reply() {
+      await changeMatter(second, session, 'reply-cmd', { kind: 'append', matterId: a.matterId, topic: 1,
+        expectedVersion: 1, messageId: 'reply', text: '周日' })
+    },
     async restart() {
       await first.destroy()
       pools.delete(first)
@@ -81,6 +92,72 @@ async function fixture(t: TestContext, options?: StoreOptions) {
 }
 
 storeContract('MySQL', fixture)
+
+async function loop(t: TestContext) {
+  const f = await fixture(t)
+  const { a: scope, left: runs } = f
+  const clock = {
+    now: () => startMs,
+    sleep: (_: number, signal: AbortSignal) => new Promise<void>(resolve =>
+      signal.addEventListener('abort', () => resolve(), { once: true })),
+  }
+  const rows: ContextRow[] = [{ ...message(firstMessage.text), ...firstMessage, scope }]
+  const access = { ...authority(), grantVersion: 0, scope }
+  const ports: TaskPorts = {
+    runs, read: memoryRead(rows), authority: () => access, circuit: modelCircuit(clock), clock,
+    pricing: { quote: () => ({ version: 'test', period: 'day', miss: 100, hit: 10, output: 200 }) },
+    trace: { emit() {} }, model: fakeModel([]),
+  }
+  const args = { ...options, currentId: firstMessage.id, billing: { provider: 'fake', billingAccountRef: 'test' }, modelId: 'test' }
+  return { ...f, ports, rows, access, args }
+}
+
+test('任务从 MySQL 暂停、重建连接，用 #8 的新增原话接续，终态可重新交付', async t => {
+  const { left, a, reply, restart, ports, rows, access, args } = await loop(t)
+  const created = await left.create({ ...createTask(a), protocolHash: taskProtocol(args) })
+  const current = await left.claim(target(created), 'owner', 10_000)
+  ports.model = fakeModel([script(ask('g2', '你目前更倾向哪条路线，还是没有倾向？'))])
+  assert.equal((await runTask(current, ports, args)).status, 'paused')
+  const paused = await left.get(a, current.runId)
+  ports.runs = await restart()
+  await reply()
+  access.matterVersion = 2
+  args.currentId = 'reply'
+  rows.push({ ...message('周日'), id: 'reply', scope: a })
+  ports.model = fakeModel([script(taskReport)])
+  const done = await resumeTask(target(paused), 'resume', 'next', ports, args)
+  assert.equal(done.status, 'done')
+  assert.deepEqual(await restoreTask(a, current.runId, ports, args), done)
+  const final = await ports.runs.get(a, current.runId)
+  assert.equal(final.budget.calls, 2)
+  assert.equal(final.budget.money.settled, 282)
+  assert.equal(final.budget.money.pending, 0)
+  assert.equal(final.matterVersion, 2)
+  assert.equal(final.step, 3)
+})
+
+test('对话经 MySQL 在同一事务提交逐字候选和费用，读取新版本再交付回答', async t => {
+  const { left, a, ports, access, args, first } = await loop(t)
+  const created = await left.create({ ...createTask(a), profile: { mode: 'chat', funding: 'team' }, plan: [] })
+  const current = await left.claim(target(created), 'owner', 10_000)
+  ports.runs = { ...left, async finishAttempt(input) {
+    const result = await left.finishAttempt(input)
+    if (result.run) access.matterVersion = (await left.get(a, current.runId)).matterVersion
+    return result
+  } }
+  ports.model = fakeModel([script(call('propose', { ops: [
+    { op: 'add_route', label: '周六', from: { ref: 'm1', quote: '周六' } },
+  ] }), answer())])
+  assert.equal((await runChat(current, ports, args)).source, 'model')
+  const final = await left.get(a, current.runId)
+  assert.equal(final.status, 'done')
+  assert.equal(final.matterVersion, 2)
+  assert.equal(final.budget.calls, 1)
+  assert.equal(final.budget.money.settled, 141)
+  const saved = await first.withTables<RunTables>().selectFrom('op_source').select(['message_id', 'quote'])
+    .where('run_id', '=', current.runId).execute()
+  assert.deepEqual(saved, [{ message_id: firstMessage.id, quote: '周六' }])
+})
 
 test('MySQL 8.4 争抢测试使用两条不同的数据库连接', async t => {
   const { first, second } = await fixture(t)

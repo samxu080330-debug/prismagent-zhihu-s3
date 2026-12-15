@@ -44,7 +44,7 @@ function load(s: Locked, scope?: Scope) {
 }
 
 function visible(s: Locked, r: RunRecord): RunRecord {
-  if (r.matterVersion === s.matterVersion && r.grantVersion === s.grantVersion) return r
+  if (sameScope(s.scope, r.scope) && r.matterVersion === s.matterVersion && r.grantVersion === s.grantVersion) return r
   const { pause, ...base } = r
   return { ...base, notes: [], plan: [] }
 }
@@ -138,6 +138,11 @@ function closeAttempt(s: Locked, changes: ChangeSet, input: FinishAttempt): Fini
     checked && update ? { activeMs: r.activeMs, actions: update.actions } : null, s.claimedBy)
   const { charge, advanced } = result
   if (charge === previous) return { charge, advanced: false }
+  if (previous.state === 'started' && input.kind === 'charge_only' && input.retry !== undefined &&
+    r.lease?.generation === s.attempt.guard.generation && r.version === s.attempt.guard.expectedVersion) {
+    charge.retry = typeof input.retry === 'string' ? input.retry
+      : { atMs: nonnegative(s.now + nonnegative(input.retry.delayMs)) }
+  }
   r.budget = result.accounts.run
   if (input.step === r.step && r.latest?.attempt === input.attempt) r.latest = charge
   changes.save = saved
@@ -168,8 +173,10 @@ export function storeFor(driver: Driver): RecoverableRunStore {
   function end(target: RunTarget, command: 'cancel' | 'expire') {
     const { runId, scope, expectedVersion } = structuredClone(target)
     return driver.execute({ runId, scope }, (s, changes) => {
-      const saved = load(s, scope)
+      // 允许按原运行和原题目的精确键回收过期任务，绝不将旧内容返回新题。
+      const saved = load(s, command === 'cancel' ? scope : undefined)
       const r = saved.record
+      if (!sameScope(scope, r.scope)) reject('not_found')
       if (r.version !== expectedVersion || !['running', 'paused'].includes(r.status)) reject('conflict')
       if (command === 'expire' && live(s, r) && !timedOut(r, s.now)) reject('conflict')
       stop(saved, command === 'cancel' ? 'cancelled' : 'failed')
@@ -182,6 +189,8 @@ export function storeFor(driver: Driver): RecoverableRunStore {
     create(args) {
       const command = structuredClone(args)
       const { matterVersion, profile, origin, plan } = command
+      const { protocolHash } = command
+      if (protocolHash !== undefined && (profile.mode !== 'task' || !/^[a-f0-9]{64}$/.test(protocolHash))) reject('invalid')
       const { userId, matterId, topicRevision } = command.scope
       const scope = { userId, matterId, topicRevision }
       if (origin.kind !== 'user' || !nonnegative(matterVersion) || !nonnegative(scope.topicRevision)
@@ -201,7 +210,8 @@ export function storeFor(driver: Driver): RecoverableRunStore {
         const runId = randomUUID()
         const record: RunRecord = {
           runId, origin: { kind: 'user', requestId }, scope, matterVersion, grantVersion, version: 1, status: 'running', step: 1,
-          budget: newRunBudget(runId, profile), latest: null, notes: [], plan, activeMs: 0,
+          budget: newRunBudget(runId, profile), latest: null,
+          notes: protocolHash ? [{ callId: 'task-spec', text: protocolHash }] : [], plan, activeMs: 0,
         }
         changes.save = { record, activeSince: s.now, generation: 0 }
         changes.create = true
@@ -250,11 +260,12 @@ export function storeFor(driver: Driver): RecoverableRunStore {
       return driver.execute({ runId: input.runId, accounting: { stage: 'finish', key: input, receipt: input.receipt, sources } },
         (s, changes) => closeAttempt(s, changes, input))
     },
-    resume(target, id, owner, ttl) {
+    resume(target, id, owner, ttl, replyId) {
       const { runId, scope, expectedVersion } = structuredClone(target)
       const requestId = identifier(id)
-      const hash = digest({ kind: 'resume', runId, scope, expectedVersion, owner, ttl })
-      return driver.execute({ runId, scope, requestId }, (s, changes) => {
+      if (replyId !== undefined) identifier(replyId)
+      const hash = digest({ kind: 'resume', runId, scope, expectedVersion, owner, ttl, replyId })
+      return driver.execute({ runId, scope, requestId, replyId }, (s, changes) => {
         const saved = load(s, scope)
         const r = saved.record
         if (s.prior) {
@@ -263,6 +274,10 @@ export function storeFor(driver: Driver): RecoverableRunStore {
         }
         if (r.version !== expectedVersion || r.status !== 'paused' || !r.pause) reject('conflict')
         if (timedOut(r, s.now)) reject('expired')
+        if (replyId !== undefined) {
+          if (s.replyPosition !== s.matterVersion || r.matterVersion + 1 !== s.matterVersion) reject('conflict')
+          r.matterVersion = s.matterVersion
+        }
         saved.activeSince = s.now
         changes.save = saved
         changes.request = { id: requestId, digest: hash }

@@ -92,6 +92,9 @@ export function reserve(
   if (latest && (latest.runId !== key.runId || latest.step !== key.step)) throw new Error('尝试与步骤不匹配')
   if (key.attempt !== 1 && key.attempt !== 2) throw new RangeError('每步至多重试一次')
   if (latest?.attempt === key.attempt) return { kind: 'replay', charge: latest }
+  if (latest?.retry !== undefined && (typeof latest.retry === 'string' || latest.retry.atMs > nowMs)) {
+    return { kind: 'denied', reason: 'conflict' }
+  }
   if (run.frozen) return { kind: 'denied', reason: 'frozen' }
   const remaining = limit.deadlineMs - integer(activeMs)
   if (remaining <= 0 || (key.attempt === 2 && remaining < 5_000)) return { kind: 'denied', reason: 'time' }

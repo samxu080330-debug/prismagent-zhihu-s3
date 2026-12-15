@@ -29,7 +29,7 @@ export interface StoredAttempt {
   missingReceipt?: boolean
 }
 
-export interface Message { id: string, version: number, text: string }
+export interface Message { id: string, version: number, text: string, position?: number }
 export interface OperationRecord {
   op: string
   args: Record<string, unknown>
@@ -39,6 +39,7 @@ export interface OperationRecord {
 
 // 先给出本次需要的键，存储层才能在运行行之前锁住正确的原日额度。
 export interface LockRequest {
+  replyId?: string
   scope?: Scope
   runId?: string
   requestId?: string
@@ -50,6 +51,7 @@ export interface LockRequest {
   }
 }
 export interface Locked {
+  replyPosition?: number
   scope: Scope
   matterVersion: number
   grantVersion?: number
