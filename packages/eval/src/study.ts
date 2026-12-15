@@ -34,7 +34,10 @@ export function policyTable(family: Family, arm: Arm) {
           : states[i] === 1 || states[i] === 2 ? { observed: (states[i] - 1) as Bit } : {}),
       })),
     }
-    const [a, b] = utility(problem)
+    // 消融只改变提问和停止。给定相同历史，所有臂都按原权重和同一噪声模型读出。
+    const [a, b] = utility({ ...problem, criteria: problem.criteria.map((c, i) => ({
+      ...c, weight: weights[i], q: 0.8,
+    })) })
     decisions[code] = a >= b ? 0 : 1
     values[code] = Math.max(a, b)
     if (used === H) continue
@@ -84,7 +87,7 @@ export function runStudy(family: Family, worlds: Record<string, Scenario>) {
           if (seen === 3) repeated++
           // 与 #12 一致，按题面预标的无影响或重复计。隐藏真值局部影响为零另列。
           if (seen !== 0) useless++
-          if (seen || i >= K) throw new Error('unavailable_question')
+          if (!Number.isInteger(i) || i >= K) throw new Error('invalid_question')
           const answer = s.refused[row][i] ? 3 : (bits[i] === +s.correct[row][i] ? 2 : 1)
           if (answer === 3) refused++
           if (!swing[i]) sums[j][10]++

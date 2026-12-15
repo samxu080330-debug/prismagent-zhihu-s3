@@ -69,3 +69,17 @@ test('压力组策略只读可见参数，单步法不能透过真值选择，�
     }
   }
 })
+
+test('消融只改变选问。注入重复的随机顺序能记录拒答后重问', async () => {
+  const { arms, policyTable, runStudy } = await import('../src/study.ts')
+  const f = { weights: [0.5, 0.25, 0.15, 0.1], alternative: 0.58 }
+  const base = policyTable(f, 'dp')
+  for (const name of ['flat', 'perfect'] as const) {
+    const other = policyTable(f, name)
+    assert.deepEqual(other.decisions, base.decisions)
+    assert.notDeepEqual(other.choices, base.choices)
+  }
+  const stats = runStudy(f, { broken: { truth: [[1, 1, 1, 1]], real: [f.weights], refused: [[true, false, false, false]],
+    correct: [[true, true, true, true]], shuffle: [[0, 0, 0]], pair: false } })
+  assert.deepEqual(stats.broken[arms.indexOf('random')].slice(6, 8), [2, 2])
+})
