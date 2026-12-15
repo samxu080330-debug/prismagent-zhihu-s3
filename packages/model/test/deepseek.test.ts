@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict'
+import { test, type TestContext } from 'node:test'
+import { deepSeekModel } from '@prism/model/deepseek'
+import type { ModelEvent, ModelMessage, ModelRequest } from '@prism/model'
+
+const req: ModelRequest = { system: '系统', messages: [{ role: 'user', content: '你好' }],
+  tools: [], effort: 'low', timeoutMs: 1500, maxTokens: 200 }
+const usage = { prompt_tokens: 15, prompt_cache_hit_tokens: 5, prompt_cache_miss_tokens: 10,
+  completion_tokens: 11, total_tokens: 26 }
+function sse(events: object[], done = true) {
+  const data = ': keepalive\r\n\r\n' + events.map(e => 'data: ' + JSON.stringify(e) + '\r\n\r\n').join('') +
+    (done ? 'data: [DONE]\n\n' : '')
+  const bytes = Buffer.from(data)
+  return new Response(new ReadableStream({ start(controller) {
+    for (let i = 0; i < bytes.length; i += 3) controller.enqueue(bytes.subarray(i, i + 3))
+    controller.close()
+  } }), { headers: { 'x-request-id': 'header' } })
+}
+function stub(t: TestContext, handler: typeof fetch) {
+  const previous = process.env.DEEPSEEK_API_KEY
+  process.env.DEEPSEEK_API_KEY = 'offline-test'
+  t.after(() => {
+    if (previous === undefined) delete process.env.DEEPSEEK_API_KEY
+    else process.env.DEEPSEEK_API_KEY = previous
+  })
+  t.mock.method(globalThis, 'fetch', handler)
+  return deepSeekModel()
+}
+const chunk = (delta: object, finish_reason?: string) => ({ id: 'response1', choices: [{ index: 0, delta, finish_reason }] })
+
+test('流式 UTF-8、分帧原生调用、单独计量、推理按回执续传后清除', async t => {
+  const requests: { messages: { reasoning_content?: string, tool_call_id?: string }[] }[] = []
+  const model = stub(t, async (url, options) => {
+    assert.equal(url, 'https://api.deepseek.com/beta/chat/completions')
+    assert.equal(options?.redirect, 'error')
+    requests.push(JSON.parse(String(options?.body)))
+    if (requests.length > 1) return sse([{ ...chunk({ content: '完成' }, 'stop'), usage }])
+    return sse([chunk({ reasoning_content: '仅内存' }),
+      chunk({ tool_calls: [{ index: 0, id: 'c', function: { name: 'foo', arguments: '{"字":' } }] }),
+      chunk({ tool_calls: [{ index: 0, function: { arguments: '1}' } }] }, 'tool_calls'),
+      { choices: [], usage }])
+  })
+  async function run(messages: readonly ModelMessage[]) {
+    const out: ModelEvent[] = []
+    for await (const e of model.generate({ ...req, messages }, new AbortController().signal)) out.push(e)
+    return out
+  }
+  const events = await run(req.messages)
+  assert.doesNotMatch(JSON.stringify(events), /仅内存/)
+  assert.deepEqual(events.slice(-2), [{ type: 'usage', providerRequestId: 'response1',
+    usage: { inputHitTokens: 5, inputMissTokens: 10, outputTokens: 11 } }, { type: 'done', stopReason: 'tool_calls' }])
+  const call = events[2]
+  assert.ok(call.type === 'tool_call' && call.argsJson === '{"字":1}')
+  const tail: ModelMessage[] = [{ role: 'assistant', content: '', calls: [call] },
+    { role: 'tool', callId: 'c', content: '已完成' }]
+  assert.deepEqual((await run(tail))[0], { type: 'text_delta', text: '完成' })
+  assert.equal(requests[1].messages[1].reasoning_content, '仅内存')
+  assert.equal(requests[1].messages[2].tool_call_id, 'c')
+  model.discardReasoning()
+  await run(tail)
+  assert.equal(requests[2].messages[1].reasoning_content, undefined)
+})
+
+test('同帧用户取消先交嵌套用量，缺少 DONE 的流交票后报错', async t => {
+  const model = stub(t, async () => sse([{ choices: [{ index: 0, delta: { content: '末帧' }, finish_reason: 'stop' }], usage }], false))
+  for (const abort of [true, false]) {
+    const ac = new AbortController(), out: ModelEvent[] = []
+    await assert.rejects(async () => {
+      for await (const e of model.generate(req, ac.signal)) {
+        out.push(e)
+        if (abort) ac.abort()
+      }
+    }, abort ? { name: 'AbortError' } : /stream_interrupted/)
+    assert.equal(out.length, 2)
+    assert.ok(out[1].type === 'usage' && out[1].providerRequestId === 'header')
+  }
+})
+test('错误只交状态与重试时长，不回显供应商正文或请求', async t => {
+  const model = stub(t, async () => new Response('private echo', { status: 429, headers: { 'Retry-After': '3' } }))
+  await assert.rejects(model.generate(req, new AbortController().signal)[Symbol.asyncIterator]().next(),
+    { message: 'upstream_http', status: 429, retryAfterMs: 3000 })
+})
+
+test('缺少供应商请求号、用量有矛盾时不能签发回执', async t => {
+  let missing = true
+  const model = stub(t, async () => {
+    if (!missing) return sse([{ ...chunk({}, 'stop'), usage: { ...usage, total_tokens: 42 } }])
+    const res = sse([{ choices: [], usage }])
+    res.headers.delete('x-request-id')
+    return res
+  })
+  const first = () => model.generate(req, new AbortController().signal)[Symbol.asyncIterator]().next()
+  await assert.rejects(first(), /invalid_provider_request_id/)
+  missing = false
+  await assert.rejects(first(), /invalid_usage/)
+})
