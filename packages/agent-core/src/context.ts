@@ -1,7 +1,7 @@
 import type { ModelMessage, ToolSpec } from '@prism/model'
 import type { ReadPort, Scope, ScopedReader, SourceRef } from './ports.ts'
 import type { Criterion, Effect } from './decision.ts'
-import { assess, type GapRecord } from './gaps.ts'
+import { assess, statedSlots, type GapRecord } from './gaps.ts'
 
 export interface RowBase {
   scope: Scope
@@ -44,6 +44,7 @@ export interface ContextInput extends Access {
   currentId: string
   capability: string
   tools: readonly ToolSpec[]
+  catalog?(askable: readonly string[], review: ReturnType<typeof assess>): readonly ToolSpec[]
   countTokens(serialized: string): number // 由当前模型的分词/模板适配器注入，缺失时不能发请求
   view?: { name: string, selectedId: string }
   inputLimit?: number
@@ -155,9 +156,11 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
     || (r.kind === 'condition' && r.reasonIds.some(id => !reasons.has(id))))) throw new Error('invalid_reference')
   const history = data.filter(r => r.kind === 'message').filter(r => r.id !== currentId)
   const recent = history.filter((r, i) => i >= history.length - 5 || r.correction || r.negation)
-  const review = assess([...fixed, ...notes], input.review)
+  const reviewOptions = { ...input.review, suppressed: [...(input.review?.suppressed ?? []), ...statedSlots([current])] }
+  const review = assess([...fixed, ...notes], reviewOptions)
   const gaps = review.open.map((gap, i) => ({ ref: 'g' + (i + 1), gap }))
   const askable = gaps.filter(g => review.askable.includes(g.gap)).map(g => g.ref)
+  const tools = input.catalog?.(askable, review) ?? input.tools
   const system = rules + '\n' + input.capability
   const tail = input.tail ?? []
   function assemble() {
@@ -200,7 +203,7 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
       return { role: r.role, content: r.material ? material(r) : '[' + refOf(r.id) + '] ' + escape(r.text) }
     })
     const messages: ModelMessage[] = [header, ...(extra ? [{ role: 'user' as const, content: extra }] : []), ...dialogue, ...tail]
-    const inputTokens = countInput(input, system, messages)
+    const inputTokens = countInput({ countTokens: input.countTokens, tools }, system, messages)
     return { refs, messages, inputTokens, extra, dialogue, header }
   }
   for (;;) {
@@ -221,8 +224,20 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
       if (row.kind !== 'source' && (row.kind !== 'message' || row.role !== 'user')) return []
       return [{ ref, id: row.id, version: row.version, kind: row.kind === 'message' && !row.material ? 'user_message' : 'source' }]
     })
-    return { system, messages, inputTokens, reader, refs, sources: readable, gaps, askable, review,
+    return { system, messages, inputTokens, reader, refs, sources: readable, gaps, askable, review, tools,
+      reviewOptions: { ...reviewOptions, counters: undefined },
       scope: { ...scope }, purpose, grantVersion, invocation }
   }
 }
 export type Context = Awaited<ReturnType<typeof buildContext>>
+
+// 调用内的代号不会跟随新快照重新编号。确认仍可见且版本相同，再使用冻结的原绑定。
+export async function recheckContext(ctx: Context, nowMs: number) {
+  const access = { nowMs, purpose: ctx.purpose, grantVersion: ctx.grantVersion }
+  const rows = live(await ctx.reader.snapshot(access), ctx.scope, access)
+  const current = new Map(rows.map(r => [r.id, r]))
+  for (const { row } of ctx.refs) {
+    const r = current.get(row.id)
+    if (!r || r.kind !== row.kind || r.text !== row.text || r.version !== row.version) throw new Error('stale_reference')
+  }
+}
