@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createModel, type Frame, type Model, type ModelEvent, type ModelRequest } from '@prism/model'
+import {
+  createModel, type Frame, type Model, type ModelEvent, type ModelEventStream, type ModelMessage,
+  type ModelReceipt, type ModelRequest, type ToolSpec,
+} from '@prism/model'
 import { fakeModel } from '@prism/model/fake'
 
 const request: ModelRequest = { system: '测试', messages: [], tools: [], effort: 'low', maxTokens: 200, timeoutMs: 5000 }
 const usage = { inputMissTokens: 5, inputHitTokens: 3, outputTokens: 10 }
-const bill = { type: 'usage', ...usage } as const
+const bill = { type: 'usage', usage } as const
 const end = { type: 'done', stopReason: 'tool_calls' } as const
 const text = { type: 'text_delta', text: '片段' } as const
 const call = { type: 'tool_call', name: 'ask_user', callId: 'first', index: 0, argsJson: '{"fills":"g1"}' } as const
@@ -60,7 +63,7 @@ test('拒绝帧缺号、调用号冲突、参数分片与全文矛盾、超大�
   ]) await assert.rejects(collect(fromFrames({ ...frame, finish: 'tool_calls' } as Frame)), /invalid|large|incomplete/)
   assert.deepEqual(await collect(fakeModel([{ events: [bill, bill, end] }])), [bill, end])
   const received: ModelEvent[] = []
-  await assert.rejects(collect(fakeModel([{ events: [bill, { ...bill, inputHitTokens: 2 }, end] }]), request, received), /conflicting/)
+  await assert.rejects(collect(fakeModel([{ events: [bill, { ...bill, usage: { ...usage, inputHitTokens: 2 } }, end] }]), request, received), /conflicting/)
   assert.deepEqual(received, [bill])
 })
 
@@ -91,20 +94,53 @@ test('等待时取消、超时和提前取消均抛约定异常，不影响新�
 })
 
 test('末帧中途取消或等待时超时，用量只交出一次，随后抛错', async () => {
+  const providerRequestId = 'provider-interrupted'
+  const receipt = { ...bill, providerRequestId }
   for (const cancelAfterUsage of [true, false]) {
-    const model = fromFrames({ sequence: 0, parts: [call], usage, finish: 'tool_calls' })
+    const model = fromFrames({ sequence: 0, parts: [call], usage, providerRequestId, finish: 'tool_calls' })
     const ctl = new AbortController()
     const stream = model.generate(request, ctl.signal)[Symbol.asyncIterator]()
     assert.deepEqual((await stream.next()).value, call)
     if (!cancelAfterUsage) ctl.abort()
-    assert.deepEqual((await stream.next()).value, bill)
+    assert.deepEqual((await stream.next()).value, receipt)
     ctl.abort()
     await assert.rejects(stream.next(), { name: 'AbortError' })
   }
   const events: ModelEvent[] = []
-  await assert.rejects(collect(fakeModel([{ events: [bill, end], intervalMs: 200 }]), { ...request, timeoutMs: 40 }, events),
+  await assert.rejects(collect(fakeModel([{ events: [receipt, end], intervalMs: 200 }]), { ...request, timeoutMs: 40 }, events),
     { name: 'TimeoutError' })
-  assert.deepEqual(events, [bill])
+  assert.deepEqual(events, [receipt])
+})
+
+test('从包根导入端口，首帧请求号与尾帧用量组成一份嵌套回执，独立于工具调用号', async () => {
+  const messages: ModelMessage[] = [{ role: 'user', content: '核对原文' }]
+  const tools: ToolSpec[] = []
+  const model = fromFrames(
+    { sequence: 0, providerRequestId: 'vendor-1', parts: [call] },
+    { sequence: 1, finish: 'tool_calls' },
+    { sequence: 2, usage: { ...usage, totalTokens: 18 }, providerRequestId: 'vendor-1' },
+    { sequence: 3, usage },
+  )
+  const stream: ModelEventStream = model.generate({ ...request, messages, tools }, signal)
+  const rows: ModelEvent[] = []
+  for await (const event of stream) rows.push(event)
+  const receipt: ModelReceipt = { usage, providerRequestId: 'vendor-1' }
+  assert.deepEqual(rows, [call, { type: 'usage', ...receipt }, end])
+})
+
+test('fake 请求号不跨段。相同回执只交一次，矛盾或伪造回执拒绝', async () => {
+  const signed = { ...bill, providerRequestId: 'vendor-A' }
+  const model = fakeModel([{ events: [signed, signed, end] }, { events: [bill, end] }])
+  assert.deepEqual(await collect(model), [signed, end])
+  assert.deepEqual(await collect(model), [bill, end])
+  const received: ModelEvent[] = []
+  await assert.rejects(collect(fakeModel([{ events: [signed, { ...signed, providerRequestId: 'vendor-B' }, end] }]),
+    request, received), /conflicting_provider_request_id/)
+  assert.deepEqual(received, [signed])
+  for (const invalid of [
+    { type: 'usage', ...usage }, { ...bill, providerRequestId: ' ' }, { ...bill, providerRequestId: 4 },
+    { ...bill, simulatedMicroCny: 1 }, { ...bill, usage: { ...usage, providerRequestId: 'wrong-level' } },
+  ]) await assert.rejects(collect(fakeModel([{ events: [invalid as ModelEvent, end] }])), /invalid/)
 })
 
 test('推理只随本运行已引用的工具回执续传，不进入公开事件，重启和收权后丢弃', async () => {

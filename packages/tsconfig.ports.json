@@ -1,0 +1,4 @@
+{
+  "extends": "../apps/tsconfig.json",
+  "include": ["model", "tools"]
+}

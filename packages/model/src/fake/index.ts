@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { createModel, type Frame, type Model, type ModelEvent } from '../index.ts'
 
-export type { Model, ModelEvent, ModelRequest, Usage } from '../index.ts'
+export type { Model, ModelEvent, ModelEventStream, ModelMessage, ModelReceipt, ModelRequest, ToolSpec, Usage } from '../index.ts'
 
 export interface Script {
   events: readonly ModelEvent[]
@@ -22,8 +22,11 @@ export function fakeModel(script: readonly Script[]): Model {
       if (sequence && intervalMs) await delay(intervalMs, undefined, { signal })
       const frame: Frame = { sequence }
       if (event.type === 'usage') {
-        const { type: _, ...usage } = event
-        frame.usage = usage
+        if (!event.usage || Object.keys(event).some(k => !['type', 'usage', 'providerRequestId'].includes(k))) {
+          throw new Error('invalid_usage')
+        }
+        frame.usage = event.usage
+        frame.providerRequestId = event.providerRequestId
       } else if (event.type === 'done') frame.finish = event.stopReason
       else frame.parts = [event]
       yield frame

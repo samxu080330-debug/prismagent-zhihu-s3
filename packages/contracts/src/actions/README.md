@@ -5,11 +5,19 @@
 ## 从一帧到一次校验
 
 1. `@prism/tools/registry` 用 `visibleTools` 按本次角色、模式和允许清单筛目录。服务端先取角色、模式、实时授权、预算的交集，冻结调用代号表。目录项可记录本地或 MCP 来源，MCP 目前只做只读路由声明。
-2. `@prism/model` 导出 `ModelRequest`、`ModelEvent` 和 `createModel`。每个运行单独创建实例。接入方把供应商帧映成从 0 连续编号的 `Frame`，原生调用按索引交错拼接，名字和 ID 首次给出后保持稳定。适配器只检查传输，不解析 `argsJson`。单次片段总量与推理文本各限 1 MiB，和业务的输入、动作上限分开。
+2. `@prism/model` 从包根导出 `ModelRequest`、`ModelMessage`、`ToolSpec`、`ModelEvent`、`ModelEventStream`、`ModelReceipt` 和 `createModel`。每个运行单独创建实例。接入方把供应商帧映成从 0 连续编号的 `Frame`，原生调用按索引交错拼接，名字和 ID 首次给出后保持稳定。适配器只检查传输，不解析 `argsJson`。单次片段总量与推理文本各限 1 MiB，和业务的输入、动作上限分开。
 3. `text_delta / tool_call_delta` 是内部事件。对话只增量提取 `answer.text`，先验完前置动作、引用和当前权限。参数要求 `cites` 在 `text` 前，若返回顺序不符就缓冲。`ask_user` 必须等整批校验通过，首帧也不能漏出已知问题。不得把工具 JSON 或推理发到前端。
-4. 收集完整 `tool_call`，先记 `usage` 再处理 `done`。按未命中、命中、输出三项交回预算模块计价。无回执保留待核，重复同值只交一次，矛盾回执报错并交上层冻结。只有传输完整且结束原因符合预期才交业务校验。取消与超时要继续消费到异常，不能主动断开迭代器丢弃已收到的账单。供应商实现须响应传入的 `AbortSignal`，迟到回执按原尝试号对账。
+4. 收集完整 `tool_call`，先记 `usage` 再处理 `done`。用量嵌在 `usage` 内，按未命中、命中、输出三项交预算模块计价。若供应商给出请求号，在首份用量到达时或之前将它放在 `Frame.providerRequestId`，不以工具调用号代替。无回执保留待核，重复同值只交一次，矛盾回执报错并交上层冻结。只有传输完整且结束原因符合预期才交业务校验。取消与超时要继续消费到异常，不能主动断开迭代器丢弃已收到的账单。供应商实现须响应传入的 `AbortSignal`，迟到回执按原尝试号对账。
 5. 主循环的 `checkActions` 调 `@prism/contracts/actions/deepseek` 的 `decodeCalls(calls, mode)`，再在副本上做语义和权限检查。按调用 ID 交回结果或纠错原因。传输失败、参数错误、引用歧义或越权均不能写半批。只有附带动作时还要判断是否有进展，空回复不能空转。一次最多 4 个调用，每个 `propose` 1–8 项，读取也计数。
 6. `reasoning_content` 只经进程内函数按工具回执 ID 续传。运行结束、权限缩减时调用 `discardReasoning()`，重启创建新实例。禁止把原始帧、思考内容或未过滤参数写入日志、明文断点或页面。
+
+## 一次调用的用量
+
+下面是一条带供应商请求号的事件。没有请求号就省略该字段。模型不传费用。每次生成单独收集请求号，同次生成内的请求号冲突会中断流，已交出的回执不重发。跨尝试去重和待核由账本处理。
+
+```json
+{"type":"usage","usage":{"inputMissTokens":10,"inputHitTokens":3,"outputTokens":5},"providerRequestId":"req-42"}
+```
 
 ## 参数层的区别
 

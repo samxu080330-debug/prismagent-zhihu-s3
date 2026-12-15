@@ -30,6 +30,11 @@ export interface Usage {
   outputTokens: number
 }
 
+export interface ModelReceipt {
+  usage: Usage
+  providerRequestId?: string
+}
+
 export type StopReason = 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'insufficient_system_resource' | 'aborted' | 'unknown'
 type Delta =
   | { type: 'text_delta', text: string }
@@ -37,17 +42,21 @@ type Delta =
   | ({ type: 'tool_call' } & NativeCall)
 export type ModelEvent =
   | Delta
-  | ({ type: 'usage' } & Usage)
+  | ({ type: 'usage' } & ModelReceipt)
   | { type: 'done', stopReason: StopReason }
 
+export type ModelEventStream = AsyncIterable<ModelEvent>
+
 export interface Model {
-  generate(req: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent>
+  generate(req: ModelRequest, signal: AbortSignal): ModelEventStream
   discardReasoning(): void
 }
 
 // 供应商适配器将一帧展平为零到多个片段。一个帧可同时携带用量和结束原因。
 export interface Frame {
   sequence: number
+  // 来自本次供应商响应头或帧元数据，不能用工具 callId 代替。
+  providerRequestId?: string
   parts?: readonly Delta[]
   reasoning_content?: string
   usage?: Usage & { promptTokens?: number, totalTokens?: number }
@@ -63,7 +72,8 @@ const MAX_BYTES = 1_048_576
 const valid = (n: number) => Number.isSafeInteger(n) && n >= 0
 const nonempty = (s: unknown): s is string => typeof s === 'string' && !!s.trim()
 
-function receipt(value: NonNullable<Frame['usage']>): Usage {
+function readUsage(value: NonNullable<Frame['usage']>): Usage {
+  if (!value || typeof value !== 'object') throw new Error('invalid_usage')
   const { inputMissTokens, inputHitTokens, outputTokens, promptTokens, totalTokens } = value
   const input = inputMissTokens + inputHitTokens
   const total = input + outputTokens
@@ -162,7 +172,12 @@ export function createModel(open: StreamFactory): Model {
       let sequence = 0
       let finish: StopReason | undefined
       let reasoning = ''
+      let providerRequestId: string | undefined
       let received: Usage | undefined
+      const bill = (usage: Usage): ModelEvent => ({
+        type: 'usage', usage: { ...usage },
+        ...(providerRequestId !== undefined && { providerRequestId }),
+      })
       let complete = false
       let usageSent = false
       const calls: NativeCall[] = []
@@ -174,8 +189,15 @@ export function createModel(open: StreamFactory): Model {
           if (!frame || frame.sequence !== sequence++ || (frame.parts !== undefined && !Array.isArray(frame.parts))) {
             throw new Error('invalid_frame')
           }
+          if (frame.providerRequestId !== undefined) {
+            if (!nonempty(frame.providerRequestId)) throw new Error('invalid_provider_request_id')
+            if (providerRequestId !== undefined && providerRequestId !== frame.providerRequestId) {
+              throw new Error('conflicting_provider_request_id')
+            }
+            providerRequestId = frame.providerRequestId
+          }
           if (frame.usage !== undefined) {
-            const usage = receipt(frame.usage)
+            const usage = readUsage(frame.usage)
             if (received && JSON.stringify(usage) !== JSON.stringify(received)) throw new Error('conflicting_usage')
             received = usage
           }
@@ -203,7 +225,7 @@ export function createModel(open: StreamFactory): Model {
               check()
             }
             usageSent = true
-            yield { type: 'usage', ...received }
+            yield bill(received)
             check()
           }
         }
@@ -222,7 +244,7 @@ export function createModel(open: StreamFactory): Model {
         yield { type: 'done', stopReason: finish }
       } catch (error) {
         // 包括末帧已经到达、调用方恰在读片段时取消的情况。
-        if (received && !usageSent) yield { type: 'usage', ...received }
+        if (received && !usageSent) yield bill(received)
         check()
         throw error
       } finally {
