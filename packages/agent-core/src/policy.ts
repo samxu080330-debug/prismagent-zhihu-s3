@@ -1,3 +1,4 @@
+import { registry, type SourceRef } from '@prism/tools/registry'
 import type { ActionKind, Purpose, RunProfile, Scope, ToolScope } from './ports.ts'
 
 interface SearchGrant {
@@ -9,7 +10,10 @@ interface SearchGrant {
   readOriginal: boolean
 }
 
-export interface PolicyContext extends ToolScope {
+// 策略还要表示未注册的检索能力。只有注册表中存在且获准的名字可以发给模型。
+export interface PolicyContext extends Pick<ToolScope, 'role' | 'grantVersion'> {
+  allowedTools: readonly string[]
+  readableRefs: readonly string[]
   scope: Scope
   nowMs: number
   grant?: SearchGrant
@@ -98,4 +102,18 @@ export function checkTool(
   if (phase === 'dispatch' && previous.some(p => p.name === call.name && p.digest === call.digest
     && p.resultVersion === call.resultVersion)) return 'repeated_tool'
   return null
+}
+
+// 只把已注册且符合当前策略的动作投影到 #7；未授权的材料不进入引用表。
+export function toolScope(
+  profile: RunProfile, ctx: PolicyContext, invocation: string, purpose: string, refs: readonly SourceRef[],
+): ToolScope {
+  const actions = allowedActions(profile, ctx)
+  const reads = allowedTools(profile, ctx)
+  return {
+    mode: profile.mode, role: ctx.role, grantVersion: ctx.grantVersion, invocation, purpose,
+    allowed: registry.map(entry => entry.name).filter(name =>
+      name === 'read_source' || name === 'locate_quote' ? reads.includes(name) : actions.includes(name)),
+    readable: refs.filter(row => ctx.readableRefs.includes(row.ref)),
+  }
 }

@@ -1,7 +1,12 @@
-// #7 合入前仅约定本段用到的名字。具体参数由 contracts 解析。
-export type ActionKind = 'answer' | 'ask_user' | 'request_permission' | 'propose' | 'plan' | 'report' | 'delegate'
-export type Purpose = 'search' | 'start_task' | 'use_memory' | 'read_history'
-export type Role = 'main' | 'research'
+import type { Action } from '@prism/contracts/actions'
+import type { Model, ModelReceipt } from '@prism/model'
+import type { ScopedReader as RegistryReader, ToolScope } from '@prism/tools/registry'
+
+export type { Model, ModelEvent, ModelMessage, ModelRequest, NativeCall, StopReason, ToolSpec, Usage as TokenUsage } from '@prism/model'
+export type { SourceRef, ToolScope } from '@prism/tools/registry'
+export type ActionKind = Action['name']
+export type Purpose = Extract<Action, { name: 'request_permission' }>['args']['purpose']
+export type Role = ToolScope['role']
 export type Funding = 'team' | 'personal'
 export type RunProfile =
   | { mode: 'chat', funding: Funding }
@@ -14,13 +19,14 @@ export type RunOrigin =
 
 // 服务端解析。题目版本对应 matter.topic，事项版本另做写入校验。
 export interface Scope { userId: string, matterId: string, topicRevision: number }
-export interface TokenUsage { inputMissTokens: number, inputHitTokens: number, outputTokens: number }
-export interface Receipt { usage: TokenUsage, providerRequestId?: string }
+// 只保留服务端的计费账号引用，不传递密钥。请求号由模型传输层提供。
+export interface BillingIdentity { provider: string, billingAccountRef: string }
+export type Receipt = ModelReceipt & BillingIdentity
 
 // 单价单位为百分之一微元/token。跨日回执沿用开始时冻结的价表。
 export interface Quote { version: string, period: string, miss: number, hit: number, output: number }
 export interface Pricing { quote(atMs: number): Quote | null }
-export interface ModelCall {
+export interface ModelCall extends BillingIdentity {
   inputTokens: number // 完整序列化请求，含模板、工具、续传及历史
   inputLimit: number
   maxTokens: number
@@ -66,6 +72,7 @@ export interface RunRecord {
   origin: RunOrigin
   scope: Scope
   matterVersion: number
+  grantVersion: number
   version: number
   status: 'running' | 'paused' | 'done' | 'failed' | 'cancelled'
   lease?: Lease
@@ -107,7 +114,7 @@ export interface FinishResult { charge: AttemptCharge, advanced: boolean, run?: 
 // 适配器绑定已鉴权的会话。锁序为会话/主体、事项、团队日额、个人日额、运行、步骤/尝试。
 // 转手递增 generation。任务含暂停期，同一事项最多一个。
 export interface RunStore {
-  create(input: { scope: Scope, matterVersion: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[] }): Promise<RunRecord>
+  create(input: { scope: Scope, matterVersion: number, grantVersion?: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[] }): Promise<RunRecord>
   get(scope: Scope, runId: string): Promise<RunRecord>
   claim(target: RunTarget, owner: string, ttlMs: number): Promise<RunRecord>
   renew(guard: WriteGuard, ttlMs: number): Promise<Lease>
@@ -120,40 +127,12 @@ export interface RunStore {
   finish(guard: WriteGuard, status: 'done' | 'failed', result: Observation): Promise<RunRecord>
 }
 
-export interface ScopedReader {
+// 读取正文统一走 #7 的 read(SourceRef)。仅在同一范围内增加检索能力。
+export interface ScopedReader extends RegistryReader {
   relevant(query: { text: string, purpose: string, limit: number }): Promise<readonly { id: string, version: number, text: string }[]>
-  readSource(id: string, version: number): Promise<string | null>
 }
 export interface ReadPort { scoped(scope: Scope): ScopedReader }
-export interface ToolSpec { name: string, description: string, parameters: Readonly<Record<string, unknown>> }
-export interface ToolScope {
-  role: Role
-  allowedTools: readonly string[]
-  readableRefs: readonly string[]
-  grantVersion: number
-}
-export interface Tools {
-  list(profile: RunProfile, scope: ToolScope): readonly ToolSpec[]
-  call(name: string, args: unknown, context: { scope: ToolScope, reader: ScopedReader, signal: AbortSignal }): Promise<Observation>
-}
-export interface ModelRequest {
-  system: string
-  messages: readonly { role: 'user' | 'assistant' | 'tool', content: string, callId?: string }[]
-  tools: readonly ToolSpec[]
-  maxTokens: number
-  effort: 'low' | 'high'
-  timeoutMs: number
-}
-export type ModelEvent =
-  | { type: 'text_delta', text: string }
-  | { type: 'tool_call_delta', index: number, callId?: string, name?: string, argsJson: string }
-  | { type: 'tool_call', index: number, callId: string, name: string, argsJson: string }
-  | ({ type: 'usage' } & Receipt)
-  | { type: 'done', reason: 'stop' | 'length' | 'tool_calls' | 'content_filter' | 'insufficient_system_resource' | 'aborted' | 'unknown' }
-export interface Model {
-  // 参数 JSON 原样交给核心。先交出已收到的 usage，再 done 或抛 AbortError / TimeoutError。
-  generate(request: ModelRequest, signal: AbortSignal): AsyncIterable<ModelEvent>
-}
+export type Tools = Pick<typeof import('@prism/tools/registry'), 'visibleTools' | 'requireRead' | 'requireAction'>
 export interface Clock {
   now(): number
   sleep(ms: number, signal: AbortSignal): Promise<void>

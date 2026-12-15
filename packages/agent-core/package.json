@@ -6,5 +6,10 @@
   "exports": {
     ".": "./src/index.ts",
     "./ports": "./src/ports.ts"
+  },
+  "dependencies": {
+    "@prism/contracts": "0.1.0",
+    "@prism/model": "0.1.0",
+    "@prism/tools": "0.1.0"
   }
 }
