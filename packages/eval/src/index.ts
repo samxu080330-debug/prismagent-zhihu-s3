@@ -4,3 +4,4 @@ export { score, auditManifest, type Trace, type Event, type Rubric } from './sco
 export { summary, paired } from './statistics.ts'
 export { replay, tenCases, branch } from './replay.ts'
 export { planner, comparePlanners } from './planning.ts'
+export { fakeB1, replayB1 } from './b1.ts'

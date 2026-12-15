@@ -1,0 +1,251 @@
+import { randomUUID } from 'node:crypto'
+import { visibleTools } from '@prism/tools/registry'
+import { bindReceipt, limitsFor } from './budget.ts'
+import { bindTurn, checkActions, forReview, type Authority, type BoundTurn, type ToolIdentity } from './check-actions.ts'
+import { buildContext, sameScope, type ContextInput, type ContextRead } from './context.ts'
+import { continuation } from './continuation.ts'
+import { toolScope } from './policy.ts'
+import type {
+  AgentPorts, BillingIdentity, ModelMessage, ModelRequest, Receipt, RunRecord, RunStore, WriteGuard,
+} from './ports.ts'
+import { retryDelay, type Failure, type modelCircuit } from './retry.ts'
+import { answerPreview, collect, type PreviewEvent } from './stream.ts'
+
+export interface LoopPorts extends Pick<AgentPorts, 'model' | 'clock' | 'trace' | 'pricing'> {
+  read: ContextRead
+  runs: Pick<RunStore, 'beginAttempt' | 'finishAttempt' | 'finish' | 'cancel' | 'renew'>
+  authority(): Authority
+  circuit: ReturnType<typeof modelCircuit>
+}
+export interface LoopInput extends Pick<ContextInput, 'purpose' | 'currentId' | 'countTokens' | 'view' | 'review'> {
+  billing: BillingIdentity
+  modelId: string
+  capability?: string
+  signal?: AbortSignal
+}
+interface StepInput extends LoopInput {
+  signal: AbortSignal
+  until: number
+  tail?: readonly ModelMessage[]
+  preview?(event: PreviewEvent): void
+  previous?: readonly ToolIdentity[]
+  completed?: readonly string[]
+}
+
+export function guardFor(r: RunRecord): WriteGuard {
+  if (!r.lease || r.status !== 'running') throw new Error('not_claimed')
+  const { runId, scope, matterVersion, grantVersion, lease } = r
+  return { runId, scope, matterVersion, grantVersion, expectedVersion: r.version, owner: lease.owner, generation: lease.generation }
+}
+
+export function accessFor(r: RunRecord, ports: LoopPorts) {
+  const a = ports.authority()
+  if (!sameScope(a.scope, r.scope) || a.matterVersion !== r.matterVersion || a.grantVersion !== r.grantVersion ||
+    a.role !== 'main') throw new Error('stale_authority')
+  return { ...a, remainingActions: Math.min(a.remainingActions, limitsFor(r.budget.profile).actions - r.budget.actions) }
+}
+
+const safeCodes = new Set([
+  'action_denied', 'purpose_denied', 'action_limit', 'wrong_invocation', 'unknown_reference', 'invalid_slot',
+  'invalid_citation', 'source_unavailable', 'invalid_batch_size', 'invalid_args_json', 'invalid_strict_args',
+  'unknown_tool', 'terminal_not_last', 'missing_end', 'invalid_operations', 'invalid_action', 'invalid_mode',
+  'not_askable', 'question_mismatch', 'offer_generation', 'duplicate_option', 'quote_not_found', 'quote_ambiguous', 'personal_only',
+  'context_too_long', 'invalid_token_count', 'plan_change_reason', 'no_evidence', 'duplicate_argument', 'repeated_tool',
+  'invalid_gap', 'gap_limit', 'stream_interrupted', 'stale_reference', 'stale_authority', 'expired', 'permission',
+  'conflicting_usage', 'conflicting_provider_request_id', 'invalid_usage', 'missing_receipt', 'timeout', 'cancelled',
+])
+function codeOf(error: unknown) {
+  const code = error instanceof Error ? error.message.split(' ')[0] : ''
+  return safeCodes.has(code) ? code : 'invalid_output'
+}
+
+function failureOf(error: unknown): Failure {
+  const e = error as { status?: number, retryAfterMs?: number, name?: string, message?: string }
+  if (e.name === 'AbortError') return { kind: 'cancelled' }
+  if (e.name === 'TimeoutError') return { kind: 'unknown' }
+  if (e.status === 429) return { kind: 'rate_limit', retryAfterMs: e.retryAfterMs }
+  if (e.status === 401 || e.status === 403) return { kind: 'auth' }
+  if (e.status === 402) return { kind: 'balance' }
+  if (e.status && e.status >= 500 && e.status < 600) return { kind: 'transient' }
+  if (e.status && e.status >= 400) return { kind: 'bad_request' }
+  if (e.message === 'stream_interrupted' || e.name === 'NetworkError') return { kind: 'network' }
+  return { kind: 'unknown' }
+}
+
+async function prepare(run: RunRecord, ports: LoopPorts, input: StepInput, tail: readonly ModelMessage[]) {
+  const invocation = randomUUID()
+  const now = () => ports.clock.now()
+  const profile = run.budget.profile
+  const authority = () => accessFor(run, ports)
+  const auth = authority()
+  const rules = profile.mode === 'chat'
+    ? '只交原生工具调用。一次给齐提案，最后恰好一个回答、问题或许可请求。问题采用所选疑问的原句。'
+    : '按获准计划推进。只交原生工具调用，计划变更写明原因，核实时写出当前材料代号。'
+  const capability = [rules, input.capability, '可申请读取的历史代号 ' + JSON.stringify(Object.keys(auth.history ?? {}))].filter(Boolean).join('\n')
+  const ctx = await buildContext(ports.read, {
+    scope: run.scope, purpose: input.purpose, nowMs: now(), grantVersion: run.grantVersion, invocation,
+    currentId: input.currentId, capability, countTokens: input.countTokens, tools: [], tail, view: input.view,
+    review: { ...input.review, continueRequested: auth.continueRequested },
+    catalog: (askable, review) => visibleTools(toolScope(profile, forReview(auth, now(), askable, review), invocation, input.purpose, [])),
+  })
+  const turn = bindTurn(ctx, profile, run.matterVersion, authority, now)
+  if (JSON.stringify(ctx.tools) !== JSON.stringify(turn.tools)) throw new Error('stale_authority')
+  await turn.verify()
+  return turn
+}
+
+type Success = {
+  ok: true, run: RunRecord, turn: BoundTurn, batch: Awaited<ReturnType<typeof checkActions>>,
+  calls: Awaited<ReturnType<typeof collect>>['calls']
+}
+type Stop = { ok: false, code: string, turn?: BoundTurn }
+export function staleStep(code: string) {
+  return ['stale_authority', 'stale_reference', 'permission', 'expired', 'conflict', 'replay'].includes(code)
+}
+
+function correction(result: Awaited<ReturnType<typeof collect>>, code: string) {
+  const detail: Record<string, string> = {
+    not_askable: '这一项已知、待确认、拒答或不可问。仅选本次可问代号，无可问项就回答。',
+    question_mismatch: '问句与 fills 不符，使用该项标准问法。',
+    quote_ambiguous: '原话重复，补充更长的连续原句。',
+    offer_generation: '材料已经足够。只可问「继续深挖还是先生成？」或直接回答。',
+  }
+  const text = '整批未采用。' + code + ' ' + (detail[code] ?? '请按当前目录和代号重新提交完整动作。')
+  if (!result.calls.length || result.calls.length > 4 || !result.stop) return [{ role: 'user' as const, content: text }]
+  return continuation(result.calls, result.calls.map(c => ({ callId: c.callId, text })))
+}
+
+// 一个逻辑步骤，最多两个尝试。开始事务失败时不派发，收尾事务异常时交由恢复处理，不猜测是否提交。
+export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepInput): Promise<Success | Stop> {
+  const { runId, step, budget } = run
+  const profile = budget.profile
+  const guard = guardFor(run)
+  const now = () => ports.clock.now()
+  const remaining = () => input.until - now()
+  const interrupted = () => remaining() <= 0 || input.signal.reason?.name === 'TimeoutError' ? 'timeout'
+    : input.signal.aborted ? 'cancelled' : ''
+  const stop = (code: string, turn?: BoundTurn): Stop => ({ ok: false, code, turn })
+  let feedback: ModelMessage[] = []
+  const first = run.latest ? 2 : 1
+  if (run.latest && (profile.mode !== 'task' || run.latest.attempt !== 1 || !run.plan.length ||
+    !['pending', 'settled'].includes(run.latest.state))) return stop('replay')
+  for (const attempt of [1, 2] as const) {
+    if (attempt < first) continue
+    const key = { runId, step, attempt }
+    const trace = (type: string, code?: string) => {
+      try { ports.trace.emit({ ...key, type, atMs: now(), code }) } catch { /* 追踪异常不能丢失账单。 */ }
+    }
+    if (interrupted()) return stop(interrupted())
+    if (attempt === 2 && remaining() < 5_000) return stop('time')
+    let turn: BoundTurn
+    try { turn = await prepare(run, ports, input, [...(input.tail ?? []), ...feedback]) }
+    catch (e) { return stop(codeOf(e)) }
+    const quote = ports.pricing.quote(now())
+    if (!quote) return stop('price', turn)
+    const maxTokens = profile.mode === 'chat' ? 2_000 : 4_000
+    const call = { ...input.billing, inputTokens: turn.context.inputTokens, inputLimit: 8_000, maxTokens, quote }
+    if (interrupted() || attempt === 2 && remaining() < 5_000) return stop(interrupted() || 'time', turn)
+    const finishCircuit = ports.circuit.enter(JSON.stringify([input.billing.provider, input.modelId]))
+    if (!finishCircuit) return stop('circuit', turn)
+    let begin
+    try { begin = await ports.runs.beginAttempt({ ...key, guard, call }) }
+    catch (e) { finishCircuit('other'); throw e }
+    if (begin.kind !== 'started') {
+      finishCircuit('other')
+      return stop(begin.kind === 'replay' ? 'replay' : begin.reason, turn)
+    }
+    trace('reserved')
+    const checkLease = async () => {
+      if (interrupted()) throw new Error(interrupted())
+      try { await ports.runs.renew(begin.guard, Math.max(1, Math.min(remaining(), 95_000))) }
+      catch { throw new Error('stale_authority') }
+      if (interrupted()) throw new Error(interrupted())
+    }
+    const preview = profile.mode === 'chat' && input.preview ? answerPreview(turn, checkLease, input.preview) : undefined
+    let result: Awaited<ReturnType<typeof collect>> | undefined
+    let checked: Success['batch'] | undefined
+    let failure: Failure | undefined
+    let code = ''
+    let receipt: Receipt | null = null
+    let dispatched = false
+    try {
+      await turn.verify()
+      await checkLease()
+      if (JSON.stringify(visibleTools(turn.registry.current())) !== JSON.stringify(turn.tools)) throw new Error('stale_authority')
+      if (interrupted() || attempt === 2 && remaining() < 5000) throw new Error(interrupted() || 'timeout')
+      const req: ModelRequest = {
+        system: turn.context.system, messages: turn.context.messages, tools: turn.tools, maxTokens,
+        effort: profile.mode === 'chat' ? 'low' : 'high', timeoutMs: Math.max(1, Math.min(remaining(), 90_000)),
+      }
+      trace('dispatch')
+      dispatched = true
+      result = await collect(ports.model, req, input.signal, preview)
+      if (result.receipt) receipt = bindReceipt(call, result.receipt)
+      if (result.error) {
+        failure = failureOf(result.error)
+        code = codeOf(result.error)
+        if (code === 'invalid_output') code = failure.kind
+        if (result.error instanceof Error && result.error.name === 'TimeoutError') code = 'timeout'
+        if (code === 'conflicting_usage' || code === 'conflicting_provider_request_id') {
+          // 已交付过的合法票仍结算，不能重发。矛盾帧没有可用的第二份计量。
+          trace('reconciliation_required', code)
+        }
+      } else if (result.stop !== 'stop' && result.stop !== 'tool_calls') {
+        failure = { kind: result.stop === 'insufficient_system_resource' ? 'transient'
+          : result.stop === 'length' || result.stop === 'content_filter' ? result.stop
+            : result.stop === 'aborted' ? 'cancelled' : 'unknown' }
+        code = result.stop ?? 'stream_interrupted'
+      } else if (!receipt) {
+        failure = { kind: 'network' }
+        code = 'missing_receipt'
+      } else if (!interrupted()) {
+        checked = await checkActions(turn, { invocation: turn.context.invocation, calls: result.calls }, {
+          retry: attempt === 2, plan: run.plan, completed: input.completed, previous: input.previous,
+        })
+        if (preview?.displayed && (checked.end?.name !== 'answer' || !checked.end.args.text.startsWith(preview.displayed))) {
+          throw new Error('invalid_output')
+        }
+      }
+    } catch (error) {
+      code = codeOf(error)
+      failure = { kind: staleStep(code) || !dispatched ? 'unknown' : 'validation' }
+      checked = undefined
+    }
+    if (!dispatched) {
+      // 本进程明确知道没有进入传输端口。与已发出却缺票不同。
+      receipt = bindReceipt(call, { usage: { inputMissTokens: 0, inputHitTokens: 0, outputTokens: 0 } })
+    }
+    if (interrupted()) { code = interrupted(); failure = { kind: 'cancelled' } }
+    finishCircuit(failure && ['rate_limit', 'transient', 'network'].includes(failure.kind) ? 'transient'
+      : failure ? 'other' : 'ok')
+    const commit = checked && !failure ? checked : undefined
+    let finished
+    try {
+      finished = await ports.runs.finishAttempt(commit
+        ? { ...key, receipt, kind: 'commit', guard: begin.guard, update: commit.update }
+        : { ...key, receipt, kind: 'charge_only', reason: code === 'cancelled' ? 'cancelled' : code === 'timeout' ? 'expired'
+          : staleStep(code) ? 'stale' : failure?.kind === 'validation' ? 'invalid' : 'failed' })
+    } catch (e) { preview?.reset(); throw e }
+    trace(finished.charge.state, code || undefined)
+    if (commit && finished.advanced && finished.run && result) {
+      return { ok: true, run: finished.run, batch: commit, calls: result.calls, turn }
+    }
+    preview?.reset()
+    if (commit || staleStep(code)) return stop('stale_authority', turn)
+    if (interrupted()) return stop(interrupted(), turn)
+    if (!failure || !result || finished.charge.state === 'frozen') return stop(code || 'frozen', turn)
+    const delay = retryDelay(failure, {
+      mode: profile.mode, calls: budget.calls + attempt - first + 1, attempt,
+      remainingMs: remaining(), uncertain: !receipt, planApproved: profile.mode === 'task' && !!run.plan.length,
+      permitted: !staleStep(code), affordable: true, // 重试仍必须通过新的 beginAttempt 三层检查。
+    })
+    if (delay === null) return stop(code, turn)
+    if (failure.kind === 'validation') feedback = correction(result, code)
+    trace('retry', code)
+    if (delay) {
+      try { await ports.clock.sleep(delay, input.signal) }
+      catch { return stop(interrupted() || 'cancelled', turn) }
+    }
+  }
+  return stop('attempts')
+}

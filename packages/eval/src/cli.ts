@@ -5,6 +5,7 @@ import { fakeReference, runReference, skill } from './reference.ts'
 import { defaults, fixed, random, runCase } from './simulator.ts'
 import { paired, summary } from './statistics.ts'
 import { comparePlanners } from './planning.ts'
+import { replayB1 } from './b1.ts'
 
 export async function run(split: Split) {
   const cases = scenarios(split)
@@ -30,6 +31,7 @@ export async function run(split: Split) {
     })),
     branches, fixed: summary(ids, left), random: summary(ids, right), fixedMinusRandom: paired(left, right),
     planning: split === 'development' ? await comparePlanners() : null,
+    genericB1: split === 'development' ? await replayB1() : null,
     references: { mode: 'fake', B1: summary(ids, b1), B2: summary(ids, b2), blindScore: null, costMicroCny: null, elapsedMs: null },
     fingerprint: hash([left, right, b1, b2, branches, ten]),
   }
@@ -45,6 +47,7 @@ if (import.meta.main) {
   console.log(JSON.stringify(report, null, 2))
   if (args.includes('--ci')) {
     assert.ok(report.branches.every(b => b.pass))
+    assert.ok(report.genericB1?.sameChoices === scenarios('development').length && !report.genericB1.pending)
     assert.ok(report.v1.every(row => !row.left.length && !row.right.length))
     assert.ok(report.planning && Object.values(report.planning.summaries).every(s => !s.afterRefusal && !s.policyErrors))
     assert.deepEqual({ fingerprint: report.fingerprint, skill: report.manifest.skill, annotation: report.manifest.annotation },

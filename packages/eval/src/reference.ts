@@ -23,6 +23,13 @@ interface Metered<T> {
   elapsedMs: number | null
   records: Extract<Event, { type: 'attempt' | 'write' | 'quote' | 'search' }>[]
 }
+export class ReferenceFailure extends Error {
+  records: Metered<unknown>['records']
+  constructor(records: Metered<unknown>['records']) {
+    super('reference_failed')
+    this.records = records
+  }
+}
 export interface Reference {
   arm: Arm
   mode: 'fake' | 'live'
@@ -60,7 +67,12 @@ export async function runReference(s: Scenario, adapter: Reference, env: Environ
     else elapsed += response.elapsedMs
     return response.value
   }
-  const row = await runCase(s, async state => meter(await adapter.pick(input(state))), env)
+  const failure = (e: unknown): never => {
+    if (e instanceof ReferenceFailure) records.push(...e.records)
+    elapsed = null
+    throw e
+  }
+  const row = await runCase(s, async state => meter(await adapter.pick(input(state)).catch(failure)), env)
   let profile: Profile | undefined
   const trace: Trace = { ...row.trace, events: [...row.trace.events] }
   if (row.status === 'complete') {
@@ -69,7 +81,7 @@ export async function runReference(s: Scenario, adapter: Reference, env: Environ
       available: s.visible.questions.map(q => q.id).filter(id => !row.history.some(r => r.key === id)),
     }
     try {
-      profile = meter(await adapter.render(input(final)))
+      profile = meter(await adapter.render(input(final)).catch(failure))
       if (!complete(profile)) throw new Error('incomplete_profile')
     } catch {
       trace.status = 'failed'
@@ -80,7 +92,8 @@ export async function runReference(s: Scenario, adapter: Reference, env: Environ
   const judged = score(trace, basic)
   return {
     ...row, ...judged, status: trace.status, trace, arm: adapter.arm, profile, elapsedMs: elapsed,
-    costMicroCny: records.some(r => r.type === 'attempt') && !judged.pending ? judged.spent : null,
+    costMicroCny: records.some(r => r.type === 'attempt') && !records.some(r => r.type === 'attempt' && r.pending)
+      ? judged.spent : null,
     blindScore: null, mode: adapter.mode,
   }
 }

@@ -28,6 +28,18 @@ interface ReviewOptions {
   previousImpact?: number
   counters?: { fallbacks: number }
   joint?: Problem['joint']
+  suppressed?: readonly string[] // 仅暂停本轮重复提问，不把原话推断当作已确认事实。
+}
+
+// 在尚未生成候选的第一句话也要拦住 E07 / E08。只识别明确陈述，保留疑问原状态。
+export function statedSlots(rows: readonly ContextRow[]) {
+  const slots = new Set<string>()
+  for (const r of rows) {
+    if (r.kind !== 'message' || r.role !== 'user' || r.material) continue
+    if (/[^，。！？、\s]+还是[^，。！？、\s]+/.test(r.text)) slots.add('routes')
+    if (/(?:我|本人)(?:目前|现在|暂时|确实)?(?:更|比较|没有|没什么|并无|不想说|不愿说|暂时没有)?(?:倾向|偏好|偏向)|(?:没有|暂无|没什么|无)倾向/.test(r.text)) slots.add('lean')
+  }
+  return [...slots]
 }
 
 export function conditionImpact(changesLeader: boolean, flipsLean: boolean, share: number) {
@@ -95,7 +107,7 @@ export function assess(rows: readonly ContextRow[], options: ReviewOptions = {})
     const fact = facts.find(f => f.slot === key)
     if (pending.includes(key)) return 'pending'
     if (fact) return fact.state === 'known' || fact.state === 'none' ? 'resolved' : fact.state
-    return stored.find(g => g.key === key)?.status ?? 'open'
+    return stored.find(g => g.key === key)?.status ?? (options.suppressed?.includes(key) ? 'pending' : 'open')
   }
   const rule = (key: string, question: string, blocking = false, about: string[] = []) => {
     if (blocking) blockers.push(key)
