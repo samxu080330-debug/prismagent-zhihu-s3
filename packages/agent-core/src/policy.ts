@@ -1,0 +1,101 @@
+import type { ActionKind, Purpose, RunProfile, Scope, ToolScope } from './ports.ts'
+
+interface SearchGrant {
+  scope: Scope
+  version: number
+  expiresAtMs: number
+  queries: readonly string[]
+  platforms: readonly string[]
+  readOriginal: boolean
+}
+
+export interface PolicyContext extends ToolScope {
+  scope: Scope
+  nowMs: number
+  grant?: SearchGrant
+  tools: readonly { name: string, kind: 'read' | 'search' | 'original' }[]
+  remainingActions: number
+  canAffordSearch: boolean
+  canStartTask: boolean
+  purposes: readonly Purpose[]
+  denied: readonly Purpose[] // 同轮按用途记录，与检索词无关
+  reopened: readonly Purpose[] // 仅由用户在拒绝后主动重提
+  askable: readonly string[] // 本次上下文中未关闭、可问用户的疑问代号
+  ready: boolean // 结构和五层原料均合格
+  maxImpact: number
+  continueRequested: boolean
+}
+
+function canRequest(ctx: PolicyContext, purpose: Purpose) {
+  return ctx.purposes.includes(purpose) && (!ctx.denied.includes(purpose) || ctx.reopened.includes(purpose))
+}
+
+// 定义按版本固定。每次取当前上下文，保留稳定顺序，授权变化立即反映到目录。
+export function allowedActions(profile: RunProfile, ctx: PolicyContext): ActionKind[] {
+  if (ctx.role !== 'main' || !(ctx.remainingActions > 0)) return []
+  const actions: ActionKind[] = []
+  if (profile.mode === 'chat') actions.push('answer')
+  if (ctx.askable.length) actions.push('ask_user')
+  if (ctx.canStartTask && ctx.purposes.some(purpose => canRequest(ctx, purpose))) actions.push('request_permission')
+  actions.push('propose')
+  if (profile.mode === 'task') actions.push('plan', 'report')
+  return actions
+}
+
+type Action =
+  | { kind: Exclude<ActionKind, 'ask_user' | 'request_permission'> }
+  | { kind: 'request_permission', purpose: Purpose }
+  | { kind: 'ask_user', fills: string }
+  | { kind: 'ask_user', choice: 'continue_or_generate' } // 由程序识别的固定问法
+
+export function checkAction(profile: RunProfile, ctx: PolicyContext, action: Action) {
+  if (!allowedActions(profile, ctx).includes(action.kind)) return 'action_denied'
+  if (action.kind === 'request_permission' && !canRequest(ctx, action.purpose)) return 'purpose_denied'
+  if (action.kind === 'ask_user') {
+    const offer = ctx.ready && ctx.maxImpact < 0.3 && !ctx.continueRequested
+    if ('choice' in action) return offer ? null : 'not_askable'
+    if (offer) return 'offer_generation'
+    if (!ctx.askable.includes(action.fills)) return 'not_askable'
+  }
+  return null
+}
+
+function currentGrant(ctx: PolicyContext) {
+  const { grant, scope } = ctx
+  return grant && ctx.canAffordSearch && grant.version === ctx.grantVersion && grant.expiresAtMs > ctx.nowMs
+    && grant.scope.userId === scope.userId && grant.scope.matterId === scope.matterId
+    && grant.scope.topicRevision === scope.topicRevision ? grant : undefined
+}
+
+export function allowedTools(profile: RunProfile, ctx: PolicyContext): string[] {
+  if (profile.mode !== 'task' || !(ctx.remainingActions > 0)) return []
+  const grant = currentGrant(ctx)
+  return ctx.tools.filter(tool => {
+    if (!ctx.allowedTools.includes(tool.name)) return false
+    if (tool.kind === 'read') return true
+    if (!grant || !grant.platforms.length || !grant.queries.length) return false
+    return tool.kind === 'search' || (tool.kind === 'original' && grant.readOriginal)
+  }).map(tool => tool.name)
+}
+
+interface ToolIdentity { name: string, digest: string, resultVersion: number }
+interface Invocation extends ToolIdentity { grantVersion: number, query?: string, platform?: string, ref?: string }
+
+// 派发和使用结果前分别传入最新快照。参数摘要和结果版本由服务端生成。
+export function checkTool(
+  profile: RunProfile, ctx: PolicyContext, call: Invocation, phase: 'dispatch' | 'use',
+  previous: readonly ToolIdentity[] = [],
+) {
+  if (!allowedTools(profile, ctx).includes(call.name)) return 'tool_denied'
+  if (call.grantVersion !== ctx.grantVersion) return 'grant_changed'
+  const tool = ctx.tools.find(t => t.name === call.name)
+  if (tool?.kind !== 'read') {
+    const grant = currentGrant(ctx)
+    if (!grant || !call.platform || !grant.platforms.includes(call.platform)
+      || !call.query || !grant.queries.includes(call.query)) return 'outside_grant'
+    if (tool?.kind === 'original' && (!call.ref || !ctx.readableRefs.includes(call.ref))) return 'outside_grant'
+  }
+  if (phase === 'dispatch' && previous.some(p => p.name === call.name && p.digest === call.digest
+    && p.resultVersion === call.resultVersion)) return 'repeated_tool'
+  return null
+}

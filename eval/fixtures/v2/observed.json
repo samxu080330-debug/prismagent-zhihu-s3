@@ -1,0 +1,12 @@
+{
+  "E01": [[], ["routes"], ["lean"], ["reason"]],
+  "E02": [[], ["routes"], ["lean"], ["reason"]],
+  "E03": [[], ["routes"], ["lean", "reason"], ["reason"]],
+  "E04": [[], ["routes", "lean"], ["lean"], ["reason"]],
+  "E05": [["deadline"], ["routes"], ["lean", "reason"], ["reason", "limit"]],
+  "E06": [["routes"], ["routes"], ["lean"], ["reason"]],
+  "E07": [["routes", "lean"], ["routes"], ["lean"], ["reason"]],
+  "E08": [["routes", "lean"], ["routes"], ["lean"], ["reason"]],
+  "E09": [["routes"], ["routes"], ["lean", "reason"], ["reason"]],
+  "E10": [["routes"], ["routes"], ["lean"], ["reason", "limit"]]
+}

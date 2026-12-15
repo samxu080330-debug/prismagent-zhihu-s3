@@ -26,7 +26,13 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Offline replay (fixed seed, fake only)
+        run: |
+          npm --prefix packages/eval run check
+          npm --prefix packages/eval test
+          npm --prefix packages/eval run replay -- --ci
       - run: npm run build:p1
+      - run: npm run test:core
       - run: npm run db:p1
       - run: npm run migrate:p1
       - run: npm run test:p1
