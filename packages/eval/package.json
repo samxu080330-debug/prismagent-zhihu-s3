@@ -6,7 +6,10 @@
   "exports": {
     ".": "./src/index.ts"
   },
+  "dependencies": { "@prism/agent-core": "0.1.0" },
   "scripts": {
+    "bench": "node src/decision-bench.ts",
+    "study": "python study.py",
     "check": "tsc -p tsconfig.json",
     "test": "node --test \"test/**/*.test.ts\"",
     "replay": "node src/cli.ts"

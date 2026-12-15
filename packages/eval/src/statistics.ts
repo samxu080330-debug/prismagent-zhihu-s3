@@ -10,6 +10,7 @@ const indicators = {
   restrictedTurns: (row: Row) => row.restrictedTurns,
   regret: (row: Row) => row.regret,
   useless: (row: Row) => row.uselessTurns.length / row.turns,
+  questions: (row: Row) => row.questionTurns,
 }
 export function summary(ids: string[], rows: Row[]) {
   const counts = auditManifest(ids, rows)
@@ -57,5 +58,23 @@ export function paired(left: Row[], right: Row[], randomSeed = seed) {
     const sorted = panels.map(indices => mean(indices.map(i => deltas[i]))).sort((a, b) => a - b)
     return [name, { difference: mean(deltas), ci95: [percentile(sorted, 0.025), percentile(sorted, 0.975)] }]
   })
-  return { families: families.length, repetitions: panels.length, metrics: Object.fromEntries(metrics) }
+  // 实问率的分母是各组实际提问总数；单件零问不能当成零无用率。
+  const rates = families.map(group => [0, 1].map(side => ({
+    bad: mean(group.map(pair => pair[side].uselessTurns.length)),
+    asked: mean(group.map(pair => pair[side].questionTurns)),
+  })))
+  function rateDiff(indices: number[]) {
+    const rate = (side: number) => {
+      const asked = indices.reduce((s, i) => s + rates[i][side].asked, 0)
+      return asked ? indices.reduce((s, i) => s + rates[i][side].bad, 0) / asked : null
+    }
+    const a = rate(0), b = rate(1)
+    return a === null || b === null ? null : a - b
+  }
+  const sorted = panels.map(rateDiff).filter(x => x !== null).sort((a, b) => a - b)
+  const uselessPerQuestion = {
+    difference: rateDiff(families.map((_, i) => i)), validSamples: sorted.length,
+    ci95: sorted.length ? [percentile(sorted, 0.025), percentile(sorted, 0.975)] : null,
+  }
+  return { families: families.length, repetitions: panels.length, metrics: Object.fromEntries(metrics), uselessPerQuestion }
 }

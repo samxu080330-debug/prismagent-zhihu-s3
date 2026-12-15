@@ -3,3 +3,4 @@ export { type Input, type Profile, type Reference, fakeReference, runReference, 
 export { score, auditManifest, type Trace, type Event, type Rubric } from './score.ts'
 export { summary, paired } from './statistics.ts'
 export { replay, tenCases, branch } from './replay.ts'
+export { planner, comparePlanners } from './planning.ts'
