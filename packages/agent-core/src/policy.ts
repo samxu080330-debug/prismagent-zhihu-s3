@@ -27,6 +27,7 @@ export interface PolicyContext extends Pick<ToolScope, 'role' | 'grantVersion'> 
   askable: readonly string[] // 本次上下文中未关闭、可问用户的疑问代号
   ready: boolean // 结构和五层原料均合格
   maxImpact: number
+  suggestStop?: boolean // 有完整影响矩阵则以 §11.6 的净值为准；缺失时保留 §7.11 基线。
   continueRequested: boolean
 }
 
@@ -56,7 +57,7 @@ export function checkAction(profile: RunProfile, ctx: PolicyContext, action: Act
   if (!allowedActions(profile, ctx).includes(action.kind)) return 'action_denied'
   if (action.kind === 'request_permission' && !canRequest(ctx, action.purpose)) return 'purpose_denied'
   if (action.kind === 'ask_user') {
-    const offer = ctx.ready && ctx.maxImpact < 0.3 && !ctx.continueRequested
+    const offer = ctx.ready && (ctx.suggestStop ?? ctx.maxImpact < 0.3) && !ctx.continueRequested
     if ('choice' in action) return offer ? null : 'not_askable'
     if (offer) return 'offer_generation'
     if (!ctx.askable.includes(action.fills)) return 'not_askable'

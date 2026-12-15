@@ -109,3 +109,9 @@ test('角色、工具白名单和动作余量逐次取交集，专家只读', ()
   assert.deepEqual(allowedActions(task, { ...context, remainingActions: 0 }), [])
   assert.equal(checkTool(task, expert, search, 'dispatch'), 'tool_denied')
 })
+
+test('§11.6 净值覆盖旧的 0.3 阈值，两个方向都能覆盖', () => {
+  const ctx = { ...context, ready: true }
+  assert.equal(checkAction(chat, { ...ctx, suggestStop: true }, { kind: 'ask_user', fills: 'lean' }), 'offer_generation')
+  assert.equal(checkAction(chat, { ...ctx, maxImpact: 0.01, suggestStop: false }, { kind: 'ask_user', fills: 'lean' }), null)
+})
