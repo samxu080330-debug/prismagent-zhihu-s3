@@ -102,7 +102,7 @@ test('工具和参数相同且无新结果时拒绝再次派发，使用已有�
 })
 
 test('角色、工具白名单和动作余量逐次取交集，专家只读', () => {
-  const expert = { ...context, role: 'research' as const, allowedTools: ['locate_quote'] }
+  const expert = { ...context, role: 'expert' as const, allowedTools: ['locate_quote'] }
   assert.deepEqual(allowedActions(task, expert), [])
   assert.deepEqual(allowedTools(task, expert), ['locate_quote'])
   assert.deepEqual(allowedTools(task, { ...context, remainingActions: 0 }), [])

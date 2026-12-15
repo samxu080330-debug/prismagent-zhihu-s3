@@ -1,6 +1,7 @@
+import type { ModelReceipt } from '@prism/model'
 import type {
   Accounts, AttemptCharge, AttemptKey, Balance, BudgetDenial, CheckedAction, Clock, DailyBudget,
-  Funding, ModelCall, Quote, Receipt, RunBudget, RunProfile, TokenUsage,
+  BillingIdentity, Funding, ModelCall, Quote, Receipt, RunBudget, RunProfile, TokenUsage,
 } from './ports.ts'
 
 const limits = {
@@ -101,7 +102,7 @@ export function reserve(
   } else if (!latest || (latest.state !== 'settled' && !(profile.mode === 'task' && latest.state === 'pending'))) {
     return { kind: 'denied', reason: 'conflict' }
   }
-  if (integer(call.inputTokens) > integer(call.inputLimit) || !call.inputLimit || !integer(call.maxTokens)
+  if (!validIdentity(call) || integer(call.inputTokens) > integer(call.inputLimit) || !call.inputLimit || !integer(call.maxTokens)
     || (profile.mode === 'chat' && (call.inputLimit > 8_000 || call.maxTokens > 2_000))) {
     return { kind: 'denied', reason: 'input' }
   }
@@ -122,8 +123,22 @@ export function reserve(
   return { kind: 'started', accounts: next, charge }
 }
 
+function validIdentity(value: BillingIdentity) {
+  return [value.provider, value.billingAccountRef].every(s => typeof s === 'string' && s.trim().length > 0)
+}
+
+export function bindReceipt({ provider, billingAccountRef }: BillingIdentity, receipt: ModelReceipt): Receipt {
+  return { provider, billingAccountRef, usage: { ...receipt.usage },
+    ...(receipt.providerRequestId !== undefined && { providerRequestId: receipt.providerRequestId }) }
+}
+
+// 无请求号只按尝试号核账。用元组编码，避免账号或请求号内的分隔符造成撞号。
+export function receiptKey({ provider, billingAccountRef, providerRequestId }: Receipt) {
+  return providerRequestId === undefined ? null : JSON.stringify([provider, billingAccountRef, providerRequestId])
+}
+
 function sameReceipt(a: Receipt, b: Receipt) {
-  return (!a.providerRequestId || !b.providerRequestId || a.providerRequestId === b.providerRequestId)
+  return a.provider === b.provider && a.billingAccountRef === b.billingAccountRef && receiptKey(a) === receiptKey(b)
     && a.usage.inputMissTokens === b.usage.inputMissTokens
     && a.usage.inputHitTokens === b.usage.inputHitTokens
     && a.usage.outputTokens === b.usage.outputTokens
@@ -140,6 +155,8 @@ type Settlement = { accounts: Accounts, charge: AttemptCharge, advanced: boolean
 export function settle(
   accounts: Accounts, charge: AttemptCharge, receipt: Receipt | null,
   commit: { activeMs: number, actions: readonly CheckedAction[] } | null,
+  // RunStore 在同一事务中按 receiptKey 读到的已有归属，不能用进程内全局集合。
+  claimedBy: AttemptKey | null = null,
 ): Settlement {
   const { run, daily } = accounts
   if (charge.runId !== run.runId || charge.day !== daily.day || charge.funding !== run.profile.funding
@@ -148,20 +165,25 @@ export function settle(
   }
   const unchanged = { accounts, charge, advanced: false }
   if (charge.state === 'frozen') return unchanged
-  if (charge.state === 'settled') {
-    if (!receipt || (charge.receipt && sameReceipt(charge.receipt, receipt))) return unchanged
-    return {
-      accounts: { ...accounts, run: { ...run, frozen: true } },
-      charge: { ...charge, state: 'frozen' }, advanced: false,
-    }
-  }
+  const conflict = receipt && (receipt.provider !== charge.call.provider
+    || receipt.billingAccountRef !== charge.call.billingAccountRef
+    || (receipt.providerRequestId !== undefined && !receipt.providerRequestId.trim())
+    || (receiptKey(receipt) !== null && claimedBy && (claimedBy.runId !== charge.runId
+      || claimedBy.step !== charge.step || claimedBy.attempt !== charge.attempt))
+    || !validUsage(receipt.usage, charge.call))
+  if (charge.state === 'settled' && !conflict
+    && (!receipt || (charge.receipt && sameReceipt(charge.receipt, receipt)))) return unchanged
 
   const amount = integer(charge.amount)
-  if (!receipt || !validUsage(receipt.usage, charge.call)) {
-    if (charge.state === 'pending') return unchanged
-    const next = updateBalances(accounts, b => ({
+  if (!receipt || conflict || charge.state === 'settled') {
+    if (!receipt && charge.state === 'pending') return unchanged
+    const next = charge.state !== 'started' ? accounts : updateBalances(accounts, b => ({
       ...b, reserved: integer(b.reserved - amount), pending: integer(b.pending + amount),
     }))
+    if (receipt) return {
+      accounts: { ...next, run: { ...next.run, frozen: true } },
+      charge: { ...charge, state: 'frozen' }, advanced: false,
+    }
     return { accounts: next, charge: { ...charge, state: 'pending' }, advanced: false }
   }
 

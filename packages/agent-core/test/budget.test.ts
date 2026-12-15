@@ -9,9 +9,10 @@ import {
 const profile: RunProfile = { mode: 'task', tier: 'quick', funding: 'team' }
 const key = { runId: 'r', step: 1, attempt: 1 } as const
 const quote = { version: 'flash', period: 'peak', miss: 200, hit: 4, output: 800 }
-const call = { inputTokens: 13_000, inputLimit: 13_000, maxTokens: 2_500, quote }
+const billing = { provider: 'fake', billingAccountRef: 'team-1' }
+const call = { ...billing, inputTokens: 13_000, inputLimit: 13_000, maxTokens: 2_500, quote }
 const receipt = {
-  providerRequestId: 'p1',
+  ...billing, providerRequestId: 'p1',
   usage: { inputMissTokens: 3_000, inputHitTokens: 10_000, outputTokens: 2_500 },
 }
 const nowMs = Date.parse('2026-12-15T15:59:59Z')
@@ -163,7 +164,7 @@ test('金额、用量和价格必须安全，溢出和异常回执不能释放�
   assert.throws(() => start(accounts(), key, { ...call, quote: { ...quote, hit: 201 } }))
   for (const outputTokens of [-1, 0.5, 2_501]) {
     const begun = start()
-    const invalid: Receipt = { usage: { ...receipt.usage, outputTokens } }
+    const invalid: Receipt = { ...billing, usage: { ...receipt.usage, outputTokens } }
     const result = settle(begun.accounts, begun.charge, invalid, success)
     assert.equal(result.advanced, false)
     assert.equal(available(result.accounts.run.money), 254_000)

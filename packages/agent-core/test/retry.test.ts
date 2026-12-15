@@ -44,9 +44,10 @@ test('付费结果不确定时，只有获批且仍有额度的任务可另开�
 
 test('校验和网络失败的重试都要重新预留、计次和结算，不能再有第三次', () => {
   const time = { nowMs: 0, activeMs: 10, latest: null }
-  const request = { inputTokens: 100, inputLimit: 100, maxTokens: 10,
+  const billing = { provider: 'fake', billingAccountRef: 'test' }
+  const request = { ...billing, inputTokens: 100, inputLimit: 100, maxTokens: 10,
     quote: { version: 'v1', period: 'peak', miss: 200, hit: 4, output: 800 } }
-  const receipt = { usage: { inputMissTokens: 100, inputHitTokens: 0, outputTokens: 10 } }
+  const receipt = { ...billing, usage: { inputMissTokens: 100, inputHitTokens: 0, outputTokens: 10 } }
   for (const kind of ['validation', 'network'] as const) {
     const run = newRunBudget('r', { mode: 'chat', funding: 'team' })
     const key = { runId: 'r', step: 1, attempt: 1 } as const
