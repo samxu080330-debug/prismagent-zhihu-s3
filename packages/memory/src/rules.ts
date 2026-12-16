@@ -1,26 +1,12 @@
-import type { DateRange, Fact, Field, Mark, Moment, Source, Span, Term, Window } from './types.ts'
+import { timing, trimClause } from './calendar.ts'
+import type { Fact, Field, Mark, Moment, Source, Span, Term, Window } from './types.ts'
+export { day, instant } from './calendar.ts'
 
 export function check(condition: unknown, reason = 'invalid'): asserts condition {
   if (!condition) throw new Error(reason)
 }
 export const validText = (value: unknown, limit = 512): value is string =>
   typeof value === 'string' && value.trim().length > 0 && value.length <= limit && !value.includes('\0')
-export const instant = (n: unknown): n is number => Number.isSafeInteger(n) && Math.abs(n as number) <= 8.64e15
-export const day = (date: string) => {
-  check(typeof date === 'string' && /^\d{4}-\d\d-\d\d$/.test(date), 'date')
-  const at = Date.parse(date + 'T00:00:00Z')
-  check(instant(at) && new Date(at).toISOString().startsWith(date), 'date')
-  return at
-}
-
-function interval(spokenAt: number | null, dates?: DateRange): Window | null {
-  const validFrom = dates?.from === undefined ? spokenAt : day(dates.from)
-  if (!instant(validFrom)) return null
-  const validTo = dates?.until === undefined || dates.until === 'open' ? null : day(dates.until)
-  check(validTo === null || validFrom < validTo, 'date')
-  const validity = validTo !== null ? 'bounded' : dates?.until === 'open' ? 'open' : 'uncertain'
-  return { validFrom, validTo, validity }
-}
 
 function uniqueSpan(source: Source, quote: string): Span | null {
   if (source.role !== 'user' || !validText(quote, 2048)) return null
@@ -29,38 +15,69 @@ function uniqueSpan(source: Source, quote: string): Span | null {
   return { start, end: start + quote.length, quote }
 }
 
-type Parsed = Field & Window & { exactSpan: Span }
-export function extract(source: Source, mark: Mark, term?: Term): Parsed | null {
+function basic(clause: string): Field | null {
+  const text = clause.replace(/^(?:我|本人)(?:的)?\s*/, '')
+  const limit = /^(?:只有|只限|仅限)(.+?)(?:才能|能|可以|可)(.+)$/.exec(text)
+  // 只接受能明确分离槽位和值的句式。其他表达由本人用 label 指定。
+  const pref = /^(.{0,64}?)(不能选|不接受|不喜欢|不选|更喜欢|喜欢|偏好|接受|首选|只选|选择|选用|选|设为|是|[：:])(.+)$/.exec(text)
+  const pair = limit ? [limit[2], limit[1]] : pref && [pref[1], pref[3]]
+  if (!pair) return null
+  const slot = pair[0].trim() || '偏好'
+  const value = trimClause(pair[1])
+  if (!validText(slot) || !validText(value) || /[，,。；;]/.test(slot + value)) return null
+  const unit = /^(?:星期|周|礼拜)[一二三四五六日天末]$/.test(value) ? '星期' : ''
+  const negative = !limit && pref?.[2].startsWith('不')
+  return { subject: '本人', slot, value, unit, polarity: negative ? 'negative' : 'positive' }
+}
+
+function explicit(label: NonNullable<Mark['label']>, quote: string): Field | null {
+  const { subject, slot, value, polarity, unit = '' } = label
+  if (![subject, slot, value].every(v => validText(v)) || typeof unit !== 'string' || unit.length > 64 ||
+    !quote.includes(value) || (polarity !== 'positive' && polarity !== 'negative')) return null
+  return { subject, slot, value, polarity, unit }
+}
+
+// “也行”只扩展本人选定的一条肯定陈述。生效期与基句取交集，不延长原有许可。
+function expand(base: Fact, value: string, window: Window) {
+  if (base.polarity !== 'positive' || !overlaps(base, window)) return null
+  const values = new Set(base.value.split('、').map(s => s.trim()))
+  const count = values.size
+  for (const v of value.split('、')) {
+    if (!validText(v)) return null
+    values.add(v.trim())
+  }
+  const union = [...values].join('、')
+  if (count === values.size || !validText(union)) return null
+  const to = Math.min(end(base), end(window))
+  const validity = Number.isFinite(to) ? 'bounded' :
+    base.validity === 'open' && window.validity === 'open' ? 'open' : 'uncertain'
+  return {
+    subject: base.subject, slot: base.slot, unit: base.unit, polarity: base.polarity, value: union,
+    validFrom: Math.max(base.validFrom!, window.validFrom!), validTo: Number.isFinite(to) ? to : null, validity,
+  } satisfies Field & Window
+}
+
+type Parsed = Field & Window & { exactSpan: Span, additive: boolean }
+export function extract(source: Source, mark: Mark, term?: Term, base?: Fact): Parsed | null {
   const exactSpan = uniqueSpan(source, mark.quote)
   if (!exactSpan) return null
-  const { label, quote } = mark
-  if (label) {
-    const { subject, slot, value, polarity, unit = '', dates } = label
-    if (![subject, slot, value].every(v => validText(v)) || typeof unit !== 'string' || unit.length > 64 ||
-      !quote.includes(value) || (polarity !== 'positive' && polarity !== 'negative')) return null
-    const window = interval(source.spokenAt, dates)
-    return window && { subject, slot, value, unit, polarity, exactSpan, ...window }
+  const parsed = timing(mark.quote, source.spokenAt, term, mark.label?.dates)
+  if (!parsed) return null
+  const { clause, window } = parsed
+  const label = mark.label && explicit(mark.label, clause)
+  if (mark.label && !label) return null
+  const extra = /^(.+?)\s*也(?:行|可以|可接受|能接受|可)$/.exec(clause)
+  if (extra) {
+    if (!base || (label && (label.subject !== base.subject || label.slot !== base.slot ||
+        label.polarity !== 'positive' || (mark.label?.unit !== undefined && label.unit !== base.unit)))) return null
+    const value = label?.value ?? trimClause(extra[1])
+    if (!extra[1].includes(value) || /[，,。；;]/.test(value)) return null
+    const result = expand(base, value, window)
+    return result && { ...result, exactSpan, additive: true }
   }
-  const base = { subject: '本人', slot: '到岗', unit: '星期', polarity: 'positive' as const, exactSpan }
-  if (quote === '本学期只有周末能到岗') {
-    const window = interval(source.spokenAt, term)
-    return window && { ...base, value: '周末', ...window }
-  }
-  const add = /^从\s*(\d{1,2})\s*月起周([一二三四五六日])也行$/.exec(quote)
-  if (add && term) {
-    // 只解析已确认学期内唯一的月界。补充语义依赖“只有周末”这一已选原话。
-    const month = Number(add[1])
-    if (month < 1 || month > 12) return null
-    const first = Number(term.from.slice(0, 4))
-    const last = Number(term.until.slice(0, 4))
-    if (last < first || last > first + 1) return null
-    const hits = [...new Set([first, last])].map(y => y + '-' + String(month).padStart(2, '0') + '-01')
-      .filter(d => day(d) >= day(term.from) && day(d) < day(term.until))
-    if (hits.length === 1) return {
-      ...base, value: '周末、周' + add[2], ...interval(source.spokenAt, { from: hits[0], until: term.until })!,
-    }
-  }
-  return null
+  const field = label ?? basic(clause)
+  if (!field || !mark.quote.includes(field.value)) return null
+  return { ...field, ...window, exactSpan, additive: false }
 }
 
 export const sameSlot = (a: Field, b: Field) =>

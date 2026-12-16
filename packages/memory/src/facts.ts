@@ -34,8 +34,11 @@ export async function writeFact(tx: Tx, frozen: Selection, mark: Mark, replace?:
   if (!ref || !validText(ref.id, 64) || blocked(tx, ref.id, ref.version)) return noop(tx, 'unavailable')
   const source = await tx.source(ref.id)
   if (!source || source.version !== ref.version) return noop(tx, 'source-changed')
-  const parsed = extract(source, mark, tx.term)
-  if (!parsed) return noop(tx, 'select-exact-quote')
+  const base = replace?.length === 1 ? state.facts.find(f => f.id === replace[0] &&
+    sameMatter(f.scope, tx.scope) && f.supersededAt === null && mayRead(tx, f, 'cite')) : undefined
+  const result = extract(source, mark, tx.term, base)
+  if (!result) return noop(tx, 'select-exact-quote')
+  const { additive, ...parsed } = result
   const cutoff = grantFor(tx, tx.scope)!.cutoff
   const history = state.facts.filter(f => sameMatter(f.scope, tx.scope) &&
     sameSlot(f, parsed) && f.consentVersion >= cutoff)
@@ -49,11 +52,6 @@ export async function writeFact(tx: Tx, frozen: Selection, mark: Mark, replace?:
   const selected = replace ? slot.filter(f => replace.includes(f.id)) : []
   if (replace && (!replace.length || selected.length !== replace.length ||
     selected.some(f => f.validFrom !== null && !overlaps(f, parsed)))) return noop(tx, 'stale-correction')
-  // “也行”必须依赖本人选中的周末原话，不从单独一句补充推断先前条件。
-  const additive = !mark.label && mark.quote.startsWith('从')
-  if (additive && (selected.length !== 1 || selected[0].value !== '周末' ||
-    selected[0].polarity !== 'positive' || selected[0].validFrom === null ||
-    selected[0].validFrom > parsed.validFrom! || selected[0].validTo !== parsed.validTo)) return noop(tx, 'select-base')
   const duplicate = slot.find(f => sameValue(f, parsed) && f.validFrom === parsed.validFrom &&
     f.validTo === parsed.validTo && f.validity === parsed.validity)
   if (duplicate && (!replace || selected.every(f => sameValue(f, parsed)))) return noop(tx, 'duplicate')
