@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { permittedAt, VectorCache, type CacheOptions, type CacheRow } from './ann/cache.ts'
 import { sql, type Transaction } from 'kysely'
 import type { Db, Database } from '@prism/db'
 import { CHUNK_VERSION, prepare, type Indexed } from './chunk.ts'
@@ -31,6 +32,13 @@ function visible(s: Scope, index: string, at: number) {
       and d.valid_from <= ${at} and (d.valid_to is null or d.valid_to > ${at})`
 }
 
+// Internal statement shared with the manual EXPLAIN probe. Both plans enforce identical visibility.
+export function permittedRows(s: Scope, index: string, at: number, sourceFirst: boolean) {
+  return sql<{ id: string, source: string, start: number }>`
+    select ${sourceFirst ? sql`straight_join` : sql``} c.chunk_id as id, c.source_id as source, c.start_offset as start
+    ${visible(s, index, at)} order by c.source_id, c.start_offset`
+}
+
 async function snapshot(db: Db, s: Scope, lock = false) {
   const { rows } = await sql<Snapshot>`select s.index_id as ${sql.id('index')},
     s.chunk_version as chunkVersion, s.vector_version as vectorVersion, s.revision
@@ -54,8 +62,61 @@ function assertEncoder(snap: Snapshot, encoder: Encoder) {
   if (snap.vectorVersion !== encoder.version) throw new Error('encoder_mismatch')
 }
 
-export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
+export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, options?: CacheOptions) {
   if (db.isTransaction) throw new Error('requires_fresh_reads')
+  const cache = options ? new VectorCache(options) : undefined
+  let maintenance: Promise<'ready' | 'conflict' | 'failed'> | undefined
+  let maintenanceStatus: 'idle' | 'ready' | 'conflict' | 'failed' = 'idle'
+  let builders = 0
+  async function rebuildCache(scope: Scope, progress?: (count: number) => void | Promise<void>) {
+    // A cold search must not start a second graph while an explicit prewarm is in flight.
+    builders++
+    try { return await loadCache(scope, progress) } finally { builders-- }
+  }
+  async function loadCache(scope: Scope, progress?: (count: number) => void | Promise<void>) {
+    const s = bind(scope), snap = await snapshot(db, s)
+    if (!cache) throw Error('cache_disabled')
+    if (!snap) throw Error('grant_mismatch')
+    assertEncoder(snap, encoder)
+    const at = time(clock())
+    return cache.replace(s, snap, encoder.dimensions, at, async () => {
+      const { rows } = await sql<CacheRow>`select c.chunk_id as ${sql.id('key')}, c.source_id as source, c.embedding,
+        c.start_offset as start, d.valid_to as untilMs
+        ${visible(s, snap.index, at)} order by c.source_id, c.start_offset`.execute(db)
+      if (cache.options.eligibility !== 'revision') return { rows, nextStart: null }
+      const { rows: [future] } = await sql<{ nextStart: number | null }>`select min(d.valid_from) as nextStart
+        ${current} where ${identity(s)} and ${live} and d.valid_from > ${at}`.execute(db)
+      return { rows, nextStart: future.nextStart }
+    }, () => snapshot(db, s), progress)
+  }
+
+  async function exact(s: Scope, snap: Snapshot, query: Float32Array, keys?: string[]) {
+    if (keys && !keys.length) return []
+    const { rows } = await sql<{ id: string, source: string, start: number, embedding: Buffer }>`
+      select c.chunk_id as id, c.source_id as source, c.start_offset as start, c.embedding
+      ${visible(s, snap.index, clock())}
+      ${keys ? sql`and c.chunk_id in (${sql.join(keys)})` : sql``}`.execute(db)
+    return rows.map(r => ({
+      key: r.id, tie: tieKey(r.source, r.start), score: dot(fromBlob(r.embedding, encoder.dimensions), query),
+    })).sort(byRank).slice(0, 20)
+  }
+
+  // A cold or ageing graph must not stall the current request for a full rebuild.
+  // Coalesce automatic builds. During a build, read the last safe snapshot or scan MySQL.
+  function refreshInBackground(s: Scope) {
+    if (maintenance || builders) return
+    maintenance = rebuildCache(s).then(
+      () => 'ready' as const,
+      (error: unknown) => error instanceof Error &&
+        ['cache_rebuild_conflict', 'grant_mismatch', 'encoder_mismatch'].includes(error.message)
+        ? 'conflict' as const : 'failed' as const,
+    ).then(status => {
+      maintenance = undefined
+      maintenanceStatus = status
+      return status
+    })
+  }
+
   const reader: Reader = {
     snapshot: s => snapshot(db, s),
     async keywords(s, snap, query) {
@@ -67,12 +128,39 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
       return rows.map(r => ({ key: r.key, score: r.score, tie: tieKey(r.source, r.start) }))
     },
     async nearest(s, snap, query) {
-      const { rows } = await sql<{ id: string, source: string, start: number, embedding: Buffer }>`
-        select c.chunk_id as id, c.source_id as source, c.start_offset as start, c.embedding
-        ${visible(s, snap.index, clock())}`.execute(db)
-      return rows.map(r => ({
-        key: r.id, tie: tieKey(r.source, r.start), score: dot(fromBlob(r.embedding, encoder.dimensions), query),
-      })).sort(byRank).slice(0, 20)
+      if (!cache) return exact(s, snap, query)
+      const state = cache.read(s, snap)
+      if (!state || cache.due(clock())) refreshInBackground(s)
+      if (!state) return exact(s, snap, query)
+      let eligibility: ReturnType<typeof permittedAt>
+      if (state.intervals) {
+        // The encoder may have awaited for a long time. Pin a new authority read here.
+        const fresh = await snapshot(db, s)
+        if (!fresh || fresh.index !== snap.index) return []
+        eligibility = permittedAt(state, fresh, clock())
+      }
+      if (!eligibility) {
+        // For a stale snapshot, apply the source interval before touching large chunk
+        // rows. Otherwise MySQL may read every vector page even at 0.1% retention.
+        const stale = state.revision !== snap.revision || state.intervals !== undefined
+        const { rows } = await permittedRows(s, snap.index, clock(), stale).execute(db)
+        const ids = new Uint32Array(rows.length), ties: string[] = []
+        for (const [i, r] of rows.entries()) {
+          const id = state.ids.get(r.id)
+          // Newly eligible or changed material must not disappear behind an old cache.
+          if (id === undefined || state.ann.tombstones[id]) return exact(s, snap, query)
+          ids[i] = id
+          ties[id] = tieKey(r.source, r.start)
+        }
+        eligibility = { ids, ties }
+      }
+      const { ids, ties } = eligibility
+      const short = state.ann.shortlist(query, ids, 20, cache.options)
+      if (state.ann.format !== 'float32') {
+        if (short.method === 'exact' && cache.options.strategy !== 'exact') return exact(s, snap, query)
+        return exact(s, snap, query, short.rows.map(r => state.keys[r.id]))
+      }
+      return short.rows.map(r => ({ key: state.keys[r.id], score: r.score, tie: ties[r.id] }))
     },
     async resolve(s, index, keys) {
       if (!keys.length) return []
@@ -130,6 +218,7 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
         on duplicate key update source_version = ${src.version}, grant_version = ${s.grant}, revoked_at = null`.execute(tx)
       await sql`update retrieval_scope set revision = revision + 1 where scope_id = ${space(s)}`.execute(tx)
     })
+    cache?.invalidate(snap.index, src.id)
   }
 
   async function invalidate(scope: Scope, id: string, reason: 'revoke' | 'delete') {
@@ -137,8 +226,9 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
     field(id)
     if (reason !== 'delete' && reason !== 'revoke') throw new Error('invalid_reason')
     const column = sql.id(reason === 'delete' ? 'deleted_at' : 'revoked_at')
-    return db.transaction().execute(async tx => {
-      if (!await snapshot(tx, s, true)) return false
+    const index = await db.transaction().execute(async tx => {
+      const active = await snapshot(tx, s, true)
+      if (!active) return false
       const at = time(clock())
       const where = sql`scope_id = ${space(s)} and source_id = ${id} and grant_version = ${s.grant}`
       const { rows: head } = await sql`select 1 from retrieval_head where ${where} for update`.execute(tx)
@@ -155,16 +245,20 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
           on duplicate key update grant_version = ${s.grant}, ${column} = ${at}`.execute(tx)
       }
       await sql`update retrieval_scope set revision = revision + 1 where scope_id = ${space(s)}`.execute(tx)
-      return true
+      return active.index
     })
+    if (index) cache?.invalidate(index, id)
+    return Boolean(index)
   }
 
   async function rotateGrant(scope: Scope, next: number) {
     const s = bind(scope)
     uint(next, s.grant + 1)
+    const before = cache && await snapshot(db, s)
     const { numAffectedRows } = await sql`update retrieval_scope s set grant_version = ${next},
       revision = revision + 1, index_id = ${randomUUID()} where ${identity(s)}`.execute(db)
     if (!numAffectedRows) throw new Error('grant_mismatch')
+    if (before) cache?.invalidate(before.index)
   }
 
   async function rebuild(scope: Scope, next: Encoder, chunkVersion = CHUNK_VERSION) {
@@ -193,12 +287,14 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
       await discardInactive(db, s, index)
       throw error
     }
+    cache?.invalidate(base.index)
     await discardInactive(db, s, base.index)
     return index
   }
 
   return {
-    create, put, invalidate, rotateGrant, rebuild,
+    create, put, invalidate, rotateGrant, rebuild, rebuildCache,
+    settleCache: async () => maintenance ?? maintenanceStatus,
     search: (s: Scope, q: string, opts?: QueryOptions) => search(reader, s, encoder, q, opts),
     quote: (s: Scope, hit: Hit, q: string) => checkQuote(reader, s, hit, q),
   }

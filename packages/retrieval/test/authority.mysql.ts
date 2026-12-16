@@ -205,3 +205,212 @@ for (const reason of ['delete', 'revoke'] as const) {
     else await api.put(next, doc('first'))
   })
 }
+
+for (const strategy of ['post', 'pre', 'graph', 'auto'] as const) {
+  test(strategy + ' cache excludes cross-connection and local invalidations, before/during/after graph rebuild',
+    { timeout: 20000 }, async () => {
+      const s = unique()
+      const cached = mysqlRetrieval(db, model, () => now, {
+        strategy, M: 4, efConstruction: 12, efSearch: 40,
+        policy: { rules: [{ minimum: 2, fraction: 0.1, method: 'graph' }] },
+      })
+      await cached.create(s)
+      for (const id of ['a', 'b', 'c', 'd', 'e']) await cached.put(s, doc(id, '档案室' + id))
+      const first = await cached.rebuildCache(s)
+      assert.equal(first.count, 5)
+      const all = async () => (await cached.search(s, '档案室', { mode: 'vector' })).hits.map(h => h.id).sort()
+      assert.deepEqual(await all(), ['a', 'b', 'c', 'd', 'e'])
+      const [old] = (await cached.search(s, '档案室a', { mode: 'vector' })).hits
+      assert.equal(old.id, 'a')
+      await mutate.invalidate(s, 'a', 'revoke')
+      await cached.invalidate(s, 'b', 'delete')
+      await assert.rejects(cached.quote(s, old, '档案室a'), /source_unavailable/)
+      assert.deepEqual(await all(), ['c', 'd', 'e'])
+      const started = barrier(), resume = barrier()
+      const rebuilding = cached.rebuildCache(s, async () => { started.open(); await resume.wait })
+      await started.wait
+      try {
+        assert.deepEqual(await all(), ['c', 'd', 'e'])
+        await mutate.invalidate(s, 'c', 'delete')
+        await cached.invalidate(s, 'd', 'revoke')
+        assert.deepEqual(await all(), ['e'])
+      } finally { resume.open() }
+      await assert.rejects(rebuilding, /cache_rebuild_conflict/)
+      const rebuilt = await cached.rebuildCache(s, async () => { assert.deepEqual(await all(), ['e']) })
+      assert.equal(rebuilt.count, 1)
+      assert.notEqual(rebuilt.fingerprint, first.fingerprint)
+      assert.deepEqual(await all(), ['e'])
+      assert.deepEqual((await cached.search({ ...s, owner: '冒名' }, '档案室')).hits, [])
+      await mutate.put(s, doc('e', '换版公告', { version: 2 }))
+      assert.deepEqual((await cached.search(s, '换版公告')).hits.map(h => h.version), [2])
+      await mutate.rotateGrant(s, 20)
+      assert.deepEqual(await all(), [])
+    })
+}
+
+for (const format of ['binary', 'int8'] as const) {
+  test(format + ' scans compressed values then reloads float32 and checks latest state', async () => {
+    const s = unique()
+    const cached = mysqlRetrieval(db, model, () => now, { strategy: 'exact', format, factor: 3 })
+    await cached.create(s)
+    for (let i = 0; i < 44; i++) await cached.put(s, doc(String(i), '行程第' + i + '次确认'))
+    const stats = await cached.rebuildCache(s)
+    assert.equal(stats.count, 44)
+    assert.equal(stats.format, format)
+    assert.ok(stats.bytes < 44 * 4 * model.dimensions)
+    const q = '行程第11次确认'
+    const truth = (await api.search(s, q, { mode: 'vector' })).hits
+    assert.equal(truth[0].id, '11')
+    assert.deepEqual((await cached.search(s, q, { mode: 'vector' })).hits, truth)
+    const out = await cached.search(s, q, { mode: 'vector', timeoutMs: 5000, rerank: async () => {
+      await mutate.invalidate(s, '11', 'delete')
+      return [5, 4, 3, 2, 1]
+    } })
+    assert.equal(out.rerank, 'applied')
+    assert.ok(out.hits.length > 0 && out.hits.every(h => h.id !== '11'))
+    assert.equal((await cached.rebuildCache(s)).count, 43)
+  })
+}
+
+test('cache refresh on later requests handles future validity, generation swap and expired rows', async () => {
+  const s = unique()
+  let t = 10
+  const cached = mysqlRetrieval(db, model, () => t, { refreshMs: 3, strategy: 'graph' })
+  await cached.create(s)
+  await cached.put(s, doc('a'))
+  await cached.put(s, doc('b', '生效', { validFrom: 11, validTo: 14 }))
+  const list = async () => (await cached.search(s, '海滨馆', { mode: 'vector' })).hits.map(h => h.id).sort()
+  assert.deepEqual(await list(), ['a'])
+  assert.equal(await cached.settleCache(), 'ready')
+  t = 11
+  assert.deepEqual(await list(), ['a', 'b'])
+  t = 14
+  assert.deepEqual(await list(), ['a'])
+  assert.equal(await cached.settleCache(), 'ready')
+  await mutate.rebuild(s, model, 'split-next')
+  assert.deepEqual(await list(), ['a'])
+  assert.equal((await cached.search(s, '海滨馆')).hits[0].chunkVersion, 'split-next')
+  t = 20
+  assert.deepEqual(await list(), [])
+  assert.equal(await cached.settleCache(), 'ready')
+  assert.equal((await cached.rebuildCache(s)).count, 0)
+  await assert.rejects(api.rebuildCache(s), /cache_disabled/)
+})
+
+test('many stronger forbidden rows cannot displace legal top 20, including identical cross-tenant IDs', async () => {
+  const s = unique(), other = unique()
+  await api.create(s)
+  await api.create(other)
+  const q = '松江古籍登记'
+  for (let i = 0; i < 25; i++) {
+    await api.put(s, doc('signed-' + i, '古籍借阅登记须知第' + i + '条。'))
+    await api.put(other, doc('signed-' + i, q.repeat(6)))
+    await api.put(s, doc('expired-' + i, q.repeat(6), { validTo: 11 }))
+  }
+  const cached = mysqlRetrieval(db, model, () => now, { strategy: 'graph' })
+  await cached.rebuildCache(s)
+  for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+    const found = (await cached.search(s, q, { mode, limit: 20 })).hits
+    assert.equal(found.length, 20)
+    assert.ok(found.every(h => h.id.startsWith('signed-') && h.text.startsWith('古籍借阅')))
+    const fromOther = (await cached.search(other, q, { mode })).hits
+    assert.ok(fromOther.length && fromOther.every(h => h.text === q.repeat(6)))
+    await assert.rejects(cached.quote(other, found[0], '须知'), /source_unavailable/)
+    await cached.settleCache()
+  }
+})
+
+test('simultaneous cold reads share a pending refresh and only return current originals', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('a'))
+  const cached = mysqlRetrieval(db, model, () => now, { strategy: 'auto' })
+  const queries = await Promise.all(Array.from({ length: 8 }, () => cached.search(s, '海滨馆')))
+  assert.ok(queries.every(r => r.hits.length === 1 && r.hits[0].text === doc('a').text))
+  assert.equal(await cached.settleCache(), 'ready')
+})
+
+for (const format of ['float32', 'int8', 'binary'] as const) {
+  test(format + ' revision guard handles intervals, rollback, new active versions and final rechecks', async () => {
+    const s = unique()
+    let t = 11
+    const read = mysqlRetrieval(db, model, () => t, {
+      eligibility: 'revision', strategy: 'exact', format, factor: 8,
+    })
+    await read.create(s)
+    await read.put(s, doc('a', '东岸书馆', { validTo: 13 }))
+    await read.put(s, doc('b', '西岸书馆', { validFrom: 14, validTo: null }))
+    await read.put(s, doc('c', '近岸书馆', { validFrom: 8, validTo: 10 }))
+    await read.put(s, doc('d', '流动书馆', { validTo: null }))
+    const ids = async () => (await read.search(s, '书馆', { mode: 'vector' })).hits
+      .map(h => h.id + h.version).sort()
+    assert.equal((await read.rebuildCache(s)).count, 2)
+    assert.deepEqual(await ids(), ['a1', 'd1'])
+    t = 9
+    assert.deepEqual(await ids(), ['c1'])
+    t = 13
+    assert.deepEqual(await ids(), ['d1'])
+    t = 14
+    assert.deepEqual(await ids(), ['b1', 'd1'])
+    await read.rebuildCache(s)
+    await mutate.put(s, doc('b', '西岸书馆改址', { version: 2, validTo: null }))
+    assert.deepEqual(await ids(), ['b2', 'd1'])
+    await read.rebuildCache(s)
+    const found = await read.search(s, '书馆', { mode: 'vector', timeoutMs: 5000, rerank: async () => {
+      await mutate.invalidate(s, 'b', 'delete')
+      return [1, 2]
+    } })
+    assert.deepEqual(found.hits.map(r => r.id), ['d'])
+    await mutate.rotateGrant(s, 10)
+    assert.deepEqual(await ids(), [])
+  })
+}
+
+test('revalidate the revision after encoding so revoked leaders cannot crowd out the legal top 20', async () => {
+  const s = unique(), q = '登记本原句'
+  await api.create(s)
+  for (let i = 0; i < 21; i++) await api.put(s, doc(String(i), q))
+  await api.put(s, doc('survivor', '别的句子'))
+  const begin = barrier(), ready = barrier()
+  const read = mysqlRetrieval(db, { ...model, async query(text) {
+    begin.open(); await ready.wait
+    return model.query(text)
+  } }, () => now, { eligibility: 'revision', strategy: 'graph', efSearch: 40 })
+  await read.rebuildCache(s)
+  const pending = read.search(s, q, { mode: 'vector' })
+  await begin.wait
+  try {
+    for (let i = 0; i < 21; i++) await mutate.invalidate(s, String(i), i % 2 ? 'revoke' : 'delete')
+  } finally { ready.open() }
+  assert.deepEqual((await pending).hits.map(r => r.id), ['survivor'])
+})
+
+test('final SQL checks still deny a direct head change without the writer revision protocol', async () => {
+  const s = unique()
+  const read = mysqlRetrieval(db, model, () => now, { eligibility: 'revision', strategy: 'auto' })
+  await read.create(s)
+  for (const id of ['a', 'b']) await read.put(s, doc(id))
+  await read.rebuildCache(s)
+  const old = (await read.search(s, '海滨馆', { mode: 'vector' })).hits.find(h => h.id === 'a')!
+  await sql`update retrieval_head set revoked_at = 0 where scope_id = ${space(s)} and source_id = 'a'`.execute(writer)
+  const answer = await read.search(s, '海滨馆', { mode: 'vector', rerank: async (_, texts) => {
+    assert.equal(texts.length, 1)
+    return [1]
+  } })
+  assert.equal(answer.rerank, 'applied')
+  assert.deepEqual(answer.hits.map(h => h.id), ['b'])
+  await assert.rejects(read.quote(s, old, '海滨馆'), /source_unavailable/)
+})
+
+test('a cold search during manual prewarm cannot launch a competing graph that invalidates it', async () => {
+  const s = unique()
+  const cached = mysqlRetrieval(db, model, () => now, { eligibility: 'revision', strategy: 'auto' })
+  await cached.create(s)
+  await cached.put(s, doc('d'))
+  const warm = await cached.rebuildCache(s, async () => {
+    assert.deepEqual((await cached.search(s, '海滨馆', { mode: 'vector' })).hits.map(h => h.id), ['d'])
+    await cached.settleCache()
+  })
+  assert.equal(warm.count, 1)
+  assert.equal(await cached.settleCache(), 'idle')
+})
