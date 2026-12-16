@@ -32,6 +32,13 @@ function visible(s: Scope, index: string, at: number) {
       and d.valid_from <= ${at} and (d.valid_to is null or d.valid_to > ${at})`
 }
 
+// Internal statement shared with the manual EXPLAIN probe. Both plans enforce identical visibility.
+export function permittedRows(s: Scope, index: string, at: number, sourceFirst: boolean) {
+  return sql<{ id: string, source: string, start: number }>`
+    select ${sourceFirst ? sql`straight_join` : sql``} c.chunk_id as id, c.source_id as source, c.start_offset as start
+    ${visible(s, index, at)} order by c.source_id, c.start_offset`
+}
+
 async function snapshot(db: Db, s: Scope, lock = false) {
   const { rows } = await sql<Snapshot>`select s.index_id as ${sql.id('index')},
     s.chunk_version as chunkVersion, s.vector_version as vectorVersion, s.revision
@@ -133,9 +140,10 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
         eligibility = permittedAt(state, fresh, clock())
       }
       if (!eligibility) {
-        const { rows } = await sql<{ id: string, source: string, start: number }>`
-          select c.chunk_id as id, c.source_id as source, c.start_offset as start
-          ${visible(s, snap.index, clock())} order by c.source_id, c.start_offset`.execute(db)
+        // For a stale snapshot, apply the source interval before touching large chunk
+        // rows. Otherwise MySQL may read every vector page even at 0.1% retention.
+        const stale = state.revision !== snap.revision || state.intervals !== undefined
+        const { rows } = await permittedRows(s, snap.index, clock(), stale).execute(db)
         const ids = new Uint32Array(rows.length), ties: string[] = []
         for (const [i, r] of rows.entries()) {
           const id = state.ids.get(r.id)

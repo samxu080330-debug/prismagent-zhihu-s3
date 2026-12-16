@@ -7,7 +7,7 @@ from pathlib import Path
 from check_stress import digest, np, permutation, read
 
 
-def verify(folder, matrices, core_only, recovery=False):
+def verify(folder, matrices, core_only, recovery=False, join_order=False):
     variants = ["mysql", "cached-exact", "cached-auto", "int8x4", "binaryx16"]
     revision = ["rev-exact", "rev-auto", "rev-int8x4", "rev-binaryx16"]
     totals = []
@@ -123,6 +123,31 @@ def verify(folder, matrices, core_only, recovery=False):
                 assert len(set(ids) & set(gold)) / expected == row["recall10"]
                 checked += len(ids)
             restarted = dict(restartQueries=49, restartIds=checked, restartForbidden=0)
+        if join_order:
+            trial = read(folder, f"mysql-{n}-order.json")
+            assert trial["n"] == n and trial["revoked"] == len(dead) and len(trial["results"]) == 16
+            for f in fractions:
+                samples = [r for r in trial["results"] if r["fraction"] == f]
+                eligible = set(order[:round(f*n)]) - dead
+                assert [r["sourceFirst"] for r in samples] == [False, True, True, False]
+                assert len({r["ids"] for r in samples}) == 1
+                assert all(r["returned"] == len(eligible) and math.isfinite(r["ms"]) and
+                           r["ms"] > 0 and len(r["ids"]) == 64 for r in samples)
+            restarted.update(orderProbes=16, consistentIdDigests=True)
+            fallback = read(folder, f"mysql-{n}-fallback.json")
+            assert fallback["n"] == n and fallback["cache"]["count"] == n - len(dead)
+            assert [r["fraction"] for r in fallback["records"]] == fractions
+            for j, row in enumerate(fallback["records"]):
+                allowed = order[:round(n*row["fraction"])]
+                active = np.array([i for i in allowed if i not in dead])
+                assert row["top"] == row["truth"] and row["qid"] == 24 + j
+                assert math.isfinite(row["ms"]) and row["ms"] > 0
+                assert len(set(row["top"])) == len(row["top"]) == min(10, len(active))
+                assert set(row["top"]) <= set(active)
+                if matrices:
+                    exact = active[np.lexsort((active, -scores[active, j]))[:10]]
+                    assert exact.tolist() == row["truth"]
+            restarted.update(fallbackQueries=4, fallbackMatches=4)
         totals.append({"n": n, "methods": len(modes), "truthSets": len(truth),
                        "measuredQueries": comparisons, "checkedIds": returned, "forbidden": 0,
                        "revocationQueries": checks, "returnedAfterRevocation": checked_totals,
@@ -138,6 +163,7 @@ if __name__ == "__main__":
     parser.add_argument("--without-vectors", action="store_true")
     parser.add_argument("--core-only", action="store_true", help="Only verify runs using the row-by-row authority check")
     parser.add_argument("--recovery", action="store_true", help="Also verify reads during and after restart")
+    parser.add_argument("--order", action="store_true", help="Also verify the SQL plan comparisons")
     args = parser.parse_args()
     matrices = None
     if not args.without_vectors:
@@ -147,4 +173,4 @@ if __name__ == "__main__":
         corpus = np.memmap(args.directory / "vectors.f32", dtype="<f4", mode="r", shape=(100000, 512))
         questions = np.fromfile(args.directory / "queries.f32", dtype="<f4").reshape(120, 512)
         matrices = corpus, questions.astype(np.float64)
-    print(json.dumps(verify(args.directory, matrices, args.core_only, args.recovery), indent=2))
+    print(json.dumps(verify(args.directory, matrices, args.core_only, args.recovery, args.order), indent=2))
