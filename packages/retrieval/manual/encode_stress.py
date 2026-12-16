@@ -158,8 +158,19 @@ if __name__ == "__main__":
     p.add_argument("--threads", type=int, default=6, choices=range(1, 33))
     p.add_argument("--batch", type=int, default=16, choices=range(1, 65))
     p.add_argument("--corpus-only", action="store_true")
+    p.add_argument("--export-text", action="store_true")
     args = p.parse_args()
-    if args.corpus_only:
+    dest = args.output.resolve()
+    if dest.is_relative_to(Path(__file__).resolve().parents[3]):
+        raise ValueError("use_directory_outside_checkout")
+    if args.export_text:
+        metadata = json.loads((dest / "metadata.json").read_text("utf8"))
+        raw = "".join(sample(i)[0] + "\n" for i in range(N)).encode("utf-8")
+        if hashlib.sha256(raw).hexdigest() != metadata["sha256"]:
+            raise ValueError("invalid_text_digest")
+        with (dest / "texts.txt").open("xb") as f:
+            f.write(raw)
+    elif args.corpus_only:
         print(corpus())
     else:
-        generate(args.output.resolve(), args.threads, args.batch)
+        generate(dest, args.threads, args.batch)
