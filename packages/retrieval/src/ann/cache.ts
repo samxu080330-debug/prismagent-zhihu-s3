@@ -1,12 +1,16 @@
 import { AnnIndex, Dense, type IndexOptions, type Options } from './index.ts'
-import { fromBlob, space, time, uint } from '../types.ts'
+import { fromBlob, space, tieKey, time, uint } from '../types.ts'
 import type { Scope, Snapshot } from '../types.ts'
 
 export interface CacheOptions extends Omit<IndexOptions, 'buildGraph'>, Options {
   // Rebuild cooperatively on a later request. No idle timer or service.
   refreshMs?: number
+  // Opt in only when every writer advances the scope revision in the same transaction.
+  eligibility?: 'rows' | 'revision'
 }
-export interface CacheRow { key: string, source: string, embedding: Buffer }
+export interface CacheRow { key: string, source: string, embedding: Buffer, start: number, untilMs: number | null }
+export interface CacheInput { rows: CacheRow[], nextStart: number | null }
+interface Intervals { ends: Float64Array, ties: string[], nextStart: number }
 export interface ReadyCache {
   scope: string
   index: string
@@ -17,13 +21,28 @@ export interface ReadyCache {
   bySource: Map<string, number[]>
   ann: AnnIndex
   keys: string[]
+  intervals?: Intervals
 }
 
 export function isCurrent(state: ReadyCache, s: Scope, snap: Snapshot) {
   return state.scope === space(s) && state.index === snap.index && state.grant === s.grant
 }
 
-// One scope per slot. It contains opaque IDs and vectors only; original bodies never enter a graph.
+// Only the rows eligible when the snapshot was built are present. No early activation
+// on clock rollback, and no missed additions at the first future valid_from boundary.
+export function permittedAt(state: ReadyCache, fresh: Snapshot, at: number) {
+  const periods = state.intervals
+  if (!periods || fresh.index !== state.index || fresh.revision !== state.revision ||
+      time(at) < state.createdAt || at >= periods.nextStart) return undefined
+  const ids = new Uint32Array(periods.ends.length)
+  let n = 0
+  for (let i = 0; i < periods.ends.length; i++) {
+    if (at < periods.ends[i]) ids[n++] = i
+  }
+  return { ids: ids.subarray(0, n), ties: periods.ties }
+}
+
+// One scope per slot. IDs, optional validity metadata and vectors only. No original bodies.
 export class VectorCache {
   private state?: ReadyCache
   private ticket = 0
@@ -49,10 +68,13 @@ export class VectorCache {
     }
     for (const i of this.state.bySource.get(source) ?? []) this.state.ann.mark(i)
   }
-  async replace(s: Scope, snap: Snapshot, dimensions: number, at: number, load: () => Promise<CacheRow[]>,
+  async replace(s: Scope, snap: Snapshot, dimensions: number, at: number, load: () => Promise<CacheInput>,
     current: () => Promise<Snapshot | null>, progress?: (n: number) => void | Promise<void>) {
-    const token = ++this.ticket, rows = await load()
+    const token = ++this.ticket, { rows, nextStart } = await load()
     const ids = new Map<string, number>(), keys: string[] = [], bySource = new Map<string, number[]>()
+    const intervals: Intervals | undefined = this.options.eligibility === 'revision' ? {
+      ends: new Float64Array(rows.length), ties: [], nextStart: nextStart === null ? Infinity : time(nextStart),
+    } : undefined
     const data = new Float32Array(rows.length * dimensions)
     for (const [i, row] of rows.entries()) {
       if (ids.has(row.key)) throw Error('duplicate_chunk')
@@ -61,6 +83,10 @@ export class VectorCache {
       const bucket = bySource.get(row.source) ?? []
       bucket.push(i)
       bySource.set(row.source, bucket)
+      if (intervals) {
+        intervals.ends[i] = row.untilMs === null ? Infinity : time(row.untilMs)
+        intervals.ties.push(tieKey(row.source, uint(row.start, 0)))
+      }
       data.set(fromBlob(row.embedding, dimensions), i * dimensions)
     }
     rows.length = 0
@@ -75,7 +101,7 @@ export class VectorCache {
       throw Error('cache_rebuild_conflict')
     }
     this.state = { scope: space(s), index: snap.index, revision: snap.revision, grant: s.grant,
-      createdAt: at, ids, keys, bySource, ann }
+      createdAt: at, ids, keys, bySource, ann, intervals }
     return { count: ann.count, bytes: ann.bytes, format: ann.format, fingerprint: ann.graph?.fingerprint() }
   }
 }

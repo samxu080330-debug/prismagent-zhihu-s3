@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { VectorCache, type CacheOptions, type CacheRow } from './ann/cache.ts'
+import { permittedAt, VectorCache, type CacheOptions, type CacheRow } from './ann/cache.ts'
 import { sql, type Transaction } from 'kysely'
 import type { Db, Database } from '@prism/db'
 import { CHUNK_VERSION, prepare, type Indexed } from './chunk.ts'
@@ -67,9 +67,13 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
     assertEncoder(snap, encoder)
     const at = time(clock())
     return cache.replace(s, snap, encoder.dimensions, at, async () => {
-      const { rows } = await sql<CacheRow>`select c.chunk_id as ${sql.id('key')}, c.source_id as source, c.embedding
+      const { rows } = await sql<CacheRow>`select c.chunk_id as ${sql.id('key')}, c.source_id as source, c.embedding,
+        c.start_offset as start, d.valid_to as untilMs
         ${visible(s, snap.index, at)} order by c.source_id, c.start_offset`.execute(db)
-      return rows
+      if (cache.options.eligibility !== 'revision') return { rows, nextStart: null }
+      const { rows: [future] } = await sql<{ nextStart: number | null }>`select min(d.valid_from) as nextStart
+        ${current} where ${identity(s)} and ${live} and d.valid_from > ${at}`.execute(db)
+      return { rows, nextStart: future.nextStart }
     }, () => snapshot(db, s), progress)
   }
 
@@ -115,23 +119,34 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
       const state = cache.read(s, snap)
       if (!state || cache.due(clock())) refreshInBackground(s)
       if (!state) return exact(s, snap, query)
-      const { rows } = await sql<{ id: string, source: string, start: number }>`
-        select c.chunk_id as id, c.source_id as source, c.start_offset as start
-        ${visible(s, snap.index, clock())} order by c.source_id, c.start_offset`.execute(db)
-      const permitted = new Uint32Array(rows.length), ties = new Map<string, string>()
-      for (const [i, r] of rows.entries()) {
-        const id = state.ids.get(r.id)
-        // Newly eligible or changed material must not disappear behind an old cache.
-        if (id === undefined || state.ann.tombstones[id]) return exact(s, snap, query)
-        permitted[i] = id
-        ties.set(r.id, tieKey(r.source, r.start))
+      let eligibility: ReturnType<typeof permittedAt>
+      if (state.intervals) {
+        // The encoder may have awaited for a long time. Pin a new authority read here.
+        const fresh = await snapshot(db, s)
+        if (!fresh || fresh.index !== snap.index) return []
+        eligibility = permittedAt(state, fresh, clock())
       }
-      const short = state.ann.shortlist(query, permitted, 20, cache.options)
+      if (!eligibility) {
+        const { rows } = await sql<{ id: string, source: string, start: number }>`
+          select c.chunk_id as id, c.source_id as source, c.start_offset as start
+          ${visible(s, snap.index, clock())} order by c.source_id, c.start_offset`.execute(db)
+        const ids = new Uint32Array(rows.length), ties: string[] = []
+        for (const [i, r] of rows.entries()) {
+          const id = state.ids.get(r.id)
+          // Newly eligible or changed material must not disappear behind an old cache.
+          if (id === undefined || state.ann.tombstones[id]) return exact(s, snap, query)
+          ids[i] = id
+          ties[id] = tieKey(r.source, r.start)
+        }
+        eligibility = { ids, ties }
+      }
+      const { ids, ties } = eligibility
+      const short = state.ann.shortlist(query, ids, 20, cache.options)
       if (state.ann.format !== 'float32') {
         if (short.method === 'exact' && cache.options.strategy !== 'exact') return exact(s, snap, query)
         return exact(s, snap, query, short.rows.map(r => state.keys[r.id]))
       }
-      return short.rows.map(r => ({ key: state.keys[r.id], score: r.score, tie: ties.get(state.keys[r.id]) }))
+      return short.rows.map(r => ({ key: state.keys[r.id], score: r.score, tie: ties[r.id] }))
     },
     async resolve(s, index, keys) {
       if (!keys.length) return []

@@ -329,3 +329,75 @@ test('simultaneous cold reads share a pending refresh and only return current or
   assert.ok(queries.every(r => r.hits.length === 1 && r.hits[0].text === doc('a').text))
   assert.equal(await cached.settleCache(), 'ready')
 })
+
+for (const format of ['float32', 'int8', 'binary'] as const) {
+  test(format + ' revision guard handles intervals, rollback, new active versions and final rechecks', async () => {
+    const s = unique()
+    let t = 11
+    const read = mysqlRetrieval(db, model, () => t, {
+      eligibility: 'revision', strategy: 'exact', format, factor: 8,
+    })
+    await read.create(s)
+    await read.put(s, doc('a', '东岸书馆', { validTo: 13 }))
+    await read.put(s, doc('b', '西岸书馆', { validFrom: 14, validTo: null }))
+    await read.put(s, doc('c', '近岸书馆', { validFrom: 8, validTo: 10 }))
+    await read.put(s, doc('d', '流动书馆', { validTo: null }))
+    const ids = async () => (await read.search(s, '书馆', { mode: 'vector' })).hits
+      .map(h => h.id + h.version).sort()
+    assert.equal((await read.rebuildCache(s)).count, 2)
+    assert.deepEqual(await ids(), ['a1', 'd1'])
+    t = 9
+    assert.deepEqual(await ids(), ['c1'])
+    t = 13
+    assert.deepEqual(await ids(), ['d1'])
+    t = 14
+    assert.deepEqual(await ids(), ['b1', 'd1'])
+    await read.rebuildCache(s)
+    await mutate.put(s, doc('b', '西岸书馆改址', { version: 2, validTo: null }))
+    assert.deepEqual(await ids(), ['b2', 'd1'])
+    await read.rebuildCache(s)
+    const found = await read.search(s, '书馆', { mode: 'vector', timeoutMs: 5000, rerank: async () => {
+      await mutate.invalidate(s, 'b', 'delete')
+      return [1, 2]
+    } })
+    assert.deepEqual(found.hits.map(r => r.id), ['d'])
+    await mutate.rotateGrant(s, 10)
+    assert.deepEqual(await ids(), [])
+  })
+}
+
+test('revalidate the revision after encoding so revoked leaders cannot crowd out the legal top 20', async () => {
+  const s = unique(), q = '登记本原句'
+  await api.create(s)
+  for (let i = 0; i < 21; i++) await api.put(s, doc(String(i), q))
+  await api.put(s, doc('survivor', '别的句子'))
+  const begin = barrier(), ready = barrier()
+  const read = mysqlRetrieval(db, { ...model, async query(text) {
+    begin.open(); await ready.wait
+    return model.query(text)
+  } }, () => now, { eligibility: 'revision', strategy: 'graph', efSearch: 40 })
+  await read.rebuildCache(s)
+  const pending = read.search(s, q, { mode: 'vector' })
+  await begin.wait
+  try {
+    for (let i = 0; i < 21; i++) await mutate.invalidate(s, String(i), i % 2 ? 'revoke' : 'delete')
+  } finally { ready.open() }
+  assert.deepEqual((await pending).hits.map(r => r.id), ['survivor'])
+})
+
+test('final SQL checks still deny a direct head change without the writer revision protocol', async () => {
+  const s = unique()
+  const read = mysqlRetrieval(db, model, () => now, { eligibility: 'revision', strategy: 'auto' })
+  await read.create(s)
+  for (const id of ['a', 'b']) await read.put(s, doc(id))
+  await read.rebuildCache(s)
+  const old = (await read.search(s, '海滨馆', { mode: 'vector' })).hits.find(h => h.id === 'a')!
+  await sql`update retrieval_head set revoked_at = 0 where scope_id = ${space(s)} and source_id = 'a'`.execute(writer)
+  const answer = await read.search(s, '海滨馆', { mode: 'vector', rerank: async (_, texts) => {
+    assert.equal(texts.length, 1)
+    return [1]
+  } })
+  assert.equal(answer.rerank, 'applied')
+  assert.deepEqual(answer.hits.map(h => h.id), ['b'])
+  await assert.rejects(read.quote(s, old, '海滨馆'), /source_unavailable/)
+})

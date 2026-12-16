@@ -2,6 +2,7 @@ import { connect, type Db } from '@prism/db'
 import { sql, type RawBuilder } from 'kysely'
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { CHUNK_VERSION, chunks, mysqlRetrieval, type CacheOptions, type Encoder } from '../../../retrieval/src/index.ts'
 import { migrateRetrieval } from '../../../retrieval/src/migrate.ts'
 import { asBlob, keyOf, sha256, space } from '../../../retrieval/src/types.ts'
@@ -10,19 +11,25 @@ import { scan, type Dense } from '../../../retrieval/src/ann/index.ts'
 import { calibrationSize, deadIds, fractions, loadCorpus, machine, permutation } from './bench-data.ts'
 import { mean, quantile, recall } from './metrics.ts'
 
-const scopeFor = (n: number) => ({ owner: 'local-benchmark-only', matter: 'sim-' + n,
+const scopeFor = (n: number, revision = false) => ({ owner: 'local-benchmark-only', matter: (revision ? 'rev-' : 'sim-') + n,
   topic: 1, purpose: 'scale', grant: 1 })
 const id = (i: number) => String(i).padStart(6, '0')
 const strategies: [string, CacheOptions?][] = [
   ['mysql'], ['cached-exact', { strategy: 'exact' }], ['cached-auto', { strategy: 'auto' }],
   ['int8x4', { strategy: 'exact', format: 'int8', factor: 4 }],
   ['binaryx16', { strategy: 'exact', format: 'binary', factor: 16 }],
+  ['rev-rows', { strategy: 'exact', eligibility: 'rows' }],
+  ['rev-exact', { strategy: 'exact', eligibility: 'revision' }],
+  ['rev-auto', { strategy: 'auto', eligibility: 'revision' }],
+  ['rev-int8x4', { strategy: 'exact', format: 'int8', factor: 4, eligibility: 'revision' }],
+  ['rev-binaryx16', { strategy: 'exact', format: 'binary', factor: 16, eligibility: 'revision' }],
 ]
 
 // This test-only loader avoids 100,000 single-row inference and transaction round trips.
 // Every row uses the same key derivation, BLOB representation, chunker and version as the package.
-async function populate(db: Db, encoder: Encoder, data: Dense, texts: string[], order: Uint32Array) {
-  const n = data.count, s = scopeFor(n), sid = space(s)
+async function populate(db: Db, encoder: Encoder, data: Dense, texts: string[], order: Uint32Array,
+  revision: boolean) {
+  const n = data.count, s = scopeFor(n, revision), sid = space(s)
   const owner = mysqlRetrieval(db, encoder, () => 0)
   const snap = await owner.create(s)
   const { rows: [existing] } = await sql<{ n: number }>`select count(*) n from retrieval_source
@@ -58,9 +65,18 @@ async function populate(db: Db, encoder: Encoder, data: Dense, texts: string[], 
   return { n, importMs: performance.now() - started }
 }
 
+// In a fresh process, keep the reference matrix and corpus alive on both sides.
+// RSS can include allocator reservations, so report heap + ArrayBuffers separately.
+async function retained() {
+  if (!global.gc) return
+  for (let i = 0; i < 3; i++) { await nextTurn(); global.gc() }
+  const { heapUsed, arrayBuffers, rss } = process.memoryUsage()
+  return { heapUsed, arrayBuffers, rss, tracked: heapUsed + arrayBuffers }
+}
+
 async function evaluate(db: Db, encoder: Encoder, data: Dense, questions: string[], order: Uint32Array,
   texts: string[], step: string) {
-  const n = data.count, scope = scopeFor(n), sid = space(scope)
+  const n = data.count, scope = scopeFor(n, step.startsWith('rev-')), sid = space(scope)
   const variant = strategies.find(([name]) => name === step)
   if (!variant) throw Error('unknown_method')
   let at = 0, query: Float32Array | undefined
@@ -71,10 +87,15 @@ async function evaluate(db: Db, encoder: Encoder, data: Dense, questions: string
   const { rows: [status] } = await sql<{ n: number, revoked: number }>`select count(*) n, count(revoked_at) revoked
     from retrieval_head where scope_id = ${sid}`.execute(db)
   if (status.n !== n || status.revoked) throw Error('wrong_initial_state')
+  const baseline = await retained()
   const start = performance.now()
   const cache = variant[1] ? await api.rebuildCache(scope) : undefined
   if (cache && cache.count !== n) throw Error('cache_not_complete')
   const buildMs = performance.now() - start
+  const loaded = await retained()
+  const memory = loaded && baseline ? {
+    baseline, loaded, trackedDelta: loaded.tracked - baseline.tracked, rssDelta: loaded.rss - baseline.rss,
+  } : undefined
   const results = []
   for (const fraction of fractions(n)) {
     const count = Math.round(n * fraction)
@@ -98,16 +119,18 @@ async function evaluate(db: Db, encoder: Encoder, data: Dense, questions: string
     console.error(JSON.stringify(report))
     results.push({ ...report, rows })
   }
-  return { results, cache, buildMs, nodePeak: process.resourceUsage().maxRSS * 1024 }
+  return { results, cache, buildMs, memory, nodePeak: process.resourceUsage().maxRSS * 1024 }
 }
 
 // One independent writer invalidates exactly ten percent using a single atomic scope revision.
 // Intentionally do not notify the reader's graph. MySQL must win even with a stale cache.
-async function revoke(db: Db, encoder: Encoder, data: Dense, questions: string[], order: Uint32Array) {
-  const n = data.count, scope = scopeFor(n), sid = space(scope), dead = deadIds(n)
+async function revoke(db: Db, encoder: Encoder, data: Dense, questions: string[], order: Uint32Array,
+  revision: boolean) {
+  const n = data.count, scope = scopeFor(n, revision), sid = space(scope), dead = deadIds(n)
   const ids = new Set(dead), other = connect()
   let at = 0
-  const api = mysqlRetrieval(db, encoder, () => at, { strategy: 'exact' })
+  const api = mysqlRetrieval(db, encoder, () => at, revision
+    ? { strategy: 'auto', eligibility: 'revision' } : { strategy: 'exact' })
   const before = await api.rebuildCache(scope)
   if (before.count !== n) throw Error('unexpected_start_count')
   try {
@@ -129,15 +152,17 @@ async function revoke(db: Db, encoder: Encoder, data: Dense, questions: string[]
     const count = Math.round(n * fraction), allow = new Set(order.slice(0, count))
     at = n - count
     let total = 0, stale = 0, outside = 0
+    const returnedIds: number[][] = []
     for (const q of questions.slice(calibrationSize, calibrationSize + 12)) {
       const results = (await api.search(scope, q, { mode: 'vector', limit: 10 })).hits
+      returnedIds.push(results.map(h => Number(h.id)))
       total += results.length
       stale += results.filter(h => ids.has(Number(h.id))).length
       outside += results.filter(h => !allow.has(Number(h.id))).length
       const expected = Math.min(10, [...allow].filter(i => !ids.has(i)).length)
       if (results.length !== expected) throw Error('no_results_or_partial')
     }
-    checks.push({ fraction, total, stale, outside })
+    checks.push({ fraction, total, stale, outside, returnedIds })
   }
   at = 0
   const after = await api.rebuildCache(scope)
@@ -157,8 +182,9 @@ if (import.meta.main) {
     await migrateRetrieval(db)
     const info = (await sql`select version() as version, @@ngram_token_size as ngram,
       @@innodb_buffer_pool_size as bufferBytes`.execute(db)).rows[0]
-    const result = step === 'setup' ? await populate(db, model.encoder, data, texts, order)
-      : step === 'revoke' ? await revoke(db, model.encoder, data, meta.queries, order)
+    const revision = step.startsWith('rev-')
+    const result = ['setup', 'rev-setup'].includes(step) ? await populate(db, model.encoder, data, texts, order, revision)
+      : ['revoke', 'rev-revoke'].includes(step) ? await revoke(db, model.encoder, data, meta.queries, order, revision)
       : await evaluate(db, model.encoder, data, meta.queries, order, texts, step)
     writeFileSync(join(dir, 'mysql-' + n + '-' + step + '.json'),
       JSON.stringify({ ...result, machine: machine(), info, python: model.stats(), n, step }))
