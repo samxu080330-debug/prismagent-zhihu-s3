@@ -10,7 +10,7 @@ export function reconcilePilot(book: Ledger, evidence: { requests: number, token
     const rows = db.prepare('SELECT label,state,usage FROM calls').all()
     if (![requests, tokens, displayedFen].every(x => Number.isSafeInteger(x) && x > 0) ||
       rows.length !== requests || rows.some(r => !['settled', 'pending'].includes(String(r.state))) ||
-      rows.some(r => !/^(probe$|[12]-1-(P|B1)\/)/.test(String(r.label))) ||
+      rows.some(r => !/^(probe$|13-[12]-(P|B1)\/)/.test(String(r.label))) ||
       db.prepare('SELECT 1 FROM statement').get()) throw new Error('inconsistent_statement')
     let known = 0, missing = 0
     for (const row of rows) {

@@ -177,7 +177,7 @@ test('对话和三档任务上限，先耗尽次数、时间或动作即停', ()
     { mode: 'task', tier: 'standard', funding: 'team' }, { mode: 'task', tier: 'deep', funding: 'personal' },
   ]
   assert.deepEqual(profiles.map(limitsFor), [
-    { calls: 2, actions: 4, costMicroCny: 80_000, deadlineMs: 8_000 },
+    { calls: 5, actions: 17, costMicroCny: 80_000, deadlineMs: 20_000 },
     { calls: 8, actions: 32, costMicroCny: 300_000, deadlineMs: 120_000 },
     { calls: 30, actions: 120, costMicroCny: 1_000_000, deadlineMs: 480_000 },
     { calls: 100, actions: 400, costMicroCny: 3_000_000, deadlineMs: 1_500_000 },

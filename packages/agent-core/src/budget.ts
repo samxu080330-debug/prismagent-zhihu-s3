@@ -4,8 +4,11 @@ import type {
   BillingIdentity, Funding, ModelCall, Quote, Receipt, RunBudget, RunProfile, TokenUsage,
 } from './ports.ts'
 
+export const chatLimits = { toolSteps: 4, firstMs: 8_000, totalMs: 20_000 }
 const limits = {
-  chat: { calls: 2, actions: 4, costMicroCny: 80_000, deadlineMs: 8_000 },
+  // 每步仍至多四个动作。留一个调用和一个动作给无工具补答，重试也占用调用数。
+  chat: { calls: chatLimits.toolSteps + 1, actions: chatLimits.toolSteps * 4 + 1,
+    costMicroCny: 80_000, deadlineMs: chatLimits.totalMs },
   quick: { calls: 8, actions: 32, costMicroCny: 300_000, deadlineMs: 120_000 },
   standard: { calls: 30, actions: 120, costMicroCny: 1_000_000, deadlineMs: 480_000 },
   deep: { calls: 100, actions: 400, costMicroCny: 3_000_000, deadlineMs: 1_500_000 },
@@ -97,11 +100,12 @@ export function reserve(
   }
   if (run.frozen) return { kind: 'denied', reason: 'frozen' }
   const remaining = limit.deadlineMs - integer(activeMs)
-  if (remaining <= 0 || (key.attempt === 2 && remaining < 5_000)) return { kind: 'denied', reason: 'time' }
+  if (remaining <= 0 || (profile.mode === 'task' && key.attempt === 2 && remaining < 5_000)) return { kind: 'denied', reason: 'time' }
   if (integer(run.calls) >= limit.calls) return { kind: 'denied', reason: 'calls' }
   if (integer(run.actions) >= limit.actions) return { kind: 'denied', reason: 'actions' }
   if (key.attempt === 1) {
-    if (latest || (profile.mode === 'chat' && run.calls > 0)) return { kind: 'denied', reason: 'conflict' }
+    if (latest || (profile.mode === 'chat' && (run.money.pending > 0 || run.money.reserved > 0 ||
+      key.step > run.actions + 1 || key.step === 1 && run.calls > 0))) return { kind: 'denied', reason: 'conflict' }
   } else if (!latest || (latest.state !== 'settled' && !(profile.mode === 'task' && latest.state === 'pending'))) {
     return { kind: 'denied', reason: 'conflict' }
   }

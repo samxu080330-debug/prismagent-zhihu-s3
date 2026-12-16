@@ -15,6 +15,7 @@ export type Authority = Omit<PolicyContext, 'nowMs' | 'readableRefs' | 'askable'
 export type EndAction = Extract<Action, { name: 'answer' | 'ask_user' | 'request_permission' | 'report' }>
 export interface ToolIdentity { name: string, digest: string, resultVersion: number }
 interface Checks {
+  intermediate?: boolean
   retry?: boolean
   plan?: readonly string[]
   completed?: readonly string[]
@@ -116,7 +117,7 @@ export async function checkActions(turn: BoundTurn, batch: { invocation: string,
   const calls = decodeCalls(batch.calls, profile.mode)
   const last = calls.at(-1)!.call
   const outcome = disposition(last.name, profile.mode)
-  if (profile.mode === 'chat' && outcome !== 'end') throw new Error('missing_end')
+  if (profile.mode === 'chat' && outcome !== 'end' && !options.intermediate) throw new Error('missing_end')
   await turn.verify()
   const projected = projection(ctx)
   const actions: CheckedAction[] = []

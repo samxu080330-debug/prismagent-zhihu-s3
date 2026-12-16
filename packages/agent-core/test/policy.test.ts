@@ -27,10 +27,12 @@ const search = {
   platform: 'zhihu', query: '读研成本',
 } as const
 
-test('按模式筛出动作，权限未变时目录稳定，委派不开，读取只给任务', () => {
+test('按模式筛选。对话仅开放已授权本地读取，检索与原文授权仍只给任务', () => {
   assert.deepEqual(allowedActions(chat, context), ['answer', 'ask_user', 'request_permission', 'propose'])
   assert.deepEqual(allowedActions(task, context), ['ask_user', 'request_permission', 'propose', 'plan', 'report'])
-  assert.deepEqual(allowedTools(chat, context), [])
+  assert.deepEqual(allowedTools(chat, context), ['locate_quote'])
+  assert.deepEqual(allowedTools(chat, { ...context, allowedTools: [] }), [])
+  assert.deepEqual(allowedTools(chat, { ...context, role: 'expert' }), [])
   assert.deepEqual(allowedTools(task, context), ['locate_quote', 'search', 'read_source'])
   assert.deepEqual(allowedActions(task, { ...context, nowMs: 110 }), allowedActions(task, context))
   assert.equal(checkAction(chat, context, { kind: 'plan' }), 'action_denied')

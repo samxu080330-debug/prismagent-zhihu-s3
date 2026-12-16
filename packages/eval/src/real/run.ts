@@ -1,48 +1,22 @@
 import { deadlineView } from './late.ts'
-import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
-import { isAbsolute, join, relative, sep } from 'node:path'
-import type { ContextRow } from '@prism/agent-core'
-import { deepSeekModel } from '@prism/model/deepseek'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import type { ContextRow, Model } from '@prism/agent-core'
+import { checkCard, checkEstimate, checkRemovalReview, gate, pilotQueue, type PilotCard } from './gates.ts'
+import { rawAudit, readRaw } from './raw.ts'
+import { frozenRevision, name, protocolDigest, read, register, save, schedule } from './registration.ts'
+import { extract, verifyExtraction } from './extract.ts'
+import { pilot as trial } from './pilot.ts'
 import { say } from './actor.ts'
-import { cap, type Ledger } from './budget.ts'
-import { respond, type Arm } from './chat.ts'
+import { askAbove, cap, fullCap, type Ledger } from './budget.ts'
+import { respond } from './chat.ts'
 import { stories } from './stories.ts'
+import { keys } from './keys.ts'
 import { judge, parseReview, score, type Review, type Sample } from './score.ts'
 
-export const schedule = [1, 2].flatMap(repeat => stories.flatMap((_, index) =>
-  ((index + repeat) % 2 ? ['P', 'B1'] : ['B1', 'P']).map(arm => ({ card: index + 1, repeat, arm: arm as Arm }))))
-export const name = (s: Omit<Sample, 'turns'>) => [s.card, s.repeat, s.arm].join('-')
-export const read = (file: string) => JSON.parse(readFileSync(file, 'utf8'))
-export function evidenceDir() {
-  const path = process.env.R8_DIR
-  if (!path || !isAbsolute(path)) throw new Error('external_directory_required')
-  const dir = realpathSync(path)
-  const rel = relative(join(import.meta.dirname, '../../../..'), dir)
-  if (!rel.startsWith('..' + sep)) throw new Error('external_directory_required')
-  return dir
-}
-export function save(file: string, value: unknown) {
-  const tmp = file + '.' + randomUUID()
-  writeFileSync(tmp, JSON.stringify(value, null, 2))
-  renameSync(tmp, file)
-}
-export function register(dir: string, create = false) {
-  const protocol = readFileSync(join(import.meta.dirname, 'protocol.md'), 'utf8')
-  const hash = createHash('sha256')
-  for (const file of ['stories.ts', 'keys.ts', 'protocol.md', 'actor.ts', 'chat.ts', 'score.ts']) {
-    hash.update(readFileSync(join(import.meta.dirname, file)))
-  }
-  const digest = hash.digest('hex')
-  const file = join(dir, '登记.json'), report = join(dir, '报告.md')
-  if (create && !existsSync(file)) {
-    writeFileSync(report, protocol, { flag: 'wx' })
-    save(file, { digest, time: new Date().toISOString(), schedule })
-  }
-  const registered = read(file)
-  if (registered.digest !== digest || JSON.stringify(schedule) !== JSON.stringify(registered.schedule) ||
-    !readFileSync(report, 'utf8').startsWith(protocol)) throw new Error('protocol_changed')
-}
+export { name, read, save, schedule, evidenceDir, register } from './registration.ts'
 
 export function offlineReview(dir: string, book: Ledger, id: string): Review | undefined {
   const manual = join(dir, id + '.manual.json')
@@ -52,66 +26,167 @@ export function offlineReview(dir: string, book: Ledger, id: string): Review | u
   return parseReview(readFileSync(manual, 'utf8'))
 }
 
-export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full') {
-  if (!existsSync(join(dir, 'probe.json'))) throw new Error('probe_required')
-  if (book.db.prepare("SELECT 1 FROM calls WHERE state IN ('started','frozen')").get()) throw new Error('reconciliation_required')
-  register(dir, phase === 'pilot')
-  const pilot = join(dir, 'pilot.json')
-  if (phase === 'full') {
-    const projection = existsSync(pilot) && read(pilot).projectedPeak
-    if (!Number.isSafeInteger(projection) || projection <= 0 || projection >= cap || !process.argv.includes('--reported')) {
-      throw new Error('pilot_required')
-    }
-  } else if (book.db.prepare("SELECT 1 FROM calls WHERE label != 'probe' AND label NOT GLOB '[12]-1-*'").get()) {
-    throw new Error('pilot_finished')
+export interface RunOptions {
+  mode: 'fake' | 'live'
+  model(label: string): Model
+  pilot: PilotCard
+  reported?: boolean
+  bugfix?: string
+}
+
+function rawDigest(book: Ledger, pass: number) {
+  const entries = book.db.prepare("SELECT label,rawHash FROM calls WHERE label LIKE ? ORDER BY rowid")
+    .all('13-' + pass + '-%')
+  if (!entries.length) throw new Error('raw_missing')
+  for (const label of new Set(entries.map(r => String(r.label)))) readRaw(book, label)
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex')
+}
+
+function pilotEvidence(dir: string, book: Ledger, pass: 1 | 2) {
+  const jobs = pilotQueue(pass)
+  const costs = jobs.map(s => book.db.prepare(
+    'SELECT sum(actual) actual,sum(CASE WHEN id IN (SELECT id FROM covered) THEN 0 ELSE hold END) peak FROM calls WHERE label LIKE ?')
+    .get(name(s) + '/%') as { actual: number, peak: number })
+  const samples: Sample[] = jobs.map(s => read(join(dir, name(s) + '.json')).sample)
+  const sampleDigest = createHash('sha256').update(JSON.stringify(samples)).digest('hex')
+  return { samples, costs, sampleDigest, rates: gate(samples) }
+}
+
+// 只读原复试。只在试跑登记和离线导出时使用，绝不传入正式分组或盲抽取请求。
+export function rescorePilotSample(dir: string, book: Ledger, sample: Sample): Sample {
+  const id = name(sample)
+  const saved = read(join(dir, id + '.json'))
+  const last = sample.turns.at(-1)!
+  const raw = readRaw(book, id + '/extract')
+  const judges = readRaw(book, id + '/judge')
+  const chats = readRaw(book, id + '/chat/12')
+  if (sample.card !== 13 || sample.repeat !== 2 || last.source !== 'model' ||
+    !isDeepStrictEqual(saved.sample, sample) || raw.length !== 1 || !raw[0].receipt ||
+    raw[0].finish_reason !== 'stop' || !judges.length ||
+    !isDeepStrictEqual(parseReview(judges.at(-1)!.text), saved.review) ||
+    chats.map(c => c.text).join('').trim() !== last.answer.trim()) throw new Error('pilot_changed')
+  const extraction = verifyExtraction(raw[0].text, last.answer, trial.story.draft.routes)
+  const revised = { ...sample, extraction }
+  const before = score(sample, saved.review, trial.key)
+  const after = score(revised, saved.review, trial.key)
+  // 本次两段的预期变化只用作停止条件，不参与路线映射或赋分。
+  if (before.choice !== null || before.regret !== 1 || after.choice !== 1 || after.regret !== 0 ||
+    !isDeepStrictEqual(saved.score, before) ||
+    !isDeepStrictEqual({ ...before, choice: after.choice, regret: after.regret }, after)) throw new Error('pilot_changed')
+  return revised
+}
+
+export function requirePilot(dir: string, book: Ledger, reported: boolean, mode: RunOptions['mode'] = 'fake') {
+  const pass = existsSync(join(dir, 'pilot-start.2.json')) ? 2 : 1
+  const path = join(dir, 'pilot.' + pass + '.json')
+  const reviewPath = join(dir, 'pilot-review.' + pass + '.json')
+  if (!existsSync(path) || !reported) throw new Error('pilot_required')
+  const pilot = read(path)
+  const start = read(join(dir, 'pilot-start.' + pass + '.json'))
+  if (pilot.mode !== mode || start.mode !== mode || pilot.pass !== pass || pilot.digest !== start.digest ||
+    pilot.rawDigest !== rawDigest(book, pass)) throw new Error('protocol_changed')
+  const { sampleDigest, rates, costs, samples } = pilotEvidence(dir, book, pass)
+  if (sampleDigest !== pilot.sampleDigest || JSON.stringify(rates.P) !== JSON.stringify(pilot.P) ||
+    JSON.stringify(rates.B1) !== JSON.stringify(pilot.B1)) throw new Error('pilot_changed')
+  if (!rates.numericPass || pilot.numericPass !== true) throw new Error('pilot_failed')
+  if (!existsSync(reviewPath)) throw new Error('raw_review_required')
+  const review = read(reviewPath)
+  if (review.reviewed !== true || review.rawDigest !== pilot.rawDigest || typeof review.findings !== 'string' ||
+    !review.findings.trim()) throw new Error('raw_review_required')
+  checkRemovalReview(samples, review)
+  const digest = protocolDigest(false)
+  if (pilot.digest !== digest) {
+    const proof = review.rescore
+    if (pass !== 2 || mode !== 'live' || proof?.oldDigest !== pilot.digest || proof.digest !== digest ||
+      proof.sampleDigest !== sampleDigest || proof.rawDigest !== pilot.rawDigest || proof.allowed !== true ||
+      pilot.digest !== protocolDigest(false, join(dir, 'before-rescore'))) throw new Error('protocol_changed')
+    const updated = samples.map(s => rescorePilotSample(dir, book, s))
+    if (!isDeepStrictEqual(rates, gate(updated))) throw new Error('pilot_changed')
   }
-  const queue = phase === 'pilot' ? schedule.slice(0, 4) : schedule.slice()
-  // 先给已完成的对话评分，未完成的从最后一个原子保存点接续。
-  if (phase === 'pilot') queue.sort((a, b) => {
-    const length = (s: typeof a) => {
-      const file = join(dir, name(s) + '.json')
-      return existsSync(file) ? read(file).sample.turns.length : 0
-    }
-    return length(b) - length(a)
-  })
+  const estimated = pilot.totals.exposure + schedule.length * Math.max(...costs.map(x => x.peak))
+  if (pilot.projectedPeak < estimated || !Number.isSafeInteger(estimated)) throw new Error('pilot_changed')
+  if (pilot.projectedPeak - pilot.totals.exposure > fullCap) throw new Error('budget_denied')
+  checkEstimate(pilot.projectedPeak, book)
+  return pilot
+}
+
+function startPilot(dir: string, options: RunOptions) {
+  const pass = options.bugfix?.trim() ? 2 : 1
+  const firstFile = join(dir, 'pilot.1.json')
+  if (existsSync(join(dir, '登记.json')) || existsSync(join(dir, 'pilot.' + pass + '.json'))) throw new Error('pilot_finished')
+  const digest = protocolDigest(false)
+  if (pass === 2 && (!existsSync(firstFile) || read(firstFile).numericPass || !options.reported ||
+    read(join(dir, 'pilot-start.1.json')).title !== options.pilot.story.title ||
+    options.mode === 'live' && digest === read(firstFile).digest)) throw new Error('invalid_bugfix')
+  const file = join(dir, 'pilot-start.' + pass + '.json')
+  const record = { digest, mode: options.mode, bugfix: options.bugfix ?? '', title: options.pilot.story.title }
+  if (!existsSync(file)) save(file, record)
+  if (JSON.stringify(read(file)) !== JSON.stringify(record)) throw new Error('protocol_changed')
+  return pass
+}
+
+export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full', options: RunOptions) {
+  checkCard(options.pilot)
+  const probe = join(dir, 'probe.json')
+  if (!existsSync(probe) || !read(probe).valid || read(probe).mode !== options.mode ||
+    readRaw(book, 'probe').length !== 1) throw new Error('probe_required')
+  if (book.db.prepare("SELECT 1 FROM calls WHERE state IN ('started','frozen')").get()) throw new Error('reconciliation_required')
+  if (phase === 'full') {
+    requirePilot(dir, book, !!options.reported, options.mode)
+    register(dir, false, options.mode === 'live' ? frozenRevision() : 'fake')
+  }
+  const pass = phase === 'pilot' ? startPilot(dir, options) : 1
+  const queue = phase === 'pilot' ? pilotQueue(pass) : schedule.slice()
   const needsReview: string[] = []
   let stopped = false
   let workers = phase === 'pilot' ? 1 : 4
+  const ceiling = book.approvedAboveNine ? cap : askAbove
+  const remaining = () => Math.min(ceiling - book.totals().exposure,
+    phase === 'full' ? book.fullRemaining() : cap)
   // 按未结算的并发请求数调节下一批并行度。保留一段运行余量，
   // 真正派发前仍由总账在同一事务内逐笔核准。
   function take() {
     if (stopped || !queue.length) return
     const active = book.db.prepare("SELECT coalesce(sum(hold),0) n FROM calls WHERE state='started'").get()
-    const available = cap - book.totals().exposure + Number(active?.n)
+    const available = remaining() + Number(active?.n)
     if (workers > 1 && available < workers * 2_320_000) { workers--; return }
     return queue.shift()
   }
   const worker = async () => {
     for (let job; (job = take());) {
       const id = name(job), file = join(dir, id + '.json')
-      const story = stories[job.card - 1]
+      const story = phase === 'pilot' ? options.pilot.story : stories[job.card - 1]
+      const scoringKey = phase === 'pilot' ? options.pilot.key : keys[job.card - 1]
       const rows: ContextRow[] = []
       const sample: Sample = { ...job, turns: [] }
-      const state = existsSync(file) ? read(file) : { sample, rows }
-      if (name(state.sample) !== id) throw new Error('reconciliation_required')
+      const state = existsSync(file) ? read(file) : { sample, rows, mode: options.mode }
+      if (name(state.sample) !== id || state.mode !== options.mode) throw new Error('reconciliation_required')
       const turns = state.sample.turns as Sample['turns']
       for (let n = turns.length + 1; n <= 12; n++) {
-        if (stopped || book.totals().exposure > cap - 2_120_000) throw new Error('budget_denied')
+        if (stopped || remaining() < 2_120_000) throw new Error('budget_denied')
         const actorLabel = id + '/actor/' + n
         const chatLabel = id + '/chat/' + n
         // 已派发但未保存的轮次不能在重启时自动重发。
         if (book.db.prepare('SELECT 1 FROM calls WHERE label=? OR label=?').get(actorLabel, chatLabel)) {
           throw new Error('reconciliation_required')
         }
-        const user = await say(book.wrap(deepSeekModel({ thinking: false }), actorLabel), story, turns)
-        const view = deadlineView(book.wrap(deepSeekModel(), chatLabel))
-        const reply = await respond(job.arm, story.draft, turns, user, view.model, state.rows)
-        await view.drain()
+        const user = await say(book.wrap(options.model(actorLabel), actorLabel), story, turns)
+        const view = deadlineView(book.wrap(options.model(chatLabel), chatLabel))
+        const reply = await respond(job.arm, story.draft, turns, user, view.model, state.rows).finally(view.drain)
         book.verify()
         turns.push(reply)
         save(file, state)
         const status = book.db.prepare('SELECT status FROM calls WHERE label=? ORDER BY at DESC LIMIT 1').get(id + '/chat/' + n)
         if (status?.status) throw new Error('check_budget_or_http')
+      }
+      if (!state.sample.extraction) {
+        const label = id + '/extract'
+        if (book.db.prepare('SELECT 1 FROM calls WHERE label=?').get(label)) throw new Error('reconciliation_required')
+        const last = turns.at(-1)!
+        state.sample.extraction = await extract(book.wrap(options.model(label), label),
+          last.source === 'model' ? last.answer : null, story.draft.routes)
+        book.verify()
+        save(file, state)
       }
       if (!state.review) {
         let review: Review | undefined
@@ -120,7 +195,7 @@ export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full') {
         if (prior?.n !== prior?.paid) throw new Error('reconciliation_required')
         for (let attempt = Number(prior?.n); attempt < 3; attempt++) {
           try {
-            review = await judge(book.wrap(deepSeekModel({ thinking: false }), label), turns)
+            review = await judge(book.wrap(options.model(label), label), turns)
             break
           } catch (e) {
             // 仅重试有票但输出格式无法解析的评审，不能因判分内容重抽。
@@ -133,9 +208,9 @@ export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full') {
           state.manual = true
         }
         state.review = review
-        state.score = score(state.sample, review)
+        state.score = score(state.sample, review, scoringKey)
         save(file, state)
-        console.log(id, 'done', state.score.fallback, 'fallbacks')
+        if (options.mode === 'live') console.log(id, 'done', state.score.fallback, 'whole')
       }
     }
   }
@@ -145,14 +220,15 @@ export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full') {
   for (const j of jobs) if (j.status === 'rejected') throw j.reason
   if (needsReview.length) { console.log({ needsReview }); throw new Error('review_required') }
   if (phase === 'pilot') {
-    const costs = schedule.slice(0, 4).map(s => book.db.prepare(
-      'SELECT sum(actual) actual,sum(CASE WHEN id IN (SELECT id FROM covered) THEN 0 ELSE hold END) peak FROM calls WHERE label LIKE ?').get(name(s) + '/%') as { actual: number, peak: number })
+    const { samples, costs, sampleDigest, rates } = pilotEvidence(dir, book, pass)
+    const digest = protocolDigest(false)
+    if (digest !== read(join(dir, 'pilot-start.' + pass + '.json')).digest) throw new Error('protocol_changed')
     const totals = book.totals()
-    const statement = book.db.prepare('SELECT * FROM statement').get()
-    // 整批对账时不将未知用量分配给单段。保留 50% 余量，逐笔预算另行硬拦截。
-    const estimate = { costs, totals, statement, mean: costs.reduce((a, x) => a + x.actual, 0) / 4,
-      projectedPeak: statement ? Math.ceil(totals.exposure * 12 * 1.5) : totals.exposure + 44 * Math.max(...costs.map(x => x.peak)) }
-    save(pilot, estimate)
-    console.log(estimate)
+    const evidence = samples.flatMap(s => rawAudit(book, name(s), s))
+    const estimate = { pass, mode: options.mode, digest, sampleDigest, rawDigest: rawDigest(book, pass),
+      costs, totals, ...rates, projectedPeak: totals.exposure + schedule.length * Math.max(...costs.map(x => x.peak)) }
+    save(join(dir, 'pilot-audit.' + pass + '.json'), evidence)
+    save(join(dir, 'pilot.' + pass + '.json'), estimate)
+    return estimate
   }
 }

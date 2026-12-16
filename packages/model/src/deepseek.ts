@@ -96,7 +96,7 @@ export function deepSeekModel({ thinking = true } = {}) {
       model: flash, messages: [{ role: 'system', content: req.system }, ...req.messages.map(m => wire(m, lookup))],
       stream: true, stream_options: { include_usage: true }, max_tokens: req.maxTokens,
       thinking: { type: thinking ? 'enabled' : 'disabled' }, ...(thinking && { reasoning_effort: req.effort }),
-      ...(req.tools.length && { tools: req.tools, tool_choice: 'auto' }),
+      ...(req.tools.length ? { tools: req.tools, tool_choice: 'auto' } : { tool_choice: 'none' }),
     })
     let response: Response
     try {
