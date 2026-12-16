@@ -4,6 +4,7 @@ import type {
 } from './types.ts'
 import { denied } from './types.ts'
 import { check, instant, validText } from './rules.ts'
+import { withdraw, type Profile, type Schema } from './weights.ts'
 
 export type Grant = { scope: Matter, rights: Rights, turn: string, cutoff: number }
 export type Erasure = {
@@ -13,12 +14,12 @@ export type Erasure = {
 export type Content = { facts: Fact[], decisions: Decision[] }
 // 授权、失效事件和删除清单独立于可恢复的内容。恢复不能把三者一起回滚。
 export type State = Content & {
-  version: number, tick: number, grants: Grant[], erasures: Erasure[], outbox: Invalidation[],
+  version: number, tick: number, grants: Grant[], erasures: Erasure[], outbox: Invalidation[], profiles: Profile[],
 }
 export const empty = (): State => ({
-  version: 0, tick: 0, grants: [], facts: [], decisions: [], erasures: [], outbox: [],
+  version: 0, tick: 0, grants: [], facts: [], decisions: [], erasures: [], outbox: [], profiles: [],
 })
-export type Binding = { scope: Scope, turn: string, term?: Term }
+export type Binding = { scope: Scope, turn: string, term?: Term, preference?: Schema }
 export type Tx = Binding & {
   owner: string, matterVersion: number, now: number, state: State,
   source(id: string): Promise<Source | undefined>
@@ -72,6 +73,7 @@ export function invalidate(tx: Tx, reason: Invalidation['reason'], factIds: stri
     consentVersion: tx.state.version, reason, factIds, decisions: refs,
     targets: ['summary', 'vector', 'cache', 'prior', 'task'],
   }
+  withdraw(tx.state.profiles, event)
   tx.state.outbox.push(event)
 }
 

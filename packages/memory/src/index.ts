@@ -5,11 +5,14 @@ import { archive, replay } from './archive.ts'
 import { deleteDecision, deleteFact } from './erase.ts'
 import { freeze, visible, writeFact } from './facts.ts'
 import { check, known, view } from './rules.ts'
+import { candidate, decide, prior, propose } from './preferences.ts'
+import type { Tradeoff } from './weights.ts'
 import {
   authority, mayRead, noop, sameMatter, setRights, type Driver, type Tx,
 } from './store.ts'
 
 export * from './types.ts'
+export type { Tradeoff, Schema, Proposal, Prior, Weights } from './weights.ts'
 export { day } from './rules.ts'
 export type { Binding } from './store.ts'
 export type Memory = ReturnType<typeof memoryFor>
@@ -90,6 +93,16 @@ export function memoryFor(driver: Driver, notify?: Invalidate) {
     },
     deleteFact: (expected: number, id: string, range: Purge) => change(tx => deleteFact(tx, expected, id, range)),
     deleteDecision: (expected: number, id: string) => change(tx => deleteDecision(tx, expected, id)),
+    proposePreference(expected: number, ref: DecisionRef, input: Tradeoff) {
+      const [decision, vote] = structuredClone([ref, input] as const)
+      return change(tx => propose(tx, expected, decision, vote))
+    },
+    pendingPreference: () => change(candidate),
+    confirmPreference: (expected: number, id: string, answer: 'approve' | 'skip') =>
+      change(tx => decide(tx, expected, id, answer)),
+    readDecisionPrior(owner: string, matterVersion: number, domain: string, purpose: string, asOf: number, consentVersion: number) {
+      return read(tx => prior(tx, owner, matterVersion, domain, purpose, asOf, consentVersion))
+    },
     flush,
   }
 }

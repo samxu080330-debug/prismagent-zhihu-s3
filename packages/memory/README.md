@@ -13,7 +13,7 @@ npm --prefix packages/memory run migrate
 npm --prefix packages/memory run test:mysql
 ```
 
-P1 的迁移表只登记到 002。本包的 migrate 先运行 P1 迁移，再运行可重试的 `memory_message_time` 和 `memory_001`，不向旧迁移表插入新序号。只运行 `npm run migrate:p1` 不会建立记忆表。空库和升级都按上面顺序操作。测试只使用假模型。API 测试和记忆的账本测试共用 `@prism/api/testing/store-contract`，A 的存储合同暂留在原包。修改合同时应核对这两份代码。
+P1 的迁移表只登记到 002。本包的 migrate 先运行 P1 迁移，再运行可重试的 `memory_message_time`、`memory_001` 和 `memory_002`，不向旧迁移表插入新序号。只运行 `npm run migrate:p1` 不会建立记忆表。空库和升级都按上面顺序操作。测试只使用假模型。API 测试和记忆的账本测试共用 `@prism/api/testing/store-contract`，A 的存储合同暂留在原包。修改合同时应核对这两份代码。
 
 消息说出时间取服务端写入该版本的时间。MySQL 迁移先为历史消息保留 NULL，再为后续插入设置 UTC 毫秒时间。列 `matter_message.memory_spoken_at` 设为 INVISIBLE，编辑消息时复制旧行的 `SELECT *` 不会带走旧时间。旧消息如果没有可靠时间，需本人明确起点才能保存，既不拿迁移时间也不拿摘录时间补齐。
 
@@ -50,3 +50,15 @@ P1 的迁移表只登记到 002。本包的 migrate 先运行 P1 迁移，再运
 `src/maintenance.ts` 是隔离运维入口。备份内容和最新控制清单分开保存，恢复时先从独立可信位置取最新 manifest，再在一个事务内应用清单、提高代次并换入内容。缺清单、分区错误、低于本地已知版本时拒绝恢复。不能把旧库连同它自己当时的清单一起当作最新授权。离线保管、签名与灾备编排归宿主负责。
 
 MySQL 逐行存储事实、档案、来源反向边、删除清单和失效事件。为复用同一套规则，目前每次在主体锁内读取一个本人领域用途分区，只写入变化行。大量长期记录的吞吐量和分区分页尚未验证。
+
+## 经本人确认的同域先验
+
+在服务端 binding.preference 中传稳定属性名 dimensions、可选相关属性组 correlated、当前已知条件 conditions 和对应明确概率 confirmedProbabilities。建议先看 `test/preference-fixture.ts`。以下操作均来自本人命令。
+
+1. 只有共享且仍允许推荐的决策与原话可参与更新。调用 `proposePreference(consentVersion, decisionRef, tradeoff)`，另需 learn 为真和明确的权衡或回访确认。只确认选择、拒答、停留、点选、沉默和第三方内容都无法自动更新。首次可以额外提供本人在本域明确的共同倾向 personal，缺失时取对称中心。声明与选择不符时可提示“这次是例外，还是以后都要改？”。
+2. 每份档案修订按决定、修订和来源版本去重。每个维度映射仅保留一张待审卡，先处置已有卡片再提另一项。`pendingPreference()` 返回前后权重、证据、领域、用途、授权代次和依据版本。确认时调用 `confirmPreference(consentVersion, card.id, 'approve')`，跳过用 'skip'。只有前者递增 priorVersion。回访须有实际回访时间和结果。修订会替代该决定的旧观测，避免同一次理由多次计票。
+3. 两属性时给定本人倾向 g 和强度 κ=12。n 次观测中有 s 份支持，得到 Beta(κg+s, κ(1−g)+n−s)。多维使用同一归一化向量上的 Dirichlet 更新，每一维的边缘为 Beta。相关组内先按组内属性数分摊，只有一份总质量。这是显式组的近似，不能自动发现未知相关性。区间为每维 95% 等尾可信区间。权衡得分允许非负小数。
+4. 更正、删除、撤权会在同一事务撤下受影响的先验和候选。受影响的观测及后续累计点同时停用。下次打开待审卡时，从最近仍与观测前缀摘要一致的可信批准点重放。没有剩余获准证据就不发卡。恢复备份只保留批准序号，不恢复衍生权重和未确认卡。
+5. `readDecisionPrior(owner, matterVersion, domain, purpose, asOf, consentVersion)` 返回 priorVersion、modelVersion、archiveRevisions、approvedAt、weights、uncertainty、factPriors、fallbackReason。owner 和所有版本仅供复核。读取前检查当前权限与时效，未批准、过期、撤下、超出标准差门槛或维度不符时回退。当前明确的 currentWeights 优先。缺少维度映射则交由调用方设默认值。本轮不连接 agent-core。
+
+**通勤权重只回答用户多看重通勤。** 公司允许远程办公的概率由独立条件证据决定。当前已知事实优先、本人针对同一条件明示的获准概率次之，其余未知项保持 0.5。跨领域默认关闭。第五轮的共享网格只保留为[离线对照](../eval/src/memory/README.md)。
