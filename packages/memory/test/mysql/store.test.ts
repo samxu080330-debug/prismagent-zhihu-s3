@@ -102,3 +102,29 @@ test('MySQL · 强制中断失效事件的写入，删除清单和内容一起�
   assert.deepEqual((await left.visible(q)).map(f => f.id), a.ids)
   assert.equal((await left.context()).consentVersion, 1)
 })
+
+test('MySQL · 只删副本再确认补充，另一事项和重连后的查询都不能重新看见原条件', async t => {
+  const { db, driver, left, session, peer, open } = await fixture(t)
+  await left.grant(0, allow)
+  const a = await add(left)
+  const config = { ...binding, scope: { ...binding.scope, matterId: 'autumn' } }
+  await changeMatter(db, session, 'open-autumn', {
+    kind: 'open', matterId: 'autumn', messageId: 'autumn-start', text: '下一项实习',
+  })
+  const target = mysqlMemory(peer, session, config)
+  await target.grant(1, allow)
+  assert.equal((await target.visible(q)).length, 1)
+  const late = await left.select(['b'])
+  await left.deleteFact(2, a.ids[0], 'copies')
+  assert.equal((await left.confirmCorrection(late, may, a.ids)).action, 'NOOP')
+  const b = await left.confirmCorrection(await left.select(['b']), may, a.ids)
+  assert.equal(b.action, 'UPDATE')
+  assert.equal((await left.quote(b.ids[0], q))?.value, '周末、周三')
+  assert.deepEqual(await target.visible(q), [])
+  assert.deepEqual(await target.visible({ ...q, knownAt: a.at }), [])
+  await restore(driver, await backup(driver), await manifest(driver))
+  const fresh = mysqlMemory(open(), session, config)
+  assert.deepEqual(await fresh.visible(q), [])
+  assert.equal(await fresh.quote(b.ids[0], q), null)
+  assert.equal((await left.quote(b.ids[0], q))?.shared, false)
+})

@@ -173,3 +173,34 @@ test('排序器仅收到可见字段；返回的越权 ID、重复项、调用�
   ranked[0].exactSpan.quote = '篡改'
   assert.equal((await m.quote(a.ids[0], q))?.exactSpan.quote, first.quote)
 })
+
+test('补充句的跨事项范围取两条原话的交集，删副本后不得通过更正带回原条件', async () => {
+  for (const mode of ['base-private', 'new-private', 'withdrawn', 'both'] as const) {
+    const { memory: m, lab, driver } = example()
+    await m.grant(0, allow)
+    const a = await add(m, 'a', { ...first, shared: mode !== 'base-private' })
+    const other = { ...binding, scope: { ...binding.scope, matterId: 'fall' } }
+    lab.seed('own', other.scope, [])
+    const peer = lab.open('own', other)
+    await peer.grant(1, allow)
+    if (mode === 'withdrawn') await m.deleteFact(2, a.ids[0], 'copies')
+    const b = await m.confirmCorrection(await m.select(['b']), { ...may, shared: mode !== 'new-private' }, a.ids)
+    assert.equal(b.action, 'UPDATE')
+    const id = b.ids[0]
+    const shared = mode === 'both'
+    assert.equal((await m.quote(id, q))?.value, '周末、周三')
+    assert.equal((await m.quote(id, q))?.shared, shared)
+    const local = await m.record(b.consentVersion, { ...draft(id), shared })
+    if (!shared) await assert.rejects(m.record(b.consentVersion, draft(id)), /evidence/)
+    const verify = async () => {
+      const expected = shared ? b.ids : []
+      assert.deepEqual((await peer.visible(q)).map(f => f.id), expected)
+      assert.deepEqual((await peer.search('周三', q, keyword)).map(f => f.id), expected)
+      assert.equal(!!await peer.quote(id, q), shared)
+      assert.equal(!!await peer.replay(local), shared)
+    }
+    await verify()
+    await restore(driver, await backup(driver), await manifest(driver))
+    await verify()
+  }
+})

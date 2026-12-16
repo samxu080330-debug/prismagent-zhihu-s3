@@ -74,7 +74,11 @@ export async function writeFact(tx: Tx, frozen: Selection, mark: Mark, replace?:
   if (selected.length) {
     next.revision = 1 + Math.max(...selected.map(f => f.revision))
     next.replaces = selected.map(f => f.id)
-    if (additive) next.dependsOn = [selected[0].rootId]
+    if (additive) {
+      next.dependsOn = [selected[0].rootId]
+      // 补充句只授权了新片段，不能放宽被引用原句的跨事项范围。
+      next.shared = next.shared && selected[0].shared
+    }
     invalidate(tx, 'correct', selected.map(f => f.id), [])
   }
   if (!duplicate || selected.includes(duplicate)) state.facts.push(next)
