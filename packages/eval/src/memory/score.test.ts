@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { blind, load, splits } from './corpus.ts'
+import { blind, load, loadFrozen, splits } from './corpus.ts'
 import { budget, correct, enforce, f1, metrics, type Hit, type Observation, type Sample } from './score.ts'
 import { compare } from './run.ts'
 
@@ -72,8 +72,36 @@ test('按人冻结 12/6/6，无身份交集，执行侧不持有真值', () => {
   const people = splits.flatMap(s => load(s))
   assert.equal(new Set(people.map(p => p.owner)).size, 24)
   assert.equal(people.flatMap(p => p.checks).length, 120)
-  assert.equal(people.flatMap(p => p.checks).filter(q => q.refuse).length, 40)
+  assert.equal(people.flatMap(p => p.checks).filter(q => q.refuse).length, 36)
   for (const person of people) assert.doesNotMatch(JSON.stringify(blind(person)), /"(expected|allowed|forbidden|refuse|visible)"/)
+})
+
+test('修订不改变原始输入，仅同用途的缺终点来源恢复可见，跨用途仍拒答', () => {
+  for (const split of splits) {
+    const before = loadFrozen(split), after = load(split)
+    assert.deepEqual(before.map(blind), after.map(blind))
+    const times = split === 'development' ? 2 : 1
+    const first = before.flatMap(p => p.checks), second = after.flatMap(p => p.checks)
+    assert.equal(first.filter(q => q.refuse).length, 10 * times)
+    assert.equal(second.filter(q => q.refuse).length, 9 * times)
+    let changes = 0
+    for (const [i, p] of before.entries()) {
+      const source = p.events.find(e => 'end' in e && e.end === null)
+      for (const [j, q] of p.checks.entries()) {
+        const next = after[i].checks[j]
+        if (!source || !('slot' in source) || q.purpose !== '决策') {
+          assert.deepEqual(next, q)
+          if (source) assert.ok(next.refuse)
+          continue
+        }
+        changes++
+        const id = source.id
+        assert.deepEqual(next, { ...q, visible: [id, ...q.visible], allowed: [id, ...q.allowed], refuse: false,
+          wrongTime: q.wrongTime.filter(k => k !== id), forbidden: q.forbidden.filter(k => k !== id) })
+      }
+    }
+    assert.equal(changes, 4 * times)
+  }
 })
 
 test('开发集四臂重放，按预注册检查授权保护项和可见集合', async () => {

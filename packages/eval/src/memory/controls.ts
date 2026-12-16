@@ -30,7 +30,7 @@ function notebook(file: string) {
   return { save, load }
 }
 function applies(e: Entry, date: string) {
-  return !!e.end && e.start <= date && date < e.end
+  return e.start <= date && (e.end === null || date < e.end)
 }
 const same = (a: Entry, b: Entry) => a.slot === b.slot && a.value === b.value && a.polarity === b.polarity &&
   a.start === b.start && a.end === b.end

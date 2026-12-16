@@ -4,7 +4,7 @@ import { day, type Tradeoff } from '../src/index.ts'
 import { betaCDF, marginal, posterior } from '../src/beta.ts'
 import { ballot } from '../src/weights.ts'
 import { backup, manifest, restore } from '../src/maintenance.ts'
-import { allow, flag } from './example.ts'
+import { add, allow, draft, flag, src } from './example.ts'
 import { approved, decision, initial, prior, schema, trade } from './preference-fixture.ts'
 
 test('Beta 的共轭更新与等尾区间可复算，g 不读取别人的选择', () => {
@@ -52,6 +52,30 @@ test('一项决定只产生一张候选，三条相关理由算一份；批准�
   await assert.rejects(m.confirmPreference(1, card.id, 'approve'), /stale/)
   result.weights.通勤 = 1
   assert.equal((await prior(m)).weights.通勤, 4 / 13)
+})
+
+test('终点不确定的证据经确认后可用于同域先验，出现另一条无日期的矛盾原话立即回退', async () => {
+  const { m, lab, config } = await initial()
+  const a = src('route', '我的通勤方式首选地铁')
+  const b = src('change', '我的通勤方式首选公交')
+  lab.seed('person', config.scope, [a])
+  const mark = (quote: string) => ({ ref: 'm1', quote, shared: true })
+  const change = await add(m, a.id, mark(a.text))
+  const ref = await m.record(1, { ...draft(change.ids[0]), validAt: day('2026-04-10'), choice: '甲',
+    conditions: ['交通方便'], confirmedReasons: ['地铁直达'] })
+  const card = await m.proposePreference(1, ref, trade)
+  assert.ok(card)
+  assert.equal((await prior(m)).priorVersion, 0)
+  await m.confirmPreference(1, card.id, 'approve')
+  const later = day('2026-05-10')
+  lab.clock(later)
+  assert.equal((await prior(m, later)).priorVersion, 1)
+  lab.seed('person', config.scope, [b])
+  assert.equal((await add(m, b.id, mark(b.text))).reason, 'conflict')
+  const current = await prior(m, later)
+  assert.equal(current.fallbackReason, 'expired-or-ineligible')
+  assert.equal(current.priorVersion, 0)
+  assert.deepEqual(current.archiveRevisions, [])
 })
 
 test('跳过、未选、拒答、停留、点选、沉默、第三方与未单独允许的学习不更新权重', async () => {

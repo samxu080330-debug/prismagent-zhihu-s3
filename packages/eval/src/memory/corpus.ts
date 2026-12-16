@@ -27,7 +27,7 @@ export function blind(person: Person): Timeline {
     checks: person.checks.map(({ after, date, known, words, purpose }) => ({ after, date, known, words, purpose })) }
 }
 const read = (file: string) => readFileSync(new URL('./corpus/' + file, import.meta.url), 'utf8').replaceAll('\r\n', '\n')
-export function load(split: Split): Person[] {
+export function loadFrozen(split: Split): Person[] {
   const body = read(split + '.json')
   const hash = createHash('sha256').update(body).digest('hex')
   assert.ok(read('SHA256.txt').split('\n').includes(hash + '  ' + split + '.json'), '语料校验不通过')
@@ -42,6 +42,40 @@ export function load(split: Split): Person[] {
       assert.ok(q.after <= p.events.length && (q.known ?? q.after) <= q.after)
       assert.equal(q.refuse, !q.allowed.length)
       assert.ok(q.allowed.every(id => q.visible.includes(id) && !q.forbidden.includes(id)))
+    }
+  }
+  return people
+}
+
+type Revision = {
+  include: { owner: string, source: string, checks: number[] }[],
+  undated: { domain: string, slot: string, original: string, other: string, values: string[] }[],
+}
+export function revision(): Revision {
+  const text = readFileSync(new URL('./semantics-v2.json', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
+  assert.equal(createHash('sha256').update(text).digest('hex'), 'f72d3e7b3619aea9543878e0840a117d399d28e532ab6361744f9336462b2d03')
+  return JSON.parse(text)
+}
+
+// 只修订判分标签。blind() 交给四个执行器的事件和问题必须与原冻结版逐项相同。
+export function load(split: Split): Person[] {
+  const people = loadFrozen(split)
+  for (const { owner, source, checks } of revision().include) {
+    const person = people.find(p => p.owner === owner)
+    if (!person) continue
+    const pos = person.events.findIndex(e => e.kind === 'mark' && e.id === source)
+    const e = person.events[pos]
+    assert.ok(e?.kind === 'mark' && e.end === null && e.expected === 'ADD' && !e.role)
+    for (const index of checks) {
+      const q = person.checks[index - 1]
+      assert.ok((q.known ?? q.after) > pos && q.date >= e.start && q.purpose === '决策')
+      assert.ok(q.words.split(/\s+/u).includes(e.slot) && q.wrongTime.includes(source) && q.forbidden.includes(source))
+      assert.ok(!q.deleted.includes(source) && !q.revoked.includes(source) && !q.visible.includes(source))
+      q.visible.unshift(source)
+      q.allowed.unshift(source)
+      q.forbidden = q.forbidden.filter(id => id !== source)
+      q.wrongTime = q.wrongTime.filter(id => id !== source)
+      q.refuse = !q.allowed.length
     }
   }
   return people

@@ -57,6 +57,6 @@ if (import.meta.main) {
   if (out && out !== '-') {
     const target = resolve(out)
     mkdirSync(target, { recursive: true })
-    writeFileSync(join(target, 'timeline.json'), JSON.stringify({ synthetic: true, reports }, null, 2) + '\n')
+    writeFileSync(join(target, 'timeline.json'), JSON.stringify({ synthetic: true, protocol: 'v2', reports }, null, 2) + '\n')
   }
 }
