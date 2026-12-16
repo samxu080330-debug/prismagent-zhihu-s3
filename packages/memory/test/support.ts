@@ -9,10 +9,13 @@ export function laboratory(start: number) {
   let queue = Promise.resolve()
   let now = start
   const name = (owner: string, scope: Matter) => JSON.stringify([owner, scope.matterId, scope.topic])
-  function seed(owner: string, scope: Matter, rows: Source[], ledger: LedgerRef[] = []) {
+  type Input = Omit<Source, 'spokenAt'> & { spokenAt?: number | null }
+  function seed(owner: string, scope: Matter, rows: Input[], ledger: LedgerRef[] = []) {
     const key = name(owner, scope)
     const data = matters.get(key) ?? { version: 0, rows: new Map<string, Source>(), ledger: [] }
-    for (const row of rows) data.rows.set(row.id, structuredClone(row))
+    for (const row of rows) data.rows.set(row.id, {
+      ...structuredClone(row), spokenAt: row.spokenAt === undefined ? now : row.spokenAt,
+    })
     data.version++
     data.ledger = structuredClone(ledger)
     matters.set(key, data)

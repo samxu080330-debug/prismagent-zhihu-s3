@@ -127,9 +127,13 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
         const result = await work({
           ...config, now: Number(time.rows[0].ms), state, owner: owner_id, matterVersion: matter.version,
           async source(id) {
-            const row = await trx.selectFrom('matter_message').select(['message_id', 'version', 'body'])
+            const row = await trx.selectFrom('matter_message').select(['message_id', 'version', 'body',
+              sql<Date | null>`memory_spoken_at`.as('spokenAt')])
               .where(e => e.and({ ...scoped, message_id: id })).orderBy('version', 'desc').limit(1).executeTakeFirst()
-            return row && { id: row.message_id, version: row.version, role: 'user', text: row.body }
+            return row && {
+              id: row.message_id, version: row.version, role: 'user', text: row.body,
+              spokenAt: row.spokenAt?.getTime() ?? null,
+            }
           },
           async ledger(ref) {
             const data = await sql`select 1 from ledger_revision where owner_id = ${owner_id}

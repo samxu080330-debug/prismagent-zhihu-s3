@@ -13,12 +13,12 @@ export const day = (date: string) => {
   return at
 }
 
-function interval(dates?: DateRange): Window {
-  const validFrom = dates?.from === undefined ? null : day(dates.from)
+function interval(spokenAt: number | null, dates?: DateRange): Window | null {
+  const validFrom = dates?.from === undefined ? spokenAt : day(dates.from)
+  if (!instant(validFrom)) return null
   const validTo = dates?.until === undefined || dates.until === 'open' ? null : day(dates.until)
-  check(validFrom === null || validTo === null || validFrom < validTo, 'date')
-  const validity = validFrom === null ? 'uncertain' : validTo !== null ? 'bounded' :
-    dates?.until === 'open' ? 'open' : 'uncertain'
+  check(validTo === null || validFrom < validTo, 'date')
+  const validity = validTo !== null ? 'bounded' : dates?.until === 'open' ? 'open' : 'uncertain'
   return { validFrom, validTo, validity }
 }
 
@@ -38,10 +38,14 @@ export function extract(source: Source, mark: Mark, term?: Term): Parsed | null 
     const { subject, slot, value, polarity, unit = '', dates } = label
     if (![subject, slot, value].every(v => validText(v)) || typeof unit !== 'string' || unit.length > 64 ||
       !quote.includes(value) || (polarity !== 'positive' && polarity !== 'negative')) return null
-    return { subject, slot, value, unit, polarity, exactSpan, ...interval(dates) }
+    const window = interval(source.spokenAt, dates)
+    return window && { subject, slot, value, unit, polarity, exactSpan, ...window }
   }
   const base = { subject: '本人', slot: '到岗', unit: '星期', polarity: 'positive' as const, exactSpan }
-  if (quote === '本学期只有周末能到岗') return { ...base, value: '周末', ...interval(term) }
+  if (quote === '本学期只有周末能到岗') {
+    const window = interval(source.spokenAt, term)
+    return window && { ...base, value: '周末', ...window }
+  }
   const add = /^从\s*(\d{1,2})\s*月起周([一二三四五六日])也行$/.exec(quote)
   if (add && term) {
     // 只解析已确认学期内唯一的月界。补充语义依赖“只有周末”这一已选原话。
@@ -53,7 +57,7 @@ export function extract(source: Source, mark: Mark, term?: Term): Parsed | null 
     const hits = [...new Set([first, last])].map(y => y + '-' + String(month).padStart(2, '0') + '-01')
       .filter(d => day(d) >= day(term.from) && day(d) < day(term.until))
     if (hits.length === 1) return {
-      ...base, value: '周末、周' + add[2], ...interval({ from: hits[0], until: term.until }),
+      ...base, value: '周末、周' + add[2], ...interval(source.spokenAt, { from: hits[0], until: term.until })!,
     }
   }
   return null
@@ -63,12 +67,14 @@ export const sameSlot = (a: Field, b: Field) =>
   a.subject === b.subject && a.slot === b.slot && a.unit === b.unit
 export const sameValue = (a: Field, b: Field) => a.value === b.value && a.polarity === b.polarity
 export const end = (w: Window) => w.validTo ?? Infinity
-export const overlaps = (a: Window, b: Window) => a.validity !== 'uncertain' && b.validity !== 'uncertain' &&
-  a.validFrom! < end(b) && b.validFrom! < end(a)
+export const overlaps = (a: Window, b: Window) => a.validFrom !== null && b.validFrom !== null &&
+  a.validFrom < end(b) && b.validFrom < end(a)
+// 旧库中没有可靠起点的记录留给本人复核，不能把 null 当作 Unix 纪元。
+export const view = (f: Fact) => ({ ...f, endUncertain: f.validTo === null && f.validity === 'uncertain' })
 export const known = (f: Fact, at: number) => f.recordedAt <= at &&
   (f.supersededAt === null || at < f.supersededAt)
 export const applies = (f: Fact, { validAt, knownAt = Infinity }: Moment) =>
-  f.validity !== 'uncertain' && f.validFrom! <= validAt && validAt < end(f) && known(f, knownAt)
+  f.validFrom !== null && f.validFrom <= validAt && validAt < end(f) && known(f, knownAt)
 
 // 保留差集。旧行只关闭系统时间，不能改写旧有效期，否则更正前的复盘会丢掉后半段。
 export function remainder(old: Window, next: Window): Window[] {

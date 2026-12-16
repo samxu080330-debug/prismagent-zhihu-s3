@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
-import { deleted, type Decision, type DecisionInput, type DecisionRef, type Fact, type Replay } from './types.ts'
+import { deleted, type Decision, type DecisionInput, type DecisionRef, type FactView, type Replay } from './types.ts'
 import { advance, invalidate, matter, mayRead, refOf, rights, sameMatter, sameRef, type Tx } from './store.ts'
-import { applies, check, instant, validText } from './rules.ts'
+import { applies, check, instant, validText, view } from './rules.ts'
 
 function strings(list: string[]) {
   check(Array.isArray(list) && list.length <= 128 && list.every(s => validText(s, 2048)))
@@ -60,12 +60,12 @@ export function replay(tx: Tx, ref: DecisionRef, knownAt = tx.state.tick): Repla
     return removed ? { ...refOf(ref), removed: deleted } : null
   }
   if (d.recordedAt > knownAt || !mayRead(tx, d, 'cite')) return null
-  const evidence: Fact[] = []
+  const evidence: FactView[] = []
   for (const id of d.factIds) {
     const f = tx.state.facts.find(f => f.id === id)
     if (!f || !mayRead(tx, f, 'cite') || !applies(f, { validAt: d.validAt, knownAt: d.recordedAt })) return null
     // 不向旧回放透露后来发生的更正。
-    evidence.push({ ...f, supersededAt: null })
+    evidence.push({ ...view(f), supersededAt: null })
   }
   return { decision: d, evidence }
 }

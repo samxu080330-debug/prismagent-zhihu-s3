@@ -4,7 +4,7 @@ import type {
 import { archive, replay } from './archive.ts'
 import { deleteDecision, deleteFact } from './erase.ts'
 import { freeze, visible, writeFact } from './facts.ts'
-import { check, known } from './rules.ts'
+import { check, known, view } from './rules.ts'
 import {
   authority, mayRead, noop, sameMatter, setRights, type Driver, type Tx,
 } from './store.ts'
@@ -62,9 +62,9 @@ export function memoryFor(driver: Driver, notify?: Invalidate) {
       const q = { ...query, use: 'cite' as const, selected: [id] }
       return read(tx => visible(tx, q)[0] ?? null)
     },
-    // 本人检查尚未确定日期的条目。推荐与引用始终走 visible。
+    // 本人可复核时间范围。推荐与引用始终走 visible。
     review: () => read(tx => tx.state.facts.filter(f => sameMatter(f.scope, tx.scope) &&
-      mayRead(tx, f, 'cite') && known(f, tx.state.tick))),
+      mayRead(tx, f, 'cite') && known(f, tx.state.tick)).map(view)),
     async search(text: string, query: Query, rank: Ranker, limit = 3): Promise<Visible[]> {
       check(Number.isSafeInteger(limit) && limit >= 1 && limit <= 3)
       const q = structuredClone(query)

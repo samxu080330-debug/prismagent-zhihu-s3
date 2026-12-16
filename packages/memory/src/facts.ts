@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import type { Change, Fact, Mark, Query, Selection, Visible } from './types.ts'
 import { advance, grantFor, invalidate, matter, mayRead, noop, rights, sameMatter, sameScope, type Tx } from './store.ts'
-import { applies, check, extract, instant, overlaps, remainder, sameSlot, sameValue, validText } from './rules.ts'
+import { applies, check, extract, instant, overlaps, remainder, sameSlot, sameValue, validText, view } from './rules.ts'
 
 export async function freeze(tx: Tx, ids: readonly string[]): Promise<Selection> {
   const sources: Selection['sources'] = []
@@ -47,8 +47,8 @@ export async function writeFact(tx: Tx, frozen: Selection, mark: Mark, replace?:
   const slot = history.filter(f => f.supersededAt === null)
   const overlapping = slot.filter(f => overlaps(f, parsed))
   const selected = replace ? slot.filter(f => replace.includes(f.id)) : []
-  if (replace && (!replace.length || selected.length !== replace.length || parsed.validity === 'uncertain' ||
-    selected.some(f => !overlaps(f, parsed) && f.validity !== 'uncertain'))) return noop(tx, 'stale-correction')
+  if (replace && (!replace.length || selected.length !== replace.length ||
+    selected.some(f => f.validFrom !== null && !overlaps(f, parsed)))) return noop(tx, 'stale-correction')
   // “也行”必须依赖本人选中的周末原话，不从单独一句补充推断先前条件。
   const additive = !mark.label && mark.quote.startsWith('从')
   if (additive && (selected.length !== 1 || selected[0].value !== '周末' ||
@@ -66,7 +66,7 @@ export async function writeFact(tx: Tx, frozen: Selection, mark: Mark, replace?:
   }
   for (const old of selected) {
     old.supersededAt = at
-    if (old.validity === 'uncertain') continue
+    if (old.validFrom === null) continue
     for (const part of remainder(old, next)) {
       state.facts.push({ ...old, ...part, id: randomUUID(), revision: old.revision + 1, recordedAt: at, supersededAt: null })
     }
@@ -96,7 +96,7 @@ export function visible(tx: Tx, q: Query): Visible[] {
   const all = tx.state.facts.filter(f => mayRead(tx, f, q.use) && applies(f, q))
   // 选择某条不能把同段的相反证据伪装成没有冲突。
   return all.filter(f => q.selected === undefined || q.selected.includes(f.id)).map(f => ({
-    ...f, supersededAt: null, conflicts: all.filter(b => sameMatter(f.scope, b.scope) && sameSlot(f, b) && !sameValue(f, b))
+    ...view(f), supersededAt: null, conflicts: all.filter(b => sameMatter(f.scope, b.scope) && sameSlot(f, b) && !sameValue(f, b))
       .map(b => b.id),
   }))
 }

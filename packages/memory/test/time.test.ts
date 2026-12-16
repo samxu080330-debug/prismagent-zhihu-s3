@@ -62,13 +62,13 @@ test('不信任 confirmed 或其他提议字段。先并存，选中后更正，
   assert.deepEqual((await m.visible(q)).map(f => f.value), ['周五'])
 })
 
-test('时间不确定只供复核；重叠文本、未命中、无基句、非法日期不能臆测', async () => {
+test('没有截止日仍能查阅；重叠文本、未命中、无基句、非法日期不能臆测', async () => {
   const { memory: m } = example()
   await m.grant(0, allow)
   const unknown = flag('换城市')
   delete unknown.label!.dates
   await add(m, 'f', unknown)
-  assert.deepEqual(await m.visible(at('2026-04-04')), [])
+  assert.equal((await m.visible(at('2026-04-04')))[0].endUncertain, true)
   assert.equal((await m.review())[0].validity, 'uncertain')
   assert.equal((await m.review())[0].validTo, null)
   for (const [source, mark] of [['e', flag('周末')], ['c', flag('周六')], ['b', may]] as const) {

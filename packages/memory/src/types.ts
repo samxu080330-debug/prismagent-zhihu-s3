@@ -15,11 +15,12 @@ export type Authority = Scope & {
   owner: string, matterVersion: number, consentVersion: number, rights: Rights
 }
 export type Span = { start: number, end: number, quote: string }
-export type Source = { id: string, version: number, role: 'user' | 'third-party', text: string }
+// 由服务端在消息版本写入时记录。历史消息缺少时间时不能借用摘录或迁移时间。
+export type Source = { id: string, version: number, role: 'user' | 'third-party', text: string, spokenAt: number | null }
 export type Window = {
   validFrom: number | null
   validTo: number | null
-  // null 可以表示不确定。只有本人明确指定长期有效才取 open。
+  // uncertain 表示终点待确认，仍参与检索和冲突判断。open 只用于明确的长期声明。
   validity: 'bounded' | 'open' | 'uncertain'
 }
 export type Field = {
@@ -34,7 +35,8 @@ export type Fact = Field & Window & Evidence & {
   id: string, rootId: string, revision: number, recordedAt: number, supersededAt: number | null,
   consentVersion: number, shared: boolean,
 }
-export type Visible = Fact & { conflicts: string[] }
+export type FactView = Fact & { endUncertain: boolean }
+export type Visible = FactView & { conflicts: string[] }
 export type Moment = { validAt: number, knownAt?: number }
 export type Query = Moment & { use: 'cite' | 'recommend', selected?: readonly string[] }
 export type Action = 'ADD' | 'UPDATE' | 'DELETE' | 'NOOP'
@@ -69,7 +71,7 @@ export type Decision = DecisionInput & {
 export type DecisionRef = { id: string, revision: number }
 export const deleted = '依据已删除，无法复算' as const
 export type Removed = DecisionRef & { removed: typeof deleted }
-export type Replay = { decision: Decision, evidence: Fact[] } | Removed
+export type Replay = { decision: Decision, evidence: FactView[] } | Removed
 export type Purge = 'original' | 'copies' | 'all'
 export type Invalidation = {
   eventId: string, owner: string, domain: string, purpose: string, scope: Matter,

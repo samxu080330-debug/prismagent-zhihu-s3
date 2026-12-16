@@ -7,7 +7,7 @@ export const binding: Binding = {
   term: { from: '2026-02-01', until: '2026-07-01' },
 }
 export const allow: Rights = { excerpt: true, retain: true, recommend: true, cite: true, crossDomain: false }
-export const src = (id: string, text: string, version = 1): Source => ({ id, version, role: 'user', text })
+export const src = (id: string, text: string, version = 1): Omit<Source, 'spokenAt'> => ({ id, version, role: 'user', text })
 export const rows = [
   src('a', '📋本学期只有周末能到岗。'), src('b', '从 5 月起周三也行'), src('c', '只有周五'), src('d', '只有周六'),
   src('e', '周末周末'), src('f', '未来要换城市'), src('g', '周三不行'), src('h', '从不接受转岗'),

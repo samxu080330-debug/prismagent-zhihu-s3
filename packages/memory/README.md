@@ -11,14 +11,16 @@ npm --prefix packages/memory run migrate
 npm --prefix packages/memory run test:mysql
 ```
 
-P1 的迁移表只登记到 002。本包的 migrate 先运行 P1 迁移，再运行可重试的 `memory_001`，不向旧迁移表插入新序号。只运行 `npm run migrate:p1` 不会建立记忆表。空库和升级都按上面顺序操作。测试只使用假模型。API 测试和记忆的账本测试共用 `@prism/api/testing/store-contract`，A 的存储合同暂留在原包。修改合同时应核对这两份代码。
+P1 的迁移表只登记到 002。本包的 migrate 先运行 P1 迁移，再运行可重试的 `memory_message_time` 和 `memory_001`，不向旧迁移表插入新序号。只运行 `npm run migrate:p1` 不会建立记忆表。空库和升级都按上面顺序操作。测试只使用假模型。API 测试和记忆的账本测试共用 `@prism/api/testing/store-contract`，A 的存储合同暂留在原包。修改合同时应核对这两份代码。
+
+消息说出时间取服务端写入该版本的时间。MySQL 迁移先为历史消息保留 NULL，再为后续插入设置 UTC 毫秒时间。列 `matter_message.memory_spoken_at` 设为 INVISIBLE，编辑消息时复制旧行的 `SELECT *` 不会带走旧时间。旧消息如果没有可靠时间，需本人明确起点才能保存，既不拿迁移时间也不拿摘录时间补齐。
 
 ## 服务端边界
 
 1. 使用已验证的会话和本次使用标识装配 `mysqlMemory(db, session, binding, invalidate)`。绑定含事项、题目版本、领域和用途。每次事务都重新核对访客、主体和题目。服务器给出本次唯一的 turn，可选 term 来自本人确认的校历。真实会话不能使用 testing 的时钟或 seed。
 2. 用户命令调用 `context()` 取当前代次，明确授权后才调用 `grant(expectedConsentVersion, rights)`。摘录和引用绑定 turn，长期保存、允许推荐与跨域学习各占一位。五权默认全关。本版本即使收到跨域允许也没有跨域读取路径。不同用途和领域各有独立分区。
 3. `select(messageIds)` 在当前服务对象中冻结可用短代号。保存时再查本人原始消息的最新版本，按 UTF-16 计算唯一精确命中的起止偏移。返回的选择票据不可在另一实例使用。当前 #8 事项消息表只写本人原话。未来若存入其他角色，来源适配器必须同步按角色过滤。
-4. `add(selection, mark)` 只接受本人显式标记或到岗规则。显式标记须把 value 逐字定位到 quote，日期采用已确认的 ISO 日界，统一按 UTC 零点处理。未知日期显示在 `review()` 中，不能推荐。只有明确写 `until: 'open'` 且提供起日才长期有效。没有提供范围的“本学期”不会套用当前日期。
+4. `add(selection, mark)` 接受本人显式标记和规则。显式标记须把 value 逐字定位到 quote。明确日期按 UTC 零点处理，缺起点时取该版消息的说出时刻。没有截止日仍可查、可引用、可检测冲突，结果带 `validity: 'uncertain'` 和 `endUncertain: true`。只有明确写 `until: 'open'` 才表示长期有效。
 5. `confirmCorrection(selection, mark, oldIds)` 只在本人选定旧项后调用。重复和证据不足为 NOOP，新时段为 ADD。未决冲突并存，返回 conflicts，使用者不得把冲突结果直接当作唯一条件。UPDATE 关闭旧行的系统时间，再写入有效期差集及更正段。旧行保留原有效期，因而能重放更正前判断。例子见 `test/time.test.ts`。
 6. 查询 `visible({validAt, knownAt, use})` 中 validAt 判断事情当时是否成立，knownAt 判断那时系统知道什么。两个区间均左闭右开。权限与删除始终按现在检查。跨事项需要显式 shared、来源允许推荐及目标事项相应权限。`search` 只向注入的排序器传可用字段，事务外等待，并在返回前重验。只接受可见 ID，最多返回三条。关键词排序器只在 testing 中。
 7. `record(expected, input, previous?)` 按档案编号和前一修订号追加。必须有可用事实或本人当前题目的账本修订，实际引用的 ledger_revision 按事项和题目校验。选项与问题由可信的确认处理器提供，服务不从原话推测选择或回访。`replay(ref, knownAt?)` 按当时证据版本复盘。未选为 choice 为空，未回访为 visitedAt 为空，回访不满意单独记录 unsatisfied。

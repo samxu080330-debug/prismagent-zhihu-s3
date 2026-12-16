@@ -4,10 +4,11 @@ import { day, type Window } from '../src/index.ts'
 import { end, overlaps, remainder } from '../src/rules.ts'
 import { add, allow, at, example, first, flag, may } from './example.ts'
 
-test('穷举相交、相接、包含和明确无截止的区间，在每个边界核对差集', () => {
+test('穷举相交、相接、包含、明确长期与终点未知的区间，在每个边界核对差集', () => {
   const windows: Window[] = []
   for (let from = 0; from < 10; from++) {
     windows.push({ validFrom: from, validTo: null, validity: 'open' })
+    windows.push({ validFrom: from, validTo: null, validity: 'uncertain' })
     for (let until = from + 1; until <= 10; until++) windows.push({ validFrom: from, validTo: until, validity: 'bounded' })
   }
   for (const one of windows) for (const two of windows) {
