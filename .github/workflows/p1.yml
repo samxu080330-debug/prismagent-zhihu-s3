@@ -37,5 +37,12 @@ jobs:
       - run: npm run migrate:p1
       - run: npm run test:p1
       - run: npm run test:p1:web
+      - name: Retrieval checks, unit tests, and MySQL tests (fresh 001->002 + legacy 001->002 upgrade)
+        run: |
+          npm --prefix packages/retrieval run check
+          npm --prefix packages/retrieval test
+          P1_DB_NAME=prism_p1_retrieval_ci npm --prefix packages/retrieval run migrate
+          P1_DB_NAME=prism_p1_retrieval_ci npm --prefix packages/retrieval run test:mysql
+          P1_DB_NAME=prism_p1_retrieval_upgrade npm --prefix packages/retrieval run test:mysql:upgrade
       - if: always()
         run: docker compose -f apps/compose.yaml down
