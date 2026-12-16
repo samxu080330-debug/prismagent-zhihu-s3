@@ -1,0 +1,207 @@
+import { test, before, after } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { sql } from 'kysely'
+import { connect } from '@prism/db'
+import { CHUNK_VERSION, mysqlRetrieval, fakeEncoder, type Material } from '../src/index.ts'
+import { migrateRetrieval } from '../src/migrate.ts'
+import { space } from '../src/types.ts'
+import { scope, doc, web, barrier } from './fixture.ts'
+
+if (!/^prism_p1_retrieval_[a-z0-9_]+$/.test(process.env.P1_DB_NAME ?? '')) {
+  throw new Error('Use a dedicated prism_p1_retrieval_* database for this test')
+}
+const db = connect(), writer = connect(), model = fakeEncoder()
+const scopes = new Set<string>()
+let now = 11
+function unique(): typeof scope {
+  const s = { ...scope, owner: randomUUID() }
+  scopes.add(space(s))
+  return s
+}
+const api = mysqlRetrieval(db, model, () => now), mutate = mysqlRetrieval(writer, model, () => now)
+before(async () => {
+  await migrateRetrieval(db)
+  await migrateRetrieval(db)
+})
+after(async () => {
+  try {
+    // Remove only this run's random synthetic scopes, including stale test rows.
+    for (const name of ['chunk', 'denial', 'head', 'source', 'scope']) {
+      if (scopes.size) await sql`delete from ${sql.table('retrieval_' + name)}
+        where scope_id in (${sql.join([...scopes])})`.execute(db)
+    }
+  } finally { await Promise.all([db.destroy(), writer.destroy()]) }
+})
+
+test('both routes apply all scope dimensions, epoch rotation never restores old data', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('d'))
+  for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+    const read = async (ctx = s) => (await api.search(ctx, '海滨馆', { mode })).hits.map(h => h.id)
+    for (const delta of [{ owner: 'another' }, { matter: s.matter + ' ' }, { topic: 2 },
+      { purpose: '训练' }, { grant: s.grant + 1 }]) {
+      assert.deepEqual(await read(), ['d'])
+      assert.deepEqual(await read({ ...s, ...delta }), [])
+    }
+    for (const [at, count] of [[9, 0], [10, 1], [19, 1], [20, 0], [21, 0]]) {
+      now = at
+      assert.equal((await read()).length, count)
+    }
+    now = 11
+  }
+  const [old] = (await api.search(s, '海滨馆')).hits
+  await mutate.rotateGrant(s, 8)
+  const next = { ...s, grant: 8 }
+  assert.deepEqual((await api.search(s, '海滨馆')).hits, [])
+  assert.deepEqual((await api.search(next, '海滨馆')).hits, [])
+  await assert.rejects(api.quote(next, old, old.text), /unavailable/)
+  await assert.rejects(api.create(s), /grant_mismatch/)
+  await assert.rejects(api.put(s, doc('d2')), /grant_mismatch/)
+  await assert.rejects(api.put(next, doc('d')), /stale_version/)
+  await api.put(next, doc('d', '海滨馆已关闭', { version: 2 }))
+  assert.equal((await api.search(next, '海滨馆')).hits[0].version, 2)
+  assert.deepEqual((await api.search(s, '海滨馆')).hits, [])
+})
+
+test('new versions and UTF-16 quote checks use fresh immutable originals and exact binary IDs', async () => {
+  const s = unique(), id = "旅'_😊"
+  await api.create(s)
+  const text = '图书出借须知\r\n| 城市 | 期限 |\r\n| 海滨馆 | 🌟三天 |'
+  await api.put(s, doc(id, text))
+  const hit = (await api.search(s, '海滨馆')).hits.find(h => h.text.includes('🌟'))!
+  assert.equal(hit.chunkVersion, CHUNK_VERSION)
+  const quote = await api.quote(s, hit, '🌟三天')
+  assert.equal(quote.end - quote.start, 4)
+  assert.equal(text.slice(quote.start, quote.end), '🌟三天')
+  await assert.rejects(api.quote(s, hit, '期限'), /quote_not_found/)
+  await assert.rejects(api.put(s, doc(id, '改写同版本')), /stale_version/)
+  await api.put(s, doc(id, '现已搬迁到新城。', { version: 2 }))
+  await assert.rejects(api.quote(s, hit, '🌟三天'), /unavailable/)
+  assert.deepEqual((await api.search(s, '海滨馆', { mode: 'keyword' })).hits, [])
+  assert.deepEqual((await api.search(s, '海滨馆', { mode: 'vector' })).hits.map(h => h.version), [2])
+  await assert.rejects(api.put(s, web('url') as unknown as Material), /non_persistent/)
+  await assert.rejects(api.put(s, { ...web('url'), kind: 'zhihu' } as unknown as Material), /non_persistent/)
+  const { rows: [count] } = await sql<{ n: number }>`select count(*) n from retrieval_source
+    where scope_id = ${space(s)}`.execute(db)
+  assert.equal(count.n, 2)
+})
+
+test('no recalled body may substitute for original or cross source hash', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('a'))
+  await sql`update retrieval_chunk set body = '伪造优惠。' where scope_id = ${space(s)}`.execute(db)
+  const [hit] = (await api.search(s, '伪造优惠', { mode: 'keyword' })).hits
+  assert.equal(hit.text, doc('a').text)
+  await assert.rejects(api.quote(s, hit, '伪造优惠'), /not_found/)
+  await sql`update retrieval_source set original_text = '篡改' where scope_id = ${space(s)}`.execute(db)
+  assert.deepEqual((await api.search(s, '海滨馆')).hits, [])
+  await assert.rejects(api.rebuild(s, model), /corrupt_original/)
+})
+
+for (const change of ['revoke', 'delete', 'replace', 'rotate', 'expire', 'switch'] as const) {
+  test('final read drops rows after concurrent ' + change, async () => {
+    const s = unique()
+    await api.create(s)
+    await api.put(s, doc('a'))
+    const old = (await api.search(s, '海滨馆')).hits[0]
+    assert.ok(old)
+    const response = await api.search(s, '海滨馆', { timeoutMs: 5000, rerank: async () => {
+      if (change === 'expire') now = 20
+      else if (change === 'rotate') await mutate.rotateGrant(s, 9)
+      else if (change === 'replace') await mutate.put(s, doc('a', '更新', { version: 2 }))
+      else if (change === 'switch') await mutate.rebuild(s, model)
+      else assert.ok(await mutate.invalidate(s, 'a', change))
+      return [1]
+    } })
+    assert.equal(response.rerank, 'applied')
+    assert.deepEqual(response.hits, [])
+    await assert.rejects(api.quote(s, old, '游记'), /source_unavailable/)
+    now = 11
+  })
+}
+
+for (const reason of ['delete', 'revoke'] as const) {
+  test(reason + ' during indexing, immediately after, during retry and after switching', async () => {
+    const s = unique()
+    await api.create(s)
+    await api.put(s, doc('a'))
+    await api.put(s, doc('b'))
+    const check = async (ids: string[]) => {
+      for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+        assert.deepEqual((await api.search(s, '海滨馆', { mode })).hits.map(h => h.id).sort(), ids)
+      }
+    }
+    await check(['a', 'b'])
+    const started = barrier(), resume = barrier()
+    let inserts = 0
+    const blocked = { ...model, async documents(texts: string[]) {
+      if (++inserts === 2) { started.open(); await resume.wait }
+      return model.documents(texts)
+    } }
+    const rebuild = mutate.rebuild(s, blocked, 'new-split')
+    await started.wait
+    try {
+      await check(['a', 'b'])
+      assert.ok(await api.invalidate(s, 'a', reason))
+      assert.equal(await api.invalidate(s, 'a', reason), false)
+      await check(['b'])
+      await assert.rejects(api.put(s, doc('a', '复活', { version: 2 })), /source_unavailable/)
+    } finally { resume.open() }
+    await assert.rejects(rebuild, /rebuild_conflict/)
+    const paused = barrier(), done = barrier()
+    const retry = mutate.rebuild(s, { ...model, async documents(texts) {
+      paused.open(); await done.wait; return model.documents(texts)
+    } }, 'split-2')
+    await paused.wait
+    try { await check(['b']) } finally { done.open() }
+    await retry
+    await check(['b'])
+    assert.equal((await api.search(s, '海滨馆')).hits[0].chunkVersion, 'split-2')
+  })
+}
+
+test('stale writer cannot overwrite switched float format; transaction-bound readers rejected', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('in'))
+  const begin = barrier(), release = barrier()
+  const slow = mysqlRetrieval(db, { ...model, async documents(t) {
+    begin.open(); await release.wait; return model.documents(t)
+  } }, () => now)
+  const blocked = slow.put(s, doc('late'))
+  await begin.wait
+  const next = fakeEncoder(32)
+  try { await mutate.rebuild(s, next) } finally { release.open() }
+  await assert.rejects(blocked, /stale_index/)
+  await assert.rejects(api.search(s, '海滨馆'), /encoder_mismatch/)
+  const [hit] = (await mysqlRetrieval(db, next, () => now).search(s, '海滨馆')).hits
+  assert.equal(hit.vectorVersion, next.version)
+  assert.equal(hit.chunkVersion, CHUNK_VERSION)
+  await db.transaction().execute(async tx => {
+    assert.throws(() => mysqlRetrieval(tx, model), /fresh_reads/)
+  })
+})
+
+for (const reason of ['delete', 'revoke'] as const) {
+  test('first upload delayed in encoder cannot resurrect a prior ' + reason, async () => {
+    const s = unique()
+    await api.create(s)
+    const start = barrier(), finish = barrier()
+    const slow = mysqlRetrieval(db, { ...model, async documents(texts) {
+      start.open(); await finish.wait; return model.documents(texts)
+    } }, () => now)
+    const upload = slow.put(s, doc('first'))
+    await start.wait
+    try { await mutate.invalidate(s, 'first', reason) } finally { finish.open() }
+    await assert.rejects(upload, /source_unavailable/)
+    await assert.rejects(api.put(s, doc('first')), /source_unavailable/)
+    assert.deepEqual((await api.search(s, '海滨馆')).hits, [])
+    await mutate.rotateGrant(s, 8)
+    const next = { ...s, grant: 8 }
+    if (reason === 'delete') await assert.rejects(api.put(next, doc('first')), /source_unavailable/)
+    else await api.put(next, doc('first'))
+  })
+}
