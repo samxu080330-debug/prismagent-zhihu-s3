@@ -32,6 +32,49 @@ def digest(path):
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
+def sensitivity(folder, matrices):
+    d = read(folder, "filter-sensitivity.json")
+    control = read(folder, "normal-30000.json")
+    assert d["fingerprint"] == control["fingerprint"] and d["policy"] == control["policy"]
+    n, keep = d["size"], d["keep"]
+    assert (n, keep) == (30000, 3000)
+    orders = [permutation(n, 2197301 + 17011*i) for i in range(12)]
+    questions = read(folder, "metadata.json")["queries"]
+    dictionary, labels = d["dictionary"], np.array(d["topics"])
+    assert len(labels) == n and set(labels) == set(range(24))
+    if matrices is not None:
+        vectors, queries = matrices
+        texts = (folder / "texts.txt").read_text(encoding="utf8").splitlines()
+        assert [dictionary[i] for i in labels] == [s[4:s.index("发布")] for s in texts[:n]]
+        scores = vectors[:n].astype(np.float64) @ queries.T
+    scores_by_group = {}
+    assert len(d["records"]) == len({(r["qid"], r["condition"]) for r in d["records"]}) == 288
+    for r in d["records"]:
+        key, q, topic = r["condition"], r["qid"], r["topic"]
+        assert 24 <= q < 120 and dictionary[topic] in questions[q]
+        order = orders[q % 12]
+        same = labels[order] == topic
+        group = {"uniform": order, "same-topic-first": np.r_[order[same], order[~same]],
+                 "exclude-topic": order[~same]}[key][:keep]
+        allowed = set(group)
+        assert len(allowed) == keep and len(set(r["truth"])) == 10 and set(r["truth"]) <= allowed
+        if matrices is not None:
+            assert group[np.lexsort((group, -scores[group, q]))[:10]].tolist() == r["truth"]
+            assert np.argsort(-scores[:, q], kind="stable")[:10].tolist() == r["unrestricted"]
+        assert [m["strategy"] for m in r["hits"]] == ["post", "pre", "graph", "auto"]
+        for h in r["hits"]:
+            ids = set(h["ids"])
+            assert ids <= allowed and len(ids) == len(h["ids"]) <= 10
+            assert len(ids.intersection(r["truth"])) / 10 == h["recall"]
+            scores_by_group.setdefault((key, h["strategy"]), []).append(h["recall"])
+    assert len(scores_by_group) == len(d["summary"]) == 12
+    for g in d["summary"]:
+        values = scores_by_group[g["condition"], g["strategy"]]
+        assert len(values) == g["n"] == 96 and math.isclose(np.mean(values), g["recall10"])
+        assert g["zero"] == values.count(0) and g["perfect"] == values.count(1)
+    return {"truthSets": 288, "methodQueries": 1152, "blockedHits": 0}
+
+
 def compare(folder, profiles, matrices):
     calibration = read(folder, "calibration.json")
     verified = compared = returned = revoked = denied = controls = 0
@@ -102,8 +145,14 @@ def compare(folder, profiles, matrices):
                         assert ids == truth
                     compared += 1
                 if name == "exact" and later:
-                    assert g["staleControl"] > 0
+                    # Without the tombstone, the original exact hits would still be returned.
+                    unsafe = sum(bool(dead[i]) for q in labels for i in expected[(fraction, False, q)][1])
+                    assert g["staleControl"] == unsafe and unsafe > 0
                     controls += g["staleControl"]
+                assert g["deniedHits"] == g["revokedHits"] == 0
+                assert g["routes"] == list(dict.fromkeys(row["route"] for row in g["rows"]))
+                assert g["bytes"] == file["bytes"][g["format"]] + size + (
+                    file["graphBytes"] if name in ("graph", "post", "pre", "auto", "graph-int8x4") else 0)
                 assert math.isclose(np.mean(recalls), g["recall10"], abs_tol=1e-12)
                 assert math.isclose(np.percentile(times, 50), g["p50Ms"], abs_tol=1e-12)
                 assert math.isclose(np.percentile(times, 95), g["p95Ms"], abs_tol=1e-12)
@@ -122,6 +171,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--profiles", nargs="+", default=["normal", "single"])
     parser.add_argument("--without-vectors", action="store_true")
+    parser.add_argument("--sensitivity", action="store_true")
     args = parser.parse_args()
     folder = args.directory
     matrices = None
@@ -134,4 +184,7 @@ if __name__ == "__main__":
         matrices = vectors, queries
     if not __debug__:
         raise RuntimeError("do_not_disable_assertions")
-    print(json.dumps(compare(folder, args.profiles, matrices), indent=2))
+    report = compare(folder, args.profiles, matrices)
+    if args.sensitivity:
+        report["sensitivity"] = sensitivity(folder, matrices)
+    print(json.dumps(report, indent=2))
