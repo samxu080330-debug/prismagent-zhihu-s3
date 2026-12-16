@@ -230,7 +230,8 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
       const active = await snapshot(tx, s, true)
       if (!active) return false
       const at = time(clock())
-      const where = sql`scope_id = ${space(s)} and source_id = ${id} and grant_version = ${s.grant}`
+      const target = sql`scope_id = ${space(s)} and source_id = ${id}`
+      const where = reason === 'delete' ? target : sql`${target} and grant_version = ${s.grant}`
       const { rows: head } = await sql`select 1 from retrieval_head where ${where} for update`.execute(tx)
       if (head.length) {
         const { numAffectedRows } = await sql`update retrieval_head set ${column} = ${at}
@@ -243,6 +244,10 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
         await sql`insert into retrieval_denial (scope_id, source_id, grant_version, ${column})
           values (${space(s)}, ${id}, ${s.grant}, ${at})
           on duplicate key update grant_version = ${s.grant}, ${column} = ${at}`.execute(tx)
+      }
+      if (reason === 'delete') {
+        await sql`delete from retrieval_chunk where ${target}`.execute(tx)
+        await sql`delete from retrieval_source where ${target}`.execute(tx)
       }
       await sql`update retrieval_scope set revision = revision + 1 where scope_id = ${space(s)}`.execute(tx)
       return active.index
@@ -276,7 +281,13 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
       for (const src of sources) {
         if (sha256(src.text) !== src.hash) throw new Error('corrupt_original')
         const parts = await prepare(src, next, index, chunkVersion)
-        await db.transaction().execute(tx => insertChunks(tx, s, parts))
+        await db.transaction().execute(async tx => {
+          const now = await snapshot(tx, s, true)
+          if (!now || now.index !== base.index || now.revision !== base.revision) {
+            throw new Error('rebuild_conflict')
+          }
+          await insertChunks(tx, s, parts)
+        })
       }
       const { numAffectedRows } = await sql`update retrieval_scope s set index_id = ${index},
         chunk_version = ${chunkVersion}, vector_version = ${next.version}, revision = revision + 1
