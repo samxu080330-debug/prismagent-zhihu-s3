@@ -27,7 +27,7 @@ before(async () => {
 after(async () => {
   try {
     // Remove only this run's random synthetic scopes, including stale test rows.
-    for (const name of ['chunk', 'head', 'source', 'scope']) {
+    for (const name of ['chunk', 'denial', 'head', 'source', 'scope']) {
       if (scopes.size) await sql`delete from ${sql.table('retrieval_' + name)}
         where scope_id in (${sql.join([...scopes])})`.execute(db)
     }
@@ -184,3 +184,24 @@ test('stale writer cannot overwrite switched float format; transaction-bound rea
     assert.throws(() => mysqlRetrieval(tx, model), /fresh_reads/)
   })
 })
+
+for (const reason of ['delete', 'revoke'] as const) {
+  test('first upload delayed in encoder cannot resurrect a prior ' + reason, async () => {
+    const s = unique()
+    await api.create(s)
+    const start = barrier(), finish = barrier()
+    const slow = mysqlRetrieval(db, { ...model, async documents(texts) {
+      start.open(); await finish.wait; return model.documents(texts)
+    } }, () => now)
+    const upload = slow.put(s, doc('first'))
+    await start.wait
+    try { await mutate.invalidate(s, 'first', reason) } finally { finish.open() }
+    await assert.rejects(upload, /source_unavailable/)
+    await assert.rejects(api.put(s, doc('first')), /source_unavailable/)
+    assert.deepEqual((await api.search(s, '海滨馆')).hits, [])
+    await mutate.rotateGrant(s, 8)
+    const next = { ...s, grant: 8 }
+    if (reason === 'delete') await assert.rejects(api.put(next, doc('first')), /source_unavailable/)
+    else await api.put(next, doc('first'))
+  })
+}

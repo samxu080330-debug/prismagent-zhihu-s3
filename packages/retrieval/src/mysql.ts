@@ -109,6 +109,10 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
     await db.transaction().execute(async tx => {
       const now = await snapshot(tx, s, true)
       if (!now || now.index !== snap.index) throw new Error('stale_index')
+      const { rows: blocked } = await sql`select 1 from retrieval_denial
+        where scope_id = ${space(s)} and source_id = ${src.id} and
+          (deleted_at is not null or grant_version >= ${s.grant}) for update`.execute(tx)
+      if (blocked.length) throw new Error('source_unavailable')
       const { rows: [head] } = await sql<{
         version: number, grantVersion: number, revoked: number | null, deleted: number | null,
       }>`select source_version as version, grant_version as grantVersion, revoked_at as revoked, deleted_at as deleted
@@ -135,10 +139,21 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now) {
     const column = sql.id(reason === 'delete' ? 'deleted_at' : 'revoked_at')
     return db.transaction().execute(async tx => {
       if (!await snapshot(tx, s, true)) return false
-      const { numAffectedRows } = await sql`update retrieval_head set ${column} = ${time(clock())}
-        where scope_id = ${space(s)} and source_id = ${id} and grant_version = ${s.grant}
-        and ${column} is null`.execute(tx)
-      if (!numAffectedRows) return false
+      const at = time(clock())
+      const where = sql`scope_id = ${space(s)} and source_id = ${id} and grant_version = ${s.grant}`
+      const { rows: head } = await sql`select 1 from retrieval_head where ${where} for update`.execute(tx)
+      if (head.length) {
+        const { numAffectedRows } = await sql`update retrieval_head set ${column} = ${at}
+          where ${where} and ${column} is null`.execute(tx)
+        if (!numAffectedRows) return false
+      } else {
+        const { rows: prior } = await sql`select 1 from retrieval_denial
+          where ${where} and ${column} is not null for update`.execute(tx)
+        if (prior.length) return false
+        await sql`insert into retrieval_denial (scope_id, source_id, grant_version, ${column})
+          values (${space(s)}, ${id}, ${s.grant}, ${at})
+          on duplicate key update grant_version = ${s.grant}, ${column} = ${at}`.execute(tx)
+      }
       await sql`update retrieval_scope set revision = revision + 1 where scope_id = ${space(s)}`.execute(tx)
       return true
     })

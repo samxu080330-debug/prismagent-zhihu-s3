@@ -36,6 +36,13 @@ const tables = {
       `foreign key (${source}) references retrieval_source(${source})`,
       'key visible (scope_id, grant_version, revoked_at, deleted_at)'],
   },
+  // This key may be revoked while the very first embedding is in flight. There
+  // is no source row to reference yet, so keep the denial under the scope.
+  retrieval_denial: {
+    columns: { scope_id: key, source_id: id, grant_version: n, revoked_at: ms, deleted_at: ms },
+    keys: ['primary key (scope_id, source_id)', 'foreign key (scope_id) references retrieval_scope(scope_id)',
+      'check (revoked_at is not null or deleted_at is not null)'],
+  },
   retrieval_chunk: {
     columns: {
       chunk_id: key, scope_id: key, source_id: id, source_version: n,
