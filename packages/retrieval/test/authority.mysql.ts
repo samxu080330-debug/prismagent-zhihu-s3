@@ -281,15 +281,51 @@ test('cache refresh on later requests handles future validity, generation swap a
   await cached.put(s, doc('b', '生效', { validFrom: 11, validTo: 14 }))
   const list = async () => (await cached.search(s, '海滨馆', { mode: 'vector' })).hits.map(h => h.id).sort()
   assert.deepEqual(await list(), ['a'])
+  assert.equal(await cached.settleCache(), 'ready')
   t = 11
   assert.deepEqual(await list(), ['a', 'b'])
   t = 14
   assert.deepEqual(await list(), ['a'])
+  assert.equal(await cached.settleCache(), 'ready')
   await mutate.rebuild(s, model, 'split-next')
   assert.deepEqual(await list(), ['a'])
   assert.equal((await cached.search(s, '海滨馆')).hits[0].chunkVersion, 'split-next')
   t = 20
   assert.deepEqual(await list(), [])
+  assert.equal(await cached.settleCache(), 'ready')
   assert.equal((await cached.rebuildCache(s)).count, 0)
   await assert.rejects(api.rebuildCache(s), /cache_disabled/)
+})
+
+test('many stronger forbidden rows cannot displace legal top 20, including identical cross-tenant IDs', async () => {
+  const s = unique(), other = unique()
+  await api.create(s)
+  await api.create(other)
+  const q = '松江古籍登记'
+  for (let i = 0; i < 25; i++) {
+    await api.put(s, doc('signed-' + i, '古籍借阅登记须知第' + i + '条。'))
+    await api.put(other, doc('signed-' + i, q.repeat(6)))
+    await api.put(s, doc('expired-' + i, q.repeat(6), { validTo: 11 }))
+  }
+  const cached = mysqlRetrieval(db, model, () => now, { strategy: 'graph' })
+  await cached.rebuildCache(s)
+  for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+    const found = (await cached.search(s, q, { mode, limit: 20 })).hits
+    assert.equal(found.length, 20)
+    assert.ok(found.every(h => h.id.startsWith('signed-') && h.text.startsWith('古籍借阅')))
+    const fromOther = (await cached.search(other, q, { mode })).hits
+    assert.ok(fromOther.length && fromOther.every(h => h.text === q.repeat(6)))
+    await assert.rejects(cached.quote(other, found[0], '须知'), /source_unavailable/)
+    await cached.settleCache()
+  }
+})
+
+test('simultaneous cold reads share a pending refresh and only return current originals', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('a'))
+  const cached = mysqlRetrieval(db, model, () => now, { strategy: 'auto' })
+  const queries = await Promise.all(Array.from({ length: 8 }, () => cached.search(s, '海滨馆')))
+  assert.ok(queries.every(r => r.hits.length === 1 && r.hits[0].text === doc('a').text))
+  assert.equal(await cached.settleCache(), 'ready')
 })

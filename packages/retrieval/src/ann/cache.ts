@@ -1,5 +1,5 @@
 import { AnnIndex, Dense, type IndexOptions, type Options } from './index.ts'
-import { fromBlob, time, uint } from '../types.ts'
+import { fromBlob, space, time, uint } from '../types.ts'
 import type { Scope, Snapshot } from '../types.ts'
 
 export interface CacheOptions extends Omit<IndexOptions, 'buildGraph'>, Options {
@@ -8,6 +8,7 @@ export interface CacheOptions extends Omit<IndexOptions, 'buildGraph'>, Options 
 }
 export interface CacheRow { key: string, source: string, embedding: Buffer }
 export interface ReadyCache {
+  scope: string
   index: string
   revision: number
   grant: number
@@ -19,7 +20,7 @@ export interface ReadyCache {
 }
 
 export function isCurrent(state: ReadyCache, s: Scope, snap: Snapshot) {
-  return state.index === snap.index && state.grant === s.grant
+  return state.scope === space(s) && state.index === snap.index && state.grant === s.grant
 }
 
 // One scope per slot. It contains opaque IDs and vectors only; original bodies never enter a graph.
@@ -73,7 +74,7 @@ export class VectorCache {
     if (this.ticket !== token || !latest || latest.revision !== snap.revision || latest.index !== snap.index) {
       throw Error('cache_rebuild_conflict')
     }
-    this.state = { index: snap.index, revision: snap.revision, grant: s.grant,
+    this.state = { scope: space(s), index: snap.index, revision: snap.revision, grant: s.grant,
       createdAt: at, ids, keys, bySource, ann }
     return { count: ann.count, bytes: ann.bytes, format: ann.format, fingerprint: ann.graph?.fingerprint() }
   }

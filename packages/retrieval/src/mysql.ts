@@ -58,6 +58,8 @@ function assertEncoder(snap: Snapshot, encoder: Encoder) {
 export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, options?: CacheOptions) {
   if (db.isTransaction) throw new Error('requires_fresh_reads')
   const cache = options ? new VectorCache(options) : undefined
+  let maintenance: Promise<'ready' | 'conflict' | 'failed'> | undefined
+  let maintenanceStatus: 'idle' | 'ready' | 'conflict' | 'failed' = 'idle'
   async function rebuildCache(scope: Scope, progress?: (count: number) => void | Promise<void>) {
     const s = bind(scope), snap = await snapshot(db, s)
     if (!cache) throw Error('cache_disabled')
@@ -82,6 +84,22 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
     })).sort(byRank).slice(0, 20)
   }
 
+  // A cold or ageing graph must not stall the current request for a full rebuild.
+  // Coalesce automatic builds. During a build, read the last safe snapshot or scan MySQL.
+  function refreshInBackground(s: Scope) {
+    if (maintenance) return
+    maintenance = rebuildCache(s).then(
+      () => 'ready' as const,
+      (error: unknown) => error instanceof Error &&
+        ['cache_rebuild_conflict', 'grant_mismatch', 'encoder_mismatch'].includes(error.message)
+        ? 'conflict' as const : 'failed' as const,
+    ).then(status => {
+      maintenance = undefined
+      maintenanceStatus = status
+      return status
+    })
+  }
+
   const reader: Reader = {
     snapshot: s => snapshot(db, s),
     async keywords(s, snap, query) {
@@ -94,14 +112,8 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
     },
     async nearest(s, snap, query) {
       if (!cache) return exact(s, snap, query)
-      if (cache.due(clock())) {
-        try { await rebuildCache(s) } catch (error) {
-          if (!(error instanceof Error && ['cache_rebuild_conflict', 'grant_mismatch', 'encoder_mismatch']
-            .includes(error.message))) throw error
-          return exact(s, snap, query)
-        }
-      }
       const state = cache.read(s, snap)
+      if (!state || cache.due(clock())) refreshInBackground(s)
       if (!state) return exact(s, snap, query)
       const { rows } = await sql<{ id: string, source: string, start: number }>`
         select c.chunk_id as id, c.source_id as source, c.start_offset as start
@@ -253,6 +265,7 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
 
   return {
     create, put, invalidate, rotateGrant, rebuild, rebuildCache,
+    settleCache: async () => maintenance ?? maintenanceStatus,
     search: (s: Scope, q: string, opts?: QueryOptions) => search(reader, s, encoder, q, opts),
     quote: (s: Scope, hit: Hit, q: string) => checkQuote(reader, s, hit, q),
   }
