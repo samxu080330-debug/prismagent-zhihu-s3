@@ -205,3 +205,91 @@ for (const reason of ['delete', 'revoke'] as const) {
     else await api.put(next, doc('first'))
   })
 }
+
+for (const strategy of ['post', 'pre', 'graph', 'auto'] as const) {
+  test(strategy + ' cache excludes cross-connection and local invalidations, before/during/after graph rebuild',
+    { timeout: 20000 }, async () => {
+      const s = unique()
+      const cached = mysqlRetrieval(db, model, () => now, {
+        strategy, M: 4, efConstruction: 12, efSearch: 40,
+        policy: { rules: [{ minimum: 2, fraction: 0.1, method: 'graph' }] },
+      })
+      await cached.create(s)
+      for (const id of ['a', 'b', 'c', 'd', 'e']) await cached.put(s, doc(id, '档案室' + id))
+      const first = await cached.rebuildCache(s)
+      assert.equal(first.count, 5)
+      const all = async () => (await cached.search(s, '档案室', { mode: 'vector' })).hits.map(h => h.id).sort()
+      assert.deepEqual(await all(), ['a', 'b', 'c', 'd', 'e'])
+      const [old] = (await cached.search(s, '档案室a', { mode: 'vector' })).hits
+      assert.equal(old.id, 'a')
+      await mutate.invalidate(s, 'a', 'revoke')
+      await cached.invalidate(s, 'b', 'delete')
+      await assert.rejects(cached.quote(s, old, '档案室a'), /source_unavailable/)
+      assert.deepEqual(await all(), ['c', 'd', 'e'])
+      const started = barrier(), resume = barrier()
+      const rebuilding = cached.rebuildCache(s, async () => { started.open(); await resume.wait })
+      await started.wait
+      try {
+        assert.deepEqual(await all(), ['c', 'd', 'e'])
+        await mutate.invalidate(s, 'c', 'delete')
+        await cached.invalidate(s, 'd', 'revoke')
+        assert.deepEqual(await all(), ['e'])
+      } finally { resume.open() }
+      await assert.rejects(rebuilding, /cache_rebuild_conflict/)
+      const rebuilt = await cached.rebuildCache(s, async () => { assert.deepEqual(await all(), ['e']) })
+      assert.equal(rebuilt.count, 1)
+      assert.notEqual(rebuilt.fingerprint, first.fingerprint)
+      assert.deepEqual(await all(), ['e'])
+      assert.deepEqual((await cached.search({ ...s, owner: '冒名' }, '档案室')).hits, [])
+      await mutate.put(s, doc('e', '换版公告', { version: 2 }))
+      assert.deepEqual((await cached.search(s, '换版公告')).hits.map(h => h.version), [2])
+      await mutate.rotateGrant(s, 20)
+      assert.deepEqual(await all(), [])
+    })
+}
+
+for (const format of ['binary', 'int8'] as const) {
+  test(format + ' scans compressed values then reloads float32 and checks latest state', async () => {
+    const s = unique()
+    const cached = mysqlRetrieval(db, model, () => now, { strategy: 'exact', format, factor: 3 })
+    await cached.create(s)
+    for (let i = 0; i < 44; i++) await cached.put(s, doc(String(i), '行程第' + i + '次确认'))
+    const stats = await cached.rebuildCache(s)
+    assert.equal(stats.count, 44)
+    assert.equal(stats.format, format)
+    assert.ok(stats.bytes < 44 * 4 * model.dimensions)
+    const q = '行程第11次确认'
+    const truth = (await api.search(s, q, { mode: 'vector' })).hits
+    assert.equal(truth[0].id, '11')
+    assert.deepEqual((await cached.search(s, q, { mode: 'vector' })).hits, truth)
+    const out = await cached.search(s, q, { mode: 'vector', timeoutMs: 5000, rerank: async () => {
+      await mutate.invalidate(s, '11', 'delete')
+      return [5, 4, 3, 2, 1]
+    } })
+    assert.equal(out.rerank, 'applied')
+    assert.ok(out.hits.length > 0 && out.hits.every(h => h.id !== '11'))
+    assert.equal((await cached.rebuildCache(s)).count, 43)
+  })
+}
+
+test('cache refresh on later requests handles future validity, generation swap and expired rows', async () => {
+  const s = unique()
+  let t = 10
+  const cached = mysqlRetrieval(db, model, () => t, { refreshMs: 3, strategy: 'graph' })
+  await cached.create(s)
+  await cached.put(s, doc('a'))
+  await cached.put(s, doc('b', '生效', { validFrom: 11, validTo: 14 }))
+  const list = async () => (await cached.search(s, '海滨馆', { mode: 'vector' })).hits.map(h => h.id).sort()
+  assert.deepEqual(await list(), ['a'])
+  t = 11
+  assert.deepEqual(await list(), ['a', 'b'])
+  t = 14
+  assert.deepEqual(await list(), ['a'])
+  await mutate.rebuild(s, model, 'split-next')
+  assert.deepEqual(await list(), ['a'])
+  assert.equal((await cached.search(s, '海滨馆')).hits[0].chunkVersion, 'split-next')
+  t = 20
+  assert.deepEqual(await list(), [])
+  assert.equal((await cached.rebuildCache(s)).count, 0)
+  await assert.rejects(api.rebuildCache(s), /cache_disabled/)
+})
