@@ -7,7 +7,7 @@ from pathlib import Path
 from check_stress import digest, np, permutation, read
 
 
-def verify(folder, matrices, core_only):
+def verify(folder, matrices, core_only, recovery=False):
     variants = ["mysql", "cached-exact", "cached-auto", "int8x4", "binaryx16"]
     revision = ["rev-exact", "rev-auto", "rev-int8x4", "rev-binaryx16"]
     totals = []
@@ -100,10 +100,33 @@ def verify(folder, matrices, core_only):
                         checked_id_count += len(top)
                 else:
                     assert not prefix and n in (4000, 10000)
+        restarted = {}
+        if recovery:
+            rebuilt = read(folder, f"mysql-{n}-recovery.json")
+            assert rebuilt["recovered"] == data("rev-revoke")["after"]
+            assert len(rebuilt["during"]) == 1 and rebuilt["during"][0]["recall10"] == 1
+            assert len(rebuilt["after"]) == 48
+            assert [(r["fraction"], r["query"]) for r in rebuilt["after"]] == [
+                (f, q) for f in fractions for q in range(24, 36)]
+            checked = 0
+            for row in rebuilt["during"] + rebuilt["after"]:
+                q, f = row["query"], row["fraction"]
+                allowed = order[:round(n*f)]
+                active = np.array([i for i in allowed if i not in dead])
+                expected = min(10, len(active))
+                ids, gold = row["ids"], row["truth"]
+                assert len(set(ids)) == len(ids) == len(set(gold)) == len(gold) == expected
+                assert set(ids + gold) <= set(active)
+                if matrices:
+                    exact = active[np.lexsort((active, -scores[active, q-24]))[:10]]
+                    assert exact.tolist() == gold
+                assert len(set(ids) & set(gold)) / expected == row["recall10"]
+                checked += len(ids)
+            restarted = dict(restartQueries=49, restartIds=checked, restartForbidden=0)
         totals.append({"n": n, "methods": len(modes), "truthSets": len(truth),
                        "measuredQueries": comparisons, "checkedIds": returned, "forbidden": 0,
                        "revocationQueries": checks, "returnedAfterRevocation": checked_totals,
-                       "individuallyRecheckedAfterRevocation": checked_id_count, "revokedHits": 0})
+                       "individuallyRecheckedAfterRevocation": checked_id_count, "revokedHits": 0, **restarted})
     return {"withIndependentFloat64Truth": bool(matrices), "sizes": totals}
 
 
@@ -114,6 +137,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--without-vectors", action="store_true")
     parser.add_argument("--core-only", action="store_true", help="Only verify runs using the row-by-row authority check")
+    parser.add_argument("--recovery", action="store_true", help="Also verify reads during and after restart")
     args = parser.parse_args()
     matrices = None
     if not args.without_vectors:
@@ -123,4 +147,4 @@ if __name__ == "__main__":
         corpus = np.memmap(args.directory / "vectors.f32", dtype="<f4", mode="r", shape=(100000, 512))
         questions = np.fromfile(args.directory / "queries.f32", dtype="<f4").reshape(120, 512)
         matrices = corpus, questions.astype(np.float64)
-    print(json.dumps(verify(args.directory, matrices, args.core_only), indent=2))
+    print(json.dumps(verify(args.directory, matrices, args.core_only, args.recovery), indent=2))

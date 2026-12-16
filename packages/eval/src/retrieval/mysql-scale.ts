@@ -11,7 +11,7 @@ import { scan, type Dense } from '../../../retrieval/src/ann/index.ts'
 import { calibrationSize, deadIds, fractions, loadCorpus, machine, permutation } from './bench-data.ts'
 import { mean, quantile, recall } from './metrics.ts'
 
-const scopeFor = (n: number, revision = false) => ({ owner: 'local-benchmark-only', matter: (revision ? 'rev-' : 'sim-') + n,
+export const scopeFor = (n: number, revision = false) => ({ owner: 'local-benchmark-only', matter: (revision ? 'rev-' : 'sim-') + n,
   topic: 1, purpose: 'scale', grant: 1 })
 const id = (i: number) => String(i).padStart(6, '0')
 const strategies: [string, CacheOptions?][] = [
