@@ -50,6 +50,26 @@ try {
 - `rebuild(scope, nextEncoder, chunkVersion)` 分别记录分块与向量版本。分批写新索引，来源变化或授权变化时条件更新失败并丢弃候选代，成功则一次换指针。切换后需传对应的 encoder。`rotateGrant(scope, newGrant)` 让上一代整批不可见。MySQL 是唯一持久真源，换机无需迁移向量服务。
 - 知乎与网页结果只用 `withTemporaryIndex(scope, encoder, currentScope, async index => { … })`。传入 `kind: 'zhihu' | 'web'`，回调离开即清空，失效用 `index.invalidate(id)` 或令实时授权函数返回 null。该接口不接数据库。持久入口运行时拒绝这两种类型。网页摘要只能作线索，授权取得的原文再核对。
 
+## 过滤与压缩的开关
+
+默认不建缓存。第四个参数可为指定范围启用进程内缓存。个人几千块先用精确向量，是否常驻缓存取决于数据库读回成本和可用内存。各方法的延迟、召回、失效检查和完整复现实验见[过滤检索实测](filtered-ann.md)。
+
+```ts
+// db、encoder 和 scope 由服务端提供。clock 取毫秒，范围来自可信的授权上下文。
+const fast = mysqlRetrieval(db, encoder, Date.now, {
+  strategy: 'auto', format: 'float32', eligibility: 'rows',
+  M: 12, efConstruction: 80, efSearch: 160, seed: 12160091, refreshMs: 300_000,
+})
+await fast.rebuildCache(scope)                  // 可选的预热，仅覆盖这个范围
+const result = await fast.search(scope, '开放到几点？')
+await fast.settleCache()                        // 需要检查后台刷新状态或关闭数据库时使用
+```
+
+- 传入 `{ strategy: 'exact' }` 可缓存完整向量，不建图。`post` 放大窗口后过滤，`pre` 在允许子图内查找，小集合退回精确扫描。`graph` 允许两跳穿过不合格节点，`auto` 按校准策略自动切换。传入 `policy` 可显式替换规则。直接使用底层 `AnnIndex` 时调用方须提供最新允许列表，不能把它当作权限接口。
+- 传入 `{ strategy: 'exact', format: 'int8', factor: 4 }` 或 `{ strategy: 'exact', format: 'binary', factor: 16 }` 可扫描压缩矩阵，按向量一路的 20 个名额放大候选，在 MySQL 读回原向量做 float32 精排。此处的 `exact` 表示扫描全部获准的压缩向量，最终排名仍可能有损。默认 `float32` 不做量化。这里的精排和可选的文本重排器是两个步骤。
+- 缓存默认使用 `eligibility: 'rows'`，每次从 MySQL 读取当前许可 ID。仅当所有写入方在同一事务内递增 `retrieval_scope.revision` 时，才可显式传 `'revision'`。编码完成后重查范围与修订号，相同修订按有效期过滤。修订变化、时间回拨或有新材料开始有效时恢复逐行查询。绕过写入约定可能挤占名额，最终回读仍会拦截已失效内容。
+- 每个实例只保留一个范围。首次查询立即走数据库并发起后台重建，后续读在刷新间隔到期后触发重建。多个自动请求合并为一个任务，不注册常驻定时器。可主动执行 `rebuildCache`。旧索引未命中新增合法 ID 时回退 MySQL 精确扫描。重建冲突不会覆盖旧缓存。`settleCache` 返回 `idle`、`ready`、`conflict` 或 `failed`。
+
 ## 手动 CPU 模型
 
 原模型 [BAAI/bge-small-zh-v1.5](https://huggingface.co/BAAI/bge-small-zh-v1.5) 与 [BAAI/bge-reranker-base](https://huggingface.co/BAAI/bge-reranker-base) 的上游模型卡均标注 MIT。以下为 2026-12-16 核对的 Xenova 转换件。两个固定修订的 Hugging Face 元数据列明对应量化基础模型，未单列转换件许可证。这里只做本地实验，不随包分发权重、分词器或向量库。未来分发前应复核所需声明。
