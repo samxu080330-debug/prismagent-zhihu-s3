@@ -1,0 +1,80 @@
+import { AnnIndex, Dense, type IndexOptions, type Options } from './index.ts'
+import { fromBlob, time, uint } from '../types.ts'
+import type { Scope, Snapshot } from '../types.ts'
+
+export interface CacheOptions extends Omit<IndexOptions, 'buildGraph'>, Options {
+  // Rebuild cooperatively on a later request. No idle timer or service.
+  refreshMs?: number
+}
+export interface CacheRow { key: string, source: string, embedding: Buffer }
+export interface ReadyCache {
+  index: string
+  revision: number
+  grant: number
+  createdAt: number
+  ids: Map<string, number>
+  bySource: Map<string, number[]>
+  ann: AnnIndex
+  keys: string[]
+}
+
+export function isCurrent(state: ReadyCache, s: Scope, snap: Snapshot) {
+  return state.index === snap.index && state.grant === s.grant
+}
+
+// One scope per slot. It contains opaque IDs and vectors only; original bodies never enter a graph.
+export class VectorCache {
+  private state?: ReadyCache
+  private ticket = 0
+  readonly options: CacheOptions
+  readonly refreshMs: number
+  constructor(opts: CacheOptions) {
+    this.options = structuredClone(opts)
+    this.refreshMs = uint(opts.refreshMs ?? 300_000)
+  }
+  read(s: Scope, snap: Snapshot) {
+    if (this.state && isCurrent(this.state, s, snap)) return this.state
+    return undefined
+  }
+  due(at: number) {
+    return !this.state || time(at) - this.state.createdAt >= this.refreshMs
+  }
+  invalidate(index: string, source?: string) {
+    if (this.state?.index !== index) return
+    if (source === undefined) {
+      this.state = undefined
+      this.ticket++
+      return
+    }
+    for (const i of this.state.bySource.get(source) ?? []) this.state.ann.mark(i)
+  }
+  async replace(s: Scope, snap: Snapshot, dimensions: number, at: number, load: () => Promise<CacheRow[]>,
+    current: () => Promise<Snapshot | null>, progress?: (n: number) => void | Promise<void>) {
+    const token = ++this.ticket, rows = await load()
+    const ids = new Map<string, number>(), keys: string[] = [], bySource = new Map<string, number[]>()
+    const data = new Float32Array(rows.length * dimensions)
+    for (const [i, row] of rows.entries()) {
+      if (ids.has(row.key)) throw Error('duplicate_chunk')
+      ids.set(row.key, i)
+      keys.push(row.key)
+      const bucket = bySource.get(row.source) ?? []
+      bucket.push(i)
+      bySource.set(row.source, bucket)
+      data.set(fromBlob(row.embedding, dimensions), i * dimensions)
+    }
+    rows.length = 0
+    const { format, strategy, M, efConstruction, seed } = this.options
+    const ann = await AnnIndex.build(new Dense(data, dimensions), {
+      ...(M === undefined ? {} : { M }), ...(seed === undefined ? {} : { seed }),
+      ...(efConstruction === undefined ? {} : { efConstruction }), format, buildGraph: strategy !== 'exact',
+    }, progress)
+    // A writer in any process invalidates the whole pending build. A late build cannot replace a newer one.
+    const latest = await current()
+    if (this.ticket !== token || !latest || latest.revision !== snap.revision || latest.index !== snap.index) {
+      throw Error('cache_rebuild_conflict')
+    }
+    this.state = { index: snap.index, revision: snap.revision, grant: s.grant,
+      createdAt: at, ids, keys, bySource, ann }
+    return { count: ann.count, bytes: ann.bytes, format: ann.format, fingerprint: ann.graph?.fingerprint() }
+  }
+}
