@@ -414,3 +414,163 @@ test('a cold search during manual prewarm cannot launch a competing graph that i
   assert.equal(warm.count, 1)
   assert.equal(await cached.settleCache(), 'idle')
 })
+
+test('delete physically purges all versions and generations, keeps content-free tombstone, blocks rebuild and re-put', async () => {
+  const s = unique(), other = unique()
+  const cached = mysqlRetrieval(db, model, () => now, { eligibility: 'revision', strategy: 'auto' })
+  await api.create(s)
+  await api.create(other)
+  await api.put(s, doc('a-secret', '第一版机密材料。'))
+  await api.put(s, doc('a-secret', '第二版机密更新。', { version: 2 }))
+  await api.put(s, doc('z-keep', '保留公开游记。'))
+  await api.put(other, doc('a-secret', '另一租户同名资料。'))
+  await cached.rebuildCache(s)
+
+  const started = barrier(), resume = barrier()
+  let calls = 0
+  const staged = mutate.rebuild(s, { ...model, async documents(texts) {
+    if (++calls === 2) { started.open(); await resume.wait }
+    return model.documents(texts)
+  } }, 'staged-gen')
+  await started.wait
+  const { rows: [beforeRev] } = await sql<{ revision: number }>`
+    select revision from retrieval_scope where scope_id = ${space(s)}`.execute(db)
+  try {
+    const { rows: [gens] } = await sql<{ n: number }>`
+      select count(distinct index_id) as n from retrieval_chunk
+      where scope_id = ${space(s)} and source_id = 'a-secret'`.execute(db)
+    assert.equal(Number(gens.n), 2)
+    assert.ok(await api.invalidate(s, 'a-secret', 'delete'))
+    assert.equal(await api.invalidate(s, 'a-secret', 'delete'), false)
+  } finally { resume.open() }
+  await assert.rejects(staged, /rebuild_conflict/)
+
+  const { rows: [afterRev] } = await sql<{ revision: number }>`
+    select revision from retrieval_scope where scope_id = ${space(s)}`.execute(db)
+  assert.equal(Number(afterRev.revision), Number(beforeRev.revision) + 1)
+
+  const countRows = async (table: 'retrieval_source' | 'retrieval_chunk', targetScope: typeof s, id: string) => {
+    const { rows: [row] } = await sql<{ n: number }>`
+      select count(*) as n from ${sql.table(table)}
+      where scope_id = ${space(targetScope)} and source_id = ${id}`.execute(db)
+    return Number(row.n)
+  }
+  assert.equal(await countRows('retrieval_source', s, 'a-secret'), 0)
+  assert.equal(await countRows('retrieval_chunk', s, 'a-secret'), 0)
+  assert.equal(await countRows('retrieval_source', s, 'z-keep'), 1)
+  assert.ok(await countRows('retrieval_chunk', s, 'z-keep') > 0)
+  assert.equal(await countRows('retrieval_source', other, 'a-secret'), 1)
+  assert.ok(await countRows('retrieval_chunk', other, 'a-secret') > 0)
+
+  const { rows: heads } = await sql<{
+    source_id: string, source_version: number, grant_version: number, revoked_at: number | null, deleted_at: number | null,
+  }>`select source_id, source_version, grant_version, revoked_at, deleted_at from retrieval_head
+    where scope_id = ${space(s)} and source_id = 'a-secret'`.execute(db)
+  assert.equal(heads.length, 1)
+  assert.equal(heads[0].source_id, 'a-secret')
+  assert.equal(heads[0].source_version, 2)
+  assert.equal(heads[0].revoked_at, null)
+  assert.notEqual(heads[0].deleted_at, null)
+  const { rows: headCols } = await sql<{ name: string }>`
+    select column_name as name from information_schema.columns
+    where table_schema = database() and table_name = 'retrieval_head'`.execute(db)
+  assert.ok(!headCols.some(c => c.name === 'content_hash' || c.name === 'original_text'))
+
+  for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+    assert.deepEqual((await cached.search(s, '机密', { mode })).hits.filter(h => h.id === 'a-secret'), [])
+    assert.deepEqual((await api.search(s, '游记', { mode })).hits.map(h => h.id), ['z-keep'])
+  }
+
+  await api.rebuild(s, model, 'after-purge')
+  for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+    assert.deepEqual((await api.search(s, '机密', { mode })).hits.filter(h => h.id === 'a-secret'), [])
+    assert.deepEqual((await api.search(s, '游记', { mode })).hits.map(h => h.id), ['z-keep'])
+  }
+  assert.equal(await countRows('retrieval_source', s, 'a-secret'), 0)
+  assert.equal(await countRows('retrieval_chunk', s, 'a-secret'), 0)
+
+  await assert.rejects(api.put(s, doc('a-secret', '企图复用', { version: 3 })), /source_unavailable/)
+  await mutate.rotateGrant(s, s.grant + 1)
+  await assert.rejects(api.put({ ...s, grant: s.grant + 1 }, doc('a-secret', '换代复用', { version: 3 })), /source_unavailable/)
+  assert.equal(await countRows('retrieval_source', s, 'a-secret'), 0)
+  assert.equal(await countRows('retrieval_chunk', s, 'a-secret'), 0)
+})
+
+test('revoke stays logical (content retained in tables, invisible to search), later delete purges it', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('rev', '撤权第一版正文。'))
+  await api.put(s, doc('rev', '撤权第二版正文。', { version: 2 }))
+  assert.ok(await api.invalidate(s, 'rev', 'revoke'))
+
+  for (const mode of ['keyword', 'vector', 'rrf'] as const) {
+    assert.deepEqual((await api.search(s, '撤权', { mode })).hits, [])
+  }
+  const { rows: sources } = await sql<{ source_version: number, original_text: string }>`
+    select source_version, original_text from retrieval_source
+    where scope_id = ${space(s)} and source_id = 'rev' order by source_version`.execute(db)
+  assert.equal(sources.length, 2)
+  assert.equal(sources[1].original_text, '撤权第二版正文。')
+  const { rows: [chunks] } = await sql<{ n: number }>`
+    select count(*) as n from retrieval_chunk
+    where scope_id = ${space(s)} and source_id = 'rev' and octet_length(embedding) > 0`.execute(db)
+  assert.ok(Number(chunks.n) > 0)
+
+  assert.ok(await api.invalidate(s, 'rev', 'delete'))
+  const { rows: [srcAfter] } = await sql<{ n: number }>`
+    select count(*) as n from retrieval_source where scope_id = ${space(s)} and source_id = 'rev'`.execute(db)
+  const { rows: [chunkAfter] } = await sql<{ n: number }>`
+    select count(*) as n from retrieval_chunk where scope_id = ${space(s)} and source_id = 'rev'`.execute(db)
+  assert.equal(Number(srcAfter.n), 0)
+  assert.equal(Number(chunkAfter.n), 0)
+})
+
+test('delete while first write is in flight rejects the write and persists no content', async () => {
+  const s = unique()
+  await api.create(s)
+  const start = barrier(), finish = barrier()
+  const slow = mysqlRetrieval(db, { ...model, async documents(texts) {
+    start.open(); await finish.wait; return model.documents(texts)
+  } }, () => now)
+  const upload = slow.put(s, doc('inflight', '首次写入中的敏感正文。'))
+  await start.wait
+  try { assert.ok(await mutate.invalidate(s, 'inflight', 'delete')) } finally { finish.open() }
+  await assert.rejects(upload, /source_unavailable/)
+
+  for (const table of ['retrieval_source', 'retrieval_chunk', 'retrieval_head'] as const) {
+    const { rows: [row] } = await sql<{ n: number }>`
+      select count(*) as n from ${sql.table(table)}
+      where scope_id = ${space(s)} and source_id = 'inflight'`.execute(db)
+    assert.equal(Number(row.n), 0)
+  }
+  const { rows: denials } = await sql<{ deleted_at: number | null }>`
+    select deleted_at from retrieval_denial
+    where scope_id = ${space(s)} and source_id = 'inflight'`.execute(db)
+  assert.equal(denials.length, 1)
+  assert.notEqual(denials[0].deleted_at, null)
+
+  await assert.rejects(api.put(s, doc('inflight', '再次写入')), /source_unavailable/)
+  await mutate.rotateGrant(s, s.grant + 1)
+  await assert.rejects(api.put({ ...s, grant: s.grant + 1 }, doc('inflight', '换代写入')), /source_unavailable/)
+})
+
+test('delete after grant rotation still purges older-grant source and chunk rows', async () => {
+  const s = unique()
+  await api.create(s)
+  await api.put(s, doc('legacy', '旧授权代次的敏感内容。'))
+  await mutate.rotateGrant(s, s.grant + 1)
+  const next = { ...s, grant: s.grant + 1 }
+  assert.ok(await api.invalidate(next, 'legacy', 'delete'))
+
+  const { rows: [srcAfter] } = await sql<{ n: number }>`
+    select count(*) as n from retrieval_source where scope_id = ${space(s)} and source_id = 'legacy'`.execute(db)
+  const { rows: [chunkAfter] } = await sql<{ n: number }>`
+    select count(*) as n from retrieval_chunk where scope_id = ${space(s)} and source_id = 'legacy'`.execute(db)
+  const { rows: heads } = await sql<{ deleted_at: number | null }>`
+    select deleted_at from retrieval_head where scope_id = ${space(s)} and source_id = 'legacy'`.execute(db)
+  assert.equal(Number(srcAfter.n), 0)
+  assert.equal(Number(chunkAfter.n), 0)
+  assert.equal(heads.length, 1)
+  assert.notEqual(heads[0].deleted_at, null)
+  await assert.rejects(api.put(next, doc('legacy', '新代次重录', { version: 2 })), /source_unavailable/)
+})
