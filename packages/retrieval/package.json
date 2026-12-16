@@ -1,0 +1,18 @@
+{
+  "name": "@prism/retrieval",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "dependencies": {
+    "@prism/db": "0.1.0",
+    "@prism/tools": "0.1.0",
+    "kysely": "0.29.9"
+  },
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "migrate": "node src/migrate.ts",
+    "test": "node --test \"test/**/*.test.ts\"",
+    "test:mysql": "node --test --test-concurrency=1 \"test/**/*.mysql.ts\""
+  }
+}
