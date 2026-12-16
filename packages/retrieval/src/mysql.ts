@@ -60,7 +60,13 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
   const cache = options ? new VectorCache(options) : undefined
   let maintenance: Promise<'ready' | 'conflict' | 'failed'> | undefined
   let maintenanceStatus: 'idle' | 'ready' | 'conflict' | 'failed' = 'idle'
+  let builders = 0
   async function rebuildCache(scope: Scope, progress?: (count: number) => void | Promise<void>) {
+    // A cold search must not start a second graph while an explicit prewarm is in flight.
+    builders++
+    try { return await loadCache(scope, progress) } finally { builders-- }
+  }
+  async function loadCache(scope: Scope, progress?: (count: number) => void | Promise<void>) {
     const s = bind(scope), snap = await snapshot(db, s)
     if (!cache) throw Error('cache_disabled')
     if (!snap) throw Error('grant_mismatch')
@@ -91,7 +97,7 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
   // A cold or ageing graph must not stall the current request for a full rebuild.
   // Coalesce automatic builds. During a build, read the last safe snapshot or scan MySQL.
   function refreshInBackground(s: Scope) {
-    if (maintenance) return
+    if (maintenance || builders) return
     maintenance = rebuildCache(s).then(
       () => 'ready' as const,
       (error: unknown) => error instanceof Error &&

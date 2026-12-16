@@ -401,3 +401,16 @@ test('final SQL checks still deny a direct head change without the writer revisi
   assert.deepEqual(answer.hits.map(h => h.id), ['b'])
   await assert.rejects(read.quote(s, old, '海滨馆'), /source_unavailable/)
 })
+
+test('a cold search during manual prewarm cannot launch a competing graph that invalidates it', async () => {
+  const s = unique()
+  const cached = mysqlRetrieval(db, model, () => now, { eligibility: 'revision', strategy: 'auto' })
+  await cached.create(s)
+  await cached.put(s, doc('d'))
+  const warm = await cached.rebuildCache(s, async () => {
+    assert.deepEqual((await cached.search(s, '海滨馆', { mode: 'vector' })).hits.map(h => h.id), ['d'])
+    await cached.settleCache()
+  })
+  assert.equal(warm.count, 1)
+  assert.equal(await cached.settleCache(), 'idle')
+})
