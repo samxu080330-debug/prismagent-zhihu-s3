@@ -180,7 +180,7 @@ export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepI
     let failure: Failure | undefined
     let code = ''
     let receipt: Receipt | null = null
-    let dispatched = false
+    let dispatched = false, thinking = false
     try {
       await turn.verify()
       await checkLease()
@@ -195,7 +195,10 @@ export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepI
       dispatched = true
       result = await collect(ports.model, req, input.signal, preview ? async text => {
         if (!interrupted()) await preview.feed(text)
-      } : undefined, input.chat?.arrived)
+      } : undefined, input.chat ? kind => {
+        thinking = kind === 'thinking'
+        input.chat!.arrived(kind)
+      } : undefined)
       if (result.receipt) receipt = bindReceipt(call, result.receipt)
       if (result.error) {
         failure = failureOf(result.error)
@@ -239,7 +242,7 @@ export async function executeStep(run: RunRecord, ports: LoopPorts, input: StepI
     // 先决定重试资格，和本次只结算的决定一起落盘。重启不能绕过过滤、取消或 Retry-After。
     const supplement = input.chat && !input.chat.prompt.direct && receipt && attempt === 1 &&
       (failure?.kind === 'validation' && code === 'missing_end' ||
-        code === 'length' && !input.chat.body && result?.sawTool)
+        code === 'length' && !input.chat.body && (thinking || result?.sawTool))
     const delay = supplement ? 0 : failure && result && !input.chat?.prompt.direct && !input.chat?.body ? retryDelay(failure, {
       mode: profile.mode, calls: budget.calls + attempt - first + 1, attempt,
       remainingMs: remaining(), uncertain: !receipt, planApproved: profile.mode === 'task' && !!run.plan.length,

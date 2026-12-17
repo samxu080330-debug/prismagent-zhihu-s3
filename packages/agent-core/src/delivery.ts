@@ -1,11 +1,11 @@
 import type { ContentKind, NativeCall } from '@prism/model'
 import { checkActions, uniqueKeys, type BoundTurn, type ToolIdentity } from './check-actions.ts'
 import { type ChatChoice, type ChatPrompt } from './chat-context.ts'
-import { follows, sentences, violation, type TextViolation } from './delivery-guard.ts'
-import { projection } from './project.ts'
+import { follows, isQuestion, sentences, violation, type TextViolation } from './delivery-guard.ts'
+import { projection, UnboundReference } from './project.ts'
 import { splitToolMarkup } from './tool-markup.ts'
 
-export type Removal = TextViolation | 'invalid_citation' | 'invalid_tool' | 'unavailable_tool' |
+export type Removal = TextViolation | 'off_topic' | 'invalid_citation' | 'invalid_tool' | 'unavailable_tool' |
   'duplicate_tool' | 'invalid_proposal' | 'truncated' | 'timeout' | 'budget' | 'empty' | 'missing_receipt' |
   'filtered' | 'transport' | 'tool_markup'
 export interface DeliveryCut {
@@ -14,10 +14,13 @@ export interface DeliveryCut {
   kind: 'body' | 'marker' | 'operation' | 'tool' | 'citation'
   original: string
   detail?: string
+  referenceIssue?: UnboundReference['issue']
 }
 export type DeliveryStats = {
   choice?: ChatChoice
-  followed?: boolean
+  followed?: boolean // 仅模型自身命中
+  afterFallback?: boolean
+  standardQuestion?: boolean
   firstMs: number | null
   firstKind?: ContentKind
   firstVisibleMs?: number | null
@@ -84,17 +87,19 @@ export function delivery(options: {
     options.firstReceived()
     log('first_content', kind)
   }
+  let standardQuestion = false
   let direct = false, preface = '', removed = false, call = 0
   let accepted: NativeCall[] = []
   let log: Log = () => {}
-  function remove(reason: Removal, text = '', kind: DeliveryCut['kind'] = 'body', detail?: string) {
+  function remove(reason: Removal, text = '', kind: DeliveryCut['kind'] = 'body', detail?: string,
+    referenceIssue?: DeliveryCut['referenceIssue']) {
     reasons.push(reason)
     // 完整正文已经交付时，单独的缺票或空尝试属于账务/传输诊断，并未剔除任何内容。
     const cut = reason !== 'missing_receipt' && reason !== 'empty'
     removed ||= cut
     log(cut ? 'removed' : 'diagnostic', reason)
     if (text && kind === 'body') options.removed?.(text, reason)
-    if (text && cut) options.onCut?.({ call, reason, kind, original: text, detail })
+    if (text && cut) options.onCut?.({ call, reason, kind, original: text, detail, referenceIssue })
   }
   function bind(trace: Log) { log = trace }
   function start() {
@@ -105,6 +110,8 @@ export function delivery(options: {
   }
   function observe(turn: BoundTurn, checkLease: () => Promise<void>) {
     const state = turn.context.boundaries!
+    const choice = prompt.choice
+    const target = choice?.mode === 'ask' ? choice.target : undefined
     let pending = '', markup = '', native = false
     const initialLength = body.length
     async function feed(chunk: string, flush = false) {
@@ -123,7 +130,8 @@ export function delivery(options: {
         turn.policy()
         if (!body && !/[\p{L}\p{N}\p{So}]/u.test(part)) continue
         body += part
-        if (!native) {
+        // 未命中的问句先缓冲。最终交付时可能被标准问法替换，不能让预览先问出。
+        if (!native && !(target && isQuestion(part) && !follows(target, part))) {
           if (firstVisibleMs === null) { firstVisibleMs = options.elapsed(); log('first_visible') }
           options.show(part)
         }
@@ -137,8 +145,8 @@ export function delivery(options: {
       const cites = new Set<string>()
       const ids = new Set(calls.map(c => c.callId))
       const projected = projection(turn.context)
-      const checkBatch = (list: NativeCall[]) => checkActions(turn,
-        { invocation: turn.context.invocation, calls: reindex(list) }, { previous, intermediate: true })
+      const checkBatch = (list: NativeCall[], questionKey?: string) => checkActions(turn,
+        { invocation: turn.context.invocation, calls: reindex(list) }, { previous, intermediate: true, questionKey })
       let permission: NativeCall | undefined
       const tools: NativeCall[] = []
       for (const c of calls) {
@@ -147,12 +155,13 @@ export function delivery(options: {
         try { uniqueKeys(c.argsJson); args = JSON.parse(c.argsJson) }
         catch { remove('invalid_tool', c.argsJson, 'tool'); continue }
         if (c.name === 'ask_user' || c.name === 'answer') {
-          const text = nativeBody(c.name, args)
+          let text = nativeBody(c.name, args)
           if (!text.trim()) { remove('invalid_tool', c.argsJson, 'tool'); continue }
           // 不把不能独立成立的“为什么”和备选项留在被拒问题之后。
           if (c.name === 'ask_user') {
             const bad = violation(args.question, state)
             if (bad) { remove(bad, args.question); continue }
+            if (target && !follows(target, args.question)) text = args.question
           }
           if (body.slice(initialLength).trim() !== text.trim()) await feed((body ? '\n' : '') + text, true)
           if (Array.isArray(args.cites)) for (const ref of args.cites) {
@@ -203,7 +212,7 @@ export function delivery(options: {
               const detail = ['invalid_slot', 'use_set_lean', 'unknown_reference', 'source_unavailable', 'quote_ambiguous',
                 'quote_not_found', 'invalid_strict_args', 'invalid_operations', 'duplicate_operation', 'duplicate_route',
                 'invalid_action', 'action_denied'].includes(code) ? code : undefined
-              remove('invalid_proposal', original, 'operation', detail)
+              remove('invalid_proposal', original, 'operation', detail, e instanceof UnboundReference ? e.issue : undefined)
             }
           }
           if (ops.length) accepted.push({ ...c, argsJson: JSON.stringify({ ops }) })
@@ -224,7 +233,19 @@ export function delivery(options: {
       if (!end) preface = stepText
       if (!end && !accepted.length) throw new Error('missing_end')
       accepted = reindex(accepted)
-      return checkBatch(end ? [...accepted, end] : accepted)
+      const needsQuestion = end?.name === 'answer' && target && !follows(target, body) && !violation(target, state)
+      const checked = await checkBatch(end ? [...accepted, end] : accepted, needsQuestion ? choice?.key : undefined)
+      if (!needsQuestion || !target || !checked.canSupplement) return checked
+      // 同批操作投影后仍可问才补。保留分析，偏题问句只供未交付口径复核。
+      const parts = sentences(body).complete
+      const kept = parts.filter(s => !isQuestion(s)).join('').trim()
+      const finalText = kept ? kept + '\n' + target : target
+      const final = await checkBatch([...accepted, answer(finalText, [...cites], ids)])
+      for (const part of parts.filter(isQuestion)) remove('off_topic', part)
+      body = finalText
+      standardQuestion = true
+      log('standard_question')
+      return final
     }
     // 只收尾截止前已到达的自然正文，不从迟到流、半截工具参数或未闭合引文拼答案。
     async function keepTail() {
@@ -250,11 +271,12 @@ export function delivery(options: {
   function stats(delivered: boolean): DeliveryStats {
     if (delivered && firstVisibleMs === null) { firstVisibleMs = options.elapsed(); log('first_visible') }
     const choice = prompt.choice
-    const followed = choice?.mode === 'ask' ? delivered && follows(choice.target!, body) : undefined
+    const afterFallback = choice?.mode === 'ask' ? delivered && follows(choice.target!, body) : undefined
+    const followed = standardQuestion ? false : afterFallback
     if (followed !== undefined) log('question_followed', followed ? 'yes' : 'no')
     const disposition = !delivered ? 'whole' : removed ? 'partial' : 'clean'
     log('delivery', disposition)
-    return { choice, followed, firstMs, firstKind, firstVisibleMs, direct, disposition, reasons }
+    return { choice, followed, afterFallback, standardQuestion, firstMs, firstKind, firstVisibleMs, direct, disposition, reasons }
   }
   return { prompt, bind, start, observe, remove, stats, arrived, get calls() { return accepted }, get preface() { return preface },
     get body() { return hasReply(body) ? body : '' },

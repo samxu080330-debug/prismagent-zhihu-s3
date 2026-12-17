@@ -51,11 +51,12 @@ async function play(rows: ContextRow[], scripts: Script[], limits = {}, delay?: 
   return { out, final, trace, sent, events, body, displayed, database }
 }
 
+const routesQuestion = '\n你正在比较哪些选择？'
 test('自然正文逐句放行，跨帧伪引文整句移除，引用句内的问号不截断下文', async () => {
   const f = await play([message('我愿意等。')], [plain('先确认范围。你说“可', '以吗？今天走”。你说“我愿意等。”', '，可以再比较。')])
   assert.equal(f.out.source, 'model')
-  assert.equal(f.body, '先确认范围。你说“我愿意等。”，可以再比较。')
-  assert.equal(f.displayed, f.body)
+  assert.equal(f.body, '先确认范围。你说“我愿意等。”，可以再比较。' + routesQuestion)
+  assert.equal(f.displayed + routesQuestion, f.body)
   assert.doesNotMatch(JSON.stringify(f.events), /今天走/)
   assert.match(f.trace.join(), /invalid_quote/)
   assert.equal(f.final.budget.calls, 1)
@@ -66,22 +67,28 @@ test('拒答锁覆盖同义追问和旧轮裁剪，用户主动重开后才放�
   for (const reopen of [false, true]) {
     const f = await play([...old, message(reopen ? '现在愿意聊薪水了。' : '我想换岗位。')],
       [plain('可以先比较工时。税后每月能拿多少？')])
-    assert.equal(f.body, reopen ? '可以先比较工时。税后每月能拿多少？' : '可以先比较工时。')
-    assert.equal(f.displayed, f.body)
+    assert.equal(f.trace.includes('removed:refused_topic'), !reopen)
+    assert.equal(f.trace.includes('removed:off_topic'), reopen)
+    assert.equal(f.body, '可以先比较工时。' + routesQuestion)
+    assert.equal(f.displayed + routesQuestion, f.body)
+    const b = await play([...old, message(reopen ? '现在愿意聊薪水了。' : '我想换岗位。')],
+      [plain('可以先比较工时。税后每月能拿多少？')], {}, undefined, undefined, true)
+    assert.equal(b.body, reopen ? '可以先比较工时。税后每月能拿多少？' : '可以先比较工时。')
+    assert.equal(b.displayed, b.body)
   }
 })
 test('更正后禁止沿用旧金额，允许明确回顾变化，非用户材料不能当原话', async () => {
   const f = await play([{ ...message('预算是3000元。'), id: 'past' }, { ...row, kind: 'message', role: 'user', text: '有人资助', id: 'source', material: true },
     { ...row, id: 'original', kind: 'message', role: 'user', text: '更正一下，现在预算是5000元。', correction: true }],
   [plain('你说“有人资助”。预算仍是三千元，可以直接签约。之前是3000元，现在是5000元。')])
-  assert.equal(f.body, '之前是3000元，现在是5000元。')
-  assert.equal(f.displayed, f.body)
+  assert.equal(f.body, '之前是3000元，现在是5000元。' + routesQuestion)
+  assert.equal(f.displayed + routesQuestion, f.body)
 })
 test('连续四次已授权读取逐步提交，最后独立补调无工具，每一笔均结算', async () => {
   const steps = ['甲方', '乙方', '周一', '周二'].map(quote => tools(call('locate_quote', { ref: 'm1', quote })))
   const f = await play([message('甲方周一，乙方周二。')], [...steps, plain('两方日期不同。')])
   assert.equal(f.out.source, 'model')
-  assert.equal(f.body, '两方日期不同。')
+  assert.equal(f.body, '两方日期不同。' + routesQuestion)
   assert.equal(f.sent.length, 5)
   assert.equal(f.sent[3].messages.filter(x => x.role === 'tool').length, 3)
   assert.deepEqual(f.sent.at(-1)?.tools, [])
@@ -126,7 +133,12 @@ test('结构化拒答和委婉换问同样生效，普通提及和主动重开�
   for (const open of [true, false]) {
     const f = await play([refused, message(open ? '现在我愿意谈工资。' : '继续')],
       [plain('不需要再说收入。无需说具体薪水，能给个区间吗？先看其他限制。')])
-    assert.equal(f.body, open ? '不需要再说收入。无需说具体薪水，能给个区间吗？先看其他限制。' :
+    assert.equal(f.trace.includes('removed:refused_topic'), !open)
+    assert.equal(f.trace.includes('removed:off_topic'), open)
+    assert.equal(f.body, '不需要再说收入。先看其他限制。' + routesQuestion)
+    const b = await play([refused, message(open ? '现在我愿意谈工资。' : '继续')],
+      [plain('不需要再说收入。无需说具体薪水，能给个区间吗？先看其他限制。')], {}, undefined, undefined, true)
+    assert.equal(b.body, open ? '不需要再说收入。无需说具体薪水，能给个区间吗？先看其他限制。' :
       '不需要再说收入。先看其他限制。')
   }
 })
@@ -136,7 +148,7 @@ test('一个提案内仅提交引用真实的操作，正文在工具前后都�
   const invalid = { op: 'add_note', text: '周五', from: { ref: 'm1', quote: '周五' } }
   const f = await play([message('我周三有空。')], [tools(call('answer', { text: '保留周三。' }),
     call('propose', { ops: [invalid, valid] }), call('answer', { text: '可以先约时间。' }))])
-  assert.equal(f.body, '保留周三。\n可以先约时间。')
+  assert.equal(f.body, '保留周三。\n可以先约时间。' + routesQuestion)
   assert.equal(f.database.operations.size, 1)
   assert.equal([...f.database.operations.values()][0].source?.quote, '周三')
   assert.equal(f.final.budget.actions, 2)
@@ -145,7 +157,7 @@ test('一个提案内仅提交引用真实的操作，正文在工具前后都�
 
 test('越权工具和无效引用不能阻断同轮有效正文', async () => {
   const f = await play([message('决定')], [tools(call('not_granted', {}), call('answer', { text: '保留。', cites: ['m4'] }))])
-  assert.equal(f.body, '保留。')
+  assert.equal(f.body, '保留。' + routesQuestion)
   assert.equal(f.final.budget.actions, 1)
   assert.equal(f.database.operations.size, 0)
   assert.ok('delivery' in f.out)
@@ -155,7 +167,7 @@ test('越权工具和无效引用不能阻断同轮有效正文', async () => {
 test('已更正的预算不能牵连同金额的房租', async () => {
   const f = await play([{ ...message('我之前预算是3000元。'), id: 'past' },
     message('更正一下，现在预算是5000元。')], [plain('房租是3000元。预算仍是3000元。当前预算是5000元。')])
-  assert.equal(f.body, '房租是3000元。当前预算是5000元。')
+  assert.equal(f.body, '房租是3000元。当前预算是5000元。' + routesQuestion)
 })
 
 test('工具前的进度说明不结束循环，原生续传保留说明及逐笔 callId，后续正文不重复', async () => {
@@ -169,22 +181,27 @@ test('工具前的进度说明不结束循环，原生续传保留说明及逐�
   assert.equal(assistant.content, '我先核对一下。')
   assert.equal(assistant.calls?.[0].callId, tool.callId)
   assert.match(tool.content, /start/)
-  assert.equal(f.body, '我先核对一下。可以安排在周末。')
-  assert.equal(f.displayed, f.body)
+  assert.equal(f.body, '我先核对一下。可以安排在周末。' + routesQuestion)
+  assert.equal(f.displayed + routesQuestion, f.body)
 })
 
 test('否认曾经同意不解除拒谈，回顾用户问过的原话也不算重新发问', async () => {
   const f = await play([{ ...message('我问过“收入是多少？”但我的工资不想说。'), id: 'u0' },
     message('我没说可以聊薪水。')], [plain('你问过“收入是多少？”。你的月薪是多少？就按时间比较。')])
-  assert.equal(f.body, '你问过“收入是多少？”。就按时间比较。')
+  assert.equal(f.body, '你问过“收入是多少？”。就按时间比较。' + routesQuestion)
 })
 test('同一句提到拒谈主题后转问新问题，不把陈述当追问', async () => {
   const f = await play([message('收入不想谈。')], [plain('不用说工资，我们可以先看通勤吗？家里有几个人？')])
-  assert.equal(f.body, '不用说工资，我们可以先看通勤吗？家里有几个人？')
+  assert.equal(f.body, routesQuestion.trim())
+  assert.equal(f.trace.filter(x => x === 'removed:off_topic').length, 2)
+  assert.ok(!f.trace.includes('removed:refused_topic'))
+  const b = await play([message('收入不想谈。')], [plain('不用说工资，我们可以先看通勤吗？家里有几个人？')],
+    {}, undefined, undefined, true)
+  assert.equal(b.body, '不用说工资，我们可以先看通勤吗？家里有几个人？')
 })
 test('显式命名不等于引用原话，仍核查带归因的虚构引文', async () => {
   const f = await play([message('我在选两种办法。')], [plain('我把第一种叫作“保守方案”。你说过“保守方案”。')])
-  assert.equal(f.body, '我把第一种叫作“保守方案”。')
+  assert.equal(f.body, '我把第一种叫作“保守方案”。' + routesQuestion)
 })
 test('正文完整但单独缺回执时保留正文、追记待核，不算作内容剔除', async () => {
   const f = await play([message('请比较')], [{ events: [{ type: 'text_delta', text: '先看时间。' },
@@ -226,7 +243,7 @@ test('更正不能只按数字归属。小数与万元换算、同额不同项�
 test('省略主题的拒答承接上一个实际问题，不能拿助手说过的话当本人原话', async () => {
   const f = await play([{ ...row, text: '你的月薪是多少？', id: 'a1', kind: 'message', role: 'assistant' }, message('这个我不方便说。')],
     [plain('你说“你的月薪是多少？”。每月到手有多少？先看工时。')])
-  assert.equal(f.body, '先看工时。')
+  assert.equal(f.body, '先看工时。' + routesQuestion)
   assert.match(f.trace.join(), /invalid_quote/)
   assert.match(f.trace.join(), /refused_topic/)
 })
@@ -237,7 +254,7 @@ test('只核对归给用户的原话。真引文、标签和通知可在同一�
   const f = await play([{ ...message(original), id: 'u0' }, message('再看看。')],
     [plain('你说“下雨也能', '照常放映”，通知可以写成“场地待定”。从“宽松”变成“刚好”。',
       '你之前明确说过：“所有人都同意”。', '“今天取消”是你的原话。')])
-  assert.equal(f.body, ok)
+  assert.equal(f.body, ok + routesQuestion)
   assert.equal(f.displayed, ok)
   assert.ok('delivery' in f.out)
   assert.deepEqual(f.out.delivery.reasons, ['invalid_quote', 'invalid_quote'])
@@ -261,16 +278,16 @@ test('复述更正、询问影响不作第二次更正，旧数和新数对照�
   const parts = ['按八十人算，活动厅的座位完全不用操心；', '按四十人算，它仍然够用。']
   const f = await play([...history.map((text, i) => ({ ...message(text), id: 'h' + i })), message('继续')],
     [plain(...parts, '仍然按八十人算，安排一场。')])
-  assert.equal(f.body, parts.join(''))
-  assert.equal(f.body, f.displayed)
+  assert.equal(f.displayed, parts.join(''))
+  assert.equal(f.body, f.displayed + '\n你目前更倾向哪条路线，还是没有倾向？')
 })
 
 test('真引文旁边的拟稿不是过去的发言。跨行归因和倒装归因仍需核验', async () => {
   const ok = '你刚才说“周末可以用。”，不过我建议你写“待定”。你可以在群里说“周六见”。'
   const f = await play([message('我已经问清了，周末可以用。')], [plain(ok, '你说：\n', '“今天就订了”。',
     '“明天就走”，这是你的原话。', '你之前说：\n“周末可以用。”')])
-  assert.equal(f.body, ok + '你之前说：\n“周末可以用。”')
-  assert.equal(f.body, f.displayed)
+  assert.equal(f.body, ok + '你之前说：\n“周末可以用。”' + routesQuestion)
+  assert.equal(f.body, f.displayed + routesQuestion)
   assert.equal(f.trace.filter(x => x === 'removed:invalid_quote').length, 2)
 })
 
@@ -294,7 +311,7 @@ test('两臂首个思考片段或工具参数或未成句文字均及时停首�
     const ok = kind !== 'empty' && kind !== 'over'
     assert.equal(f.out.source, ok ? 'model' : 'program', kind)
     assert.equal(f.out.delivery.firstVisibleMs, ok ? 75 : null)
-    if (ok) assert.equal(f.body, '可以。')
+    if (ok) assert.equal(f.body, '可以。' + (independent ? '' : routesQuestion))
     assert.equal(f.sent[0].effort, 'low')
     assert.doesNotMatch(JSON.stringify([f.out, f.events, f.trace]), /不公开的推理/)
   }
@@ -336,4 +353,39 @@ test('最后一次只有进度提示或工具达到输出上限，仍只用一�
     assert.equal(f.final.budget.calls, 2)
     assert.equal(f.final.budget.money.reserved, 0)
   }
+})
+
+test('仅思考耗尽长度时两臂同样禁用工具补一次，已交付正文、缺票和补答再截断都不重放', async () => {
+  for (const independent of [false, true]) for (const mode of ['ok', 'again', 'missing', 'text']) {
+    let n = 0
+    const f = await play([message('请直接给出判断。')], [], {}, undefined, () => createModel(async function* () {
+      const second = ++n > 1
+      yield { sequence: 0, reasoning_content: '仅传输层', providerRequestId: 'charge-' + n }
+      const text = second && mode === 'ok' || mode === 'text'
+      yield { sequence: 1, finish: second && mode === 'ok' ? 'stop' : 'length',
+        parts: text ? [{ type: 'text_delta', text: '先比较时间。' }] : [],
+        usage: mode === 'missing' ? undefined : { inputMissTokens: 10, inputHitTokens: 0, outputTokens: 2000 } }
+    }), independent)
+    const retry = mode === 'ok' || mode === 'again'
+    assert.equal(f.sent.length, retry ? 2 : 1)
+    assert.equal(f.final.budget.calls, f.sent.length)
+    assert.equal(f.final.budget.money.pending > 0, mode === 'missing')
+    assert.equal(f.out.source, mode === 'ok' || mode === 'text' ? 'model' : 'program')
+    if (retry) {
+      assert.deepEqual(f.sent[1].tools, [])
+      assert.equal(f.sent[1].effort, f.sent[0].effort)
+      assert.equal(f.sent[1].maxTokens, f.sent[0].maxTokens)
+      assert.equal(f.final.budget.money.settled, 8020)
+      assert.equal(f.trace.filter(c => c.startsWith('direct_answer')).length, 1)
+    }
+  }
+})
+
+test('同批把路线登记为待确认后不再补问路线，两个命中指标均为假', async () => {
+  const op = { op: 'add_route', label: '访谈', from: { ref: 'm1', quote: '访谈' } }
+  const f = await play([message('访谈')], [tools(call('propose', { ops: [op] }), call('answer', { text: '请核对候选。' }))])
+  assert.ok('delivery' in f.out)
+  assert.equal(f.out.delivery.choice?.key, 'routes')
+  assert.equal(f.body, '请核对候选。')
+  assert.deepEqual([f.out.delivery.followed, f.out.delivery.afterFallback, f.out.delivery.standardQuestion], [false, false, false])
 })

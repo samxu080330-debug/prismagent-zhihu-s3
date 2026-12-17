@@ -104,7 +104,7 @@ export function chatTools(tools: readonly ToolSpec[], direct: boolean) {
         type: 'string', enum: ['limit', 'deadline', 'experience', ...(name === 'mark' ? ['lean'] : [])],
       }
     }
-    spec.function.description = '仅在需要登记时调用，from 取用户消息标识和连续原话。限制、截止、经历和倾向以外的具体信息可用 add_note，无需重复登记。'
+    spec.function.description = '仅登记新信息。from.ref 用本人消息代号（如 m1），quote 取连续原话。route 和 routes 只用账本 route 行首代号（如 r1），禁止用名称。笔记 add_note 的 about 只能用本次账本已显示的代号，没有明确目标就省略 about。'
     return spec
   })
 }

@@ -93,7 +93,7 @@ test('多段正文按句流出，旧式 answer 的转义和代理对完整，首
   assert.equal(result.source, 'model')
   assert.deepEqual(f.shown.flatMap(e => e.type === 'answer_delta' ? [e.text] : []), ['先说一句。'])
   assert.ok('reply' in result && result.reply.name === 'answer')
-  assert.equal(result.reply.args.text, '先说一句。\n首段😀\n尾段')
+  assert.equal(result.reply.args.text, '先说一句。\n首段😀\n尾段\n你正在比较哪些选择？')
   assert.ok(f.timeline.indexOf('answer_delta') < f.timeline.indexOf('usage'))
   assert.ok(f.timeline.indexOf('reply') > f.timeline.indexOf('settle'))
   assert.equal(f.sent.length, 1)
@@ -104,7 +104,7 @@ test('多段正文按句流出，旧式 answer 的转义和代理对完整，首
   assert.doesNotMatch(JSON.stringify([f.shown, f.traces]), /内部|argsJson|billingAccountRef/)
 })
 
-test('E07、E08 已说清路线与倾向时程序另选问题，模型偏离如实计数，不补写也不丢弃', async () => {
+test('E07、E08 已说清路线与倾向时程序另选问题，偏题只记未命中，标准问法随本次提交交付', async () => {
   for (const text of ['做访谈还是发问卷，我倾向访谈', '读研还是就业，我没有倾向']) {
     for (const question of ['你更倾向哪条路线？', '你正在比较哪些选择？']) {
       const bad = ask('g1', question)
@@ -114,7 +114,12 @@ test('E07、E08 已说清路线与倾向时程序另选问题，模型偏离如�
       assert.equal(result.source, 'model')
       assert.equal(f.sent.length, 1)
       assert.equal(f.shown.length, 1)
-      assert.ok(JSON.stringify(f.shown).includes(question))
+      assert.ok(!JSON.stringify(f.shown).includes(question))
+      assert.equal(result.reply.name, 'answer')
+      assert.equal(result.reply.args.text, '有哪些不能突破的限制？')
+      assert.equal(result.delivery.standardQuestion, true)
+      assert.equal(result.delivery.afterFallback, true)
+      assert.match(JSON.stringify(f.finishes), /有哪些不能突破的限制/)
       assert.equal(result.delivery.choice?.key, 'limit')
       assert.equal(result.delivery.followed, false)
       assert.doesNotMatch(JSON.stringify(f.sent[0]), /fills|可问代号|\bg\d+\b/)

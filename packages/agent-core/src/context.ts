@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util'
 import type { ModelMessage, ToolSpec } from '@prism/model'
 import type { ReadPort, Scope, ScopedReader, SourceRef } from './ports.ts'
 import type { Criterion, Effect } from './decision.ts'
@@ -60,14 +61,26 @@ export function sameScope(a: Scope, b: Scope) {
   return a.userId === b.userId && a.matterId === b.matterId && a.topicRevision === b.topicRevision
 }
 
-function live(rows: readonly ContextRow[], scope: Scope, filter: Access) {
+function live(rows: readonly ContextRow[], scope: Scope, filter: Access, onDuplicate?: () => void,
+  ambiguous = new Set<string>()) {
   const latest = new Map<string, ContextRow>()
   for (const r of rows) {
     if (!sameScope(r.scope, scope)) continue
     if (!r.id.trim() || !Number.isSafeInteger(r.version) || r.version < 1) throw new Error('invalid_reference')
     const old = latest.get(r.id)
-    if (old && (old.kind !== r.kind || old.version === r.version)) throw new Error('duplicate_id')
+    if (old && (old.kind !== r.kind || old.version === r.version)) {
+      onDuplicate?.()
+      if (isDeepStrictEqual(old, r)) continue
+      // 本人原话冲突不能猜测版本或绕过拒谈。其他歧义行及其依赖不参与投影。
+      if (old.kind === 'message' || r.kind === 'message') throw new Error('duplicate_id')
+      ambiguous.add(r.id)
+    }
     if (!old || r.version > old.version) latest.set(r.id, r)
+  }
+  if (ambiguous.size) {
+    for (const r of latest.values()) if ('routeId' in r && r.routeId && ambiguous.has(r.routeId)) ambiguous.add(r.id)
+    for (const r of latest.values()) if (r.kind === 'condition' && r.reasonIds.some(id => ambiguous.has(id))) ambiguous.add(r.id)
+    for (const r of latest.values()) if (r.kind === 'gap' && r.about.some(id => ambiguous.has(id))) ambiguous.add(r.id)
   }
   // 先选最新版本，再排除墓碑。不能因为新版本已撤回就恢复旧版。
   const currentFacts = new Map<string, FactRow>()
@@ -77,7 +90,7 @@ function live(rows: readonly ContextRow[], scope: Scope, filter: Access) {
       currentFacts.set(row.slot, row)
     }
   }
-  return [...latest.values()].filter(r => (r.kind !== 'fact' || currentFacts.get(r.slot) === r) && !r.deleted && !r.withdrawn
+  return [...latest.values()].filter(r => !ambiguous.has(r.id) && (r.kind !== 'fact' || currentFacts.get(r.slot) === r) && !r.deleted && !r.withdrawn
     && (r.expiresAtMs === undefined || r.expiresAtMs > filter.nowMs)
     && (r.grantVersion === undefined || r.grantVersion === filter.grantVersion)
     && (r.kind !== 'memory' && r.kind !== 'source' || (r.allowed && r.purpose === filter.purpose
@@ -93,11 +106,11 @@ function matchScore(query: string, text: string) {
   return score
 }
 
-export function memoryRead(data: readonly ContextRow[]): ContextRead {
+export function memoryRead(data: readonly ContextRow[], onDuplicate?: () => void): ContextRead {
   return { scoped(scope) {
     const target = { ...scope }
     let access: Access | undefined
-    const rows = () => live(data, target, access ?? { purpose: '', grantVersion: -1, nowMs: Date.now() })
+    const rows = () => live(data, target, access ?? { purpose: '', grantVersion: -1, nowMs: Date.now() }, onDuplicate)
     return {
       async snapshot(filter) {
         access = { purpose: filter.purpose, grantVersion: filter.grantVersion, nowMs: filter.nowMs }
@@ -141,14 +154,20 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
   if (!invocation.trim() || !purpose.trim() || !Number.isSafeInteger(limit) || limit <= 0) throw new Error('invalid_context')
   const reader = read.scoped({ ...scope }, input.signal)
   const access = { purpose, grantVersion, nowMs }
-  const data = live(await reader.snapshot(access), scope, access)
+  const ambiguous = new Set<string>()
+  const data = live(await reader.snapshot(access), scope, access, undefined, ambiguous)
   const current = data.find(r => r.kind === 'message' && r.role === 'user' && r.id === currentId)
   if (!current) throw new Error('missing_current')
   const hits = await reader.relevant({ text: current.text, purpose, limit: data.length })
   const byId = new Map(data.map(r => [r.id, r]))
+  const selected = new Set<string>()
   const relevant = hits.flatMap(h => {
+    // 外部检索器可能仍返回刚从快照隔离的笔记。只忽略已知碰撞，其余失配依然拒绝。
+    if (ambiguous.has(h.id)) return []
     const r = byId.get(h.id)
     if (!r || r.version !== h.version || r.text !== h.text) throw new Error('invalid_reference')
+    if (selected.has(r.id) || !['source', 'memory', 'note'].includes(r.kind)) return []
+    selected.add(r.id)
     return [r]
   })
   const sources = relevant.filter(r => r.kind === 'source')

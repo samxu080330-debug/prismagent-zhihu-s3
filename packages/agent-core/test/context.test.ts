@@ -130,6 +130,24 @@ test('读取器丢失当前原话、找不到真实关联或代号来源时，�
   await assert.rejects(cases([{ ...row, kind: 'route', id: 'last', text: '同号' }]), /duplicate_id/)
 })
 
+test('重复笔记只装一次，候选与笔记冲突连同外部检索命中一起隔离，未知命中仍拒绝', async () => {
+  const note = { ...row, kind: 'note', id: 'n', text: '实习时间' } as const
+  const conflict = { ...note, id: 'conflict', text: '不确定的归属' }
+  const candidate = { ...conflict, kind: 'candidate', slot: 'limit' } as const
+  const rows = [note, { ...note }, candidate, conflict, latest]
+  const hits = [conflict, note, note]
+  const reader = { scoped: () => ({
+    ...memoryRead(rows).scoped(scope),
+    async snapshot() { return rows },
+    async relevant() { return hits },
+  }) }
+  const ctx = await buildContext(reader, input)
+  assert.deepEqual(ctx.refs.map(x => x.row.id), ['n', 'last'])
+  assert.doesNotMatch(JSON.stringify(ctx.messages), /不确定的归属/)
+  hits.push({ ...conflict, id: 'unknown' })
+  await assert.rejects(buildContext(reader, input), /invalid_reference/)
+})
+
 test('同一事实槽跨 ID 倒序读取仍选最高版本，删除新版本不复活旧值', async () => {
   const old = { ...row, kind: 'fact', slot: 'limit', state: 'known', id: 'z', text: '周二' } as const
   const fresh = { ...old, id: 'a', version: 2, text: '周五' }

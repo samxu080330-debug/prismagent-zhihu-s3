@@ -16,6 +16,7 @@ export type EndAction = Extract<Action, { name: 'answer' | 'ask_user' | 'request
 export interface ToolIdentity { name: string, digest: string, resultVersion: number }
 interface Checks {
   intermediate?: boolean
+  questionKey?: string
   retry?: boolean
   plan?: readonly string[]
   completed?: readonly string[]
@@ -200,5 +201,7 @@ export async function checkActions(turn: BoundTurn, batch: { invocation: string,
     ? { status: 'paused', pause: { action: end.name, payload: end.args } }
     : { status: outcome === 'end' ? 'done' : 'running' }
   const update: StepUpdate = { actions, next, notes: [] }
-  return { update, end, reads, standardQuestion }
+  const gap = options.questionKey && ctx.gaps.find(g => g.gap.key === options.questionKey)
+  const canSupplement = !!gap && projected.review().askable.includes(gap.ref)
+  return { update, end, reads, standardQuestion, canSupplement }
 }
