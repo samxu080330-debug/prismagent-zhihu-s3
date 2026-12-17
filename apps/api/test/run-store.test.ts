@@ -11,9 +11,8 @@ import { fakeModel } from '@prism/model/fake'
 import type { RecoverableRunStore, StoreOptions } from '@prism/agent-core/run-store'
 import {
   begin, bill, commit, firstMessage, input as createTask, only, op, report, start, startMs, storeContract, target,
-} from '../../../packages/agent-core/test/store-contract.ts'
-import { report as taskReport, script } from '../../../packages/agent-core/test/task-fixture.ts'
-import { answer, ask, authority, call, message, options } from '../../../packages/agent-core/test/turn-fixture.ts'
+} from '@prism/api/testing/store-contract'
+import { answer, ask, authority, call, message, options, script, taskReport } from '@prism/api/testing'
 import type { RunTables } from '../../../packages/db/src/run/schema.ts'
 import { up } from '../../../packages/db/migrations/002.ts'
 import { sessionFor } from '../src/session/index.ts'
