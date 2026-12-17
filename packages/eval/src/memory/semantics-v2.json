@@ -1,0 +1,40 @@
+{
+  "include": [
+    {
+      "owner": "u06",
+      "source": "u",
+      "checks": [1, 2, 3, 4]
+    },
+    {
+      "owner": "u12",
+      "source": "u",
+      "checks": [1, 2, 3, 4]
+    },
+    {
+      "owner": "u18",
+      "source": "u",
+      "checks": [1, 2, 3, 4]
+    },
+    {
+      "owner": "u24",
+      "source": "u",
+      "checks": [1, 2, 3, 4]
+    }
+  ],
+  "undated": [
+    {
+      "domain": "家居",
+      "slot": "灯光",
+      "original": "我的灯光偏好暖白。",
+      "other": "我的灯光偏好冷白。",
+      "values": ["暖白", "冷白"]
+    },
+    {
+      "domain": "运动",
+      "slot": "泳姿",
+      "original": "我泳姿首选蛙泳。",
+      "other": "我泳姿首选仰泳。",
+      "values": ["蛙泳", "仰泳"]
+    }
+  ]
+}

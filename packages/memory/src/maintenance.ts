@@ -5,7 +5,9 @@ import { advance, invalidate, refOf, type Content, type Driver, type State, type
 
 type Partition = { owner: string, domain: string, purpose: string }
 type Backup = Partition & Content & { tick: number }
-type Manifest = Partition & Pick<State, 'version' | 'tick' | 'erasures' | 'grants'>
+type Manifest = Partition & Pick<State, 'version' | 'tick' | 'erasures' | 'grants'> & {
+  counters: { id: string, serial: number }[]
+}
 const key = (tx: Tx) => ({ owner: tx.owner, domain: tx.scope.domain, purpose: tx.scope.purpose })
 const matches = (tx: Tx, other: Partition) => other.owner === tx.owner && other.domain === tx.scope.domain &&
   other.purpose === tx.scope.purpose
@@ -15,6 +17,7 @@ export function backup(driver: Driver): Promise<Backup> {
 export function manifest(driver: Driver): Promise<Manifest> {
   return driver.transaction(false, tx => ({
     ...key(tx), tick: tx.state.tick, version: tx.state.version, erasures: tx.state.erasures, grants: tx.state.grants,
+    counters: tx.state.profiles.map(({ id, serial }) => ({ id, serial })),
   }))
 }
 
@@ -31,6 +34,9 @@ export function restore(driver: Driver, input: Backup, current: Manifest) {
     Object.assign(tx.state, {
       tick: gate.tick, version: gate.version + 1, grants: gate.grants, erasures: gate.erasures,
       facts: content.facts, decisions: content.decisions,
+      profiles: gate.counters.map(({ id, serial }) => ({
+        id, serial, active: null, votes: [], points: [], pending: null, dirty: true, skipped: [],
+      })),
     })
     advance(tx)
     invalidate(tx, 'delete', gate.erasures.flatMap(e => [...e.originals, ...e.copies]),

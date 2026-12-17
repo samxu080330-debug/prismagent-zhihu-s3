@@ -92,9 +92,17 @@ export function visible(tx: Tx, q: Query): Visible[] {
   check(instant(q.validAt) && (q.knownAt === undefined || instant(q.knownAt)))
   check(q.use === 'recommend' || q.use === 'cite')
   const all = tx.state.facts.filter(f => mayRead(tx, f, q.use) && applies(f, q))
+  const bySlot = new Map<string, Fact[]>()
+  const key = (f: Fact) => JSON.stringify([f.scope.matterId, f.scope.topic, f.subject, f.slot, f.unit])
+  for (const f of all) {
+    const group = key(f)
+    const values = bySlot.get(group)
+    if (values) values.push(f)
+    else bySlot.set(group, [f])
+  }
   // 选择某条不能把同段的相反证据伪装成没有冲突。
   return all.filter(f => q.selected === undefined || q.selected.includes(f.id)).map(f => ({
-    ...view(f), supersededAt: null, conflicts: all.filter(b => sameMatter(f.scope, b.scope) && sameSlot(f, b) && !sameValue(f, b))
+    ...view(f), supersededAt: null, conflicts: bySlot.get(key(f))!.filter(b => !sameValue(f, b))
       .map(b => b.id),
   }))
 }

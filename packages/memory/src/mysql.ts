@@ -6,7 +6,7 @@ import { empty, validateBinding, type Binding, type Driver, type State, type Tx 
 export { migrateMemory } from './migrate.ts'
 type Key = { owner_id: string, domain_id: string, purpose_id: string }
 type Row = Record<string, string | number | null>
-type Group = 'memory_fact' | 'memory_decision' | 'memory_effect_dependency' | 'memory_erasure' | 'memory_outbox'
+type Group = 'memory_fact' | 'memory_decision' | 'memory_effect_dependency' | 'memory_erasure' | 'memory_outbox' | 'memory_profile'
 type Tables = Record<Group, Map<string, Row>>
 const filter = (key: Key) => sql`owner_id = ${key.owner_id} and domain_id = ${key.domain_id} and purpose_id = ${key.purpose_id}`
 const position = (row: { id: string, revision: number }) => row.id + '@' + row.revision
@@ -14,7 +14,7 @@ const position = (row: { id: string, revision: number }) => row.id + '@' + row.r
 function tables(state: State): Tables {
   const rows: Tables = {
     memory_fact: new Map(), memory_decision: new Map(), memory_effect_dependency: new Map(),
-    memory_erasure: new Map(), memory_outbox: new Map(),
+    memory_erasure: new Map(), memory_outbox: new Map(), memory_profile: new Map(),
   }
   function link(scope: { matterId: string, topic: number }, dependent: string, kind: string, key: string, version: number) {
     const edge = {
@@ -47,6 +47,13 @@ function tables(state: State): Tables {
     row_key: e.id, consent_version: e.version, payload: JSON.stringify(e),
   })
   for (const e of state.outbox) rows.memory_outbox.set(e.eventId, { row_key: e.eventId, payload: JSON.stringify(e) })
+  for (const p of state.profiles) {
+    rows.memory_profile.set(p.id, { row_key: p.id, payload: JSON.stringify(p), prior_version: p.serial })
+    for (const v of p.pending?.votes ?? p.votes) {
+      const d = state.decisions.find(d => d.id === v.ref.id && d.revision === v.ref.revision)
+      if (d) link(d.scope, p.id, 'archive', d.id, d.revision)
+    }
+  }
   return rows
 }
 
@@ -66,6 +73,7 @@ async function load(db: Db, key: Key): Promise<State> {
     decisions: await rows('memory_decision', sql`recorded_at`),
     erasures: await rows('memory_erasure', sql`consent_version`),
     outbox: await rows('memory_outbox', sql`row_key`),
+    profiles: await rows('memory_profile', sql`prior_version`),
   }
 }
 
