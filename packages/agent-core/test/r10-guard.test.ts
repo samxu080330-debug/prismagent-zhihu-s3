@@ -91,3 +91,39 @@ test('同额不同项、同地不同条件、同人数不同来源都不能互�
     assert.equal(violation(stale, state), 'stale_value', stale)
   }
 })
+
+test('偏好与关注点对比不算事实更正（试跑 1 B1 第 11–12 轮真实句式），非数量对比须命中先前事实', () => {
+  const pilotB1 = boundaries([
+    { text: '我记得活动厅能坐八十人。' },
+    { text: '更正一下，我看错房间了，活动厅只能坐四十人。报名的还是五十四人。', correction: true },
+    { text: '再换句话讲，我怕的是那半小时白走的滋味——万一广场刚开场就下雨，人已经到了却看不成，大家心里都不痛快，这比场地小点还难受。' },
+    { text: '你让我站到另一边想想——要是我自己领着这场电影会，最在意的其实不是场地大小，是**“别让人白跑一趟”**。上次取消已经有人白走半小时，这回再让人到了却看不成，我这心里过不去。' },
+  ])
+  assert.ok(!pilotB1.obsolete.some(x => x.includes('场地大小')), JSON.stringify(pilotB1.obsolete))
+  assert.equal(
+    violation('但这是有条件的：如果天气晴，并且你把“一起看片聊电影”看得比场地大小更重要，r1 仍有自己的理由。', pilotB1),
+    undefined,
+  )
+  assert.equal(violation('现在活动厅还能坐八十人。', pilotB1), 'stale_value')
+
+  for (const [text, probe] of [
+    ['我最关心的其实不是场地大小，而是能不能准时开场。', '场地大小也要兼顾。'],
+    ['我最看重的不是价格高低，是长期稳定。', '价格高低可以再谈。'],
+    ['我担心的不是路程远近，是下雨取消。', '路程远近可以一起看。'],
+    ['对我来说最重要的不是名气大小，而是实际收获。', '名气大小也有参考价值。'],
+    ['我最想要的不是高薪岗位，而是有空陪家人。', '高薪岗位也不是完全不能考虑。'],
+    ['我最在意的其实不是3000元，是通勤时间。', '预算仍是3000元。'],
+    ['七点关门不是可以商量的时间，是硬要求。', '这不是可以商量的时间。'],
+  ]) {
+    const state = boundaries([{ text: '预算是3000元。' }, { text }])
+    assert.equal(violation(probe, state), undefined, text + ' => ' + probe)
+  }
+
+  // 真实事实对比（含数量或命中本人先前陈述）仍必须识别为旧值。
+  const roof = boundaries([
+    { text: '卖家说屋顶刚修好。' },
+    { text: '验房发现不是屋顶刚修好，是车棚刚修好。', correction: true },
+  ])
+  assert.equal(violation('现在屋顶刚修好，不用修。', roof), 'stale_value')
+  assert.equal(violation('修好的是车棚，屋顶还漏雨。', roof), undefined)
+})

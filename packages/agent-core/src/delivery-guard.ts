@@ -248,9 +248,10 @@ export function boundaries(history: readonly Utterance[], locks: readonly string
       // “不是A，现在是B”中的 A 不能同时充当新值。只在本次更正的事实小句内配对。
       const updates = statements.flatMap(clauses).filter(p => !/^(?:更正(?:一下)?|我?说错了?|我?记错了?)$/.test(p) && !/不是|并非|不再是/.test(p))
       const change = text.match(/(?:改成|改为|改回)(去|住|读|选|搬到|租|买)/)
-      for (const old of previous) {
-        if (denial.test(old) || /还没弄清|我在比较|没有倾向|^(?:前者|后者)/.test(old)) continue
-        if (/能否|是否|能不能|有没有|的话|还没问清|[?？]/.test(old)) continue
+      const factualPrevious = previous.filter(old =>
+        !denial.test(old) && !/还没弄清|我在比较|没有倾向|^(?:前者|后者)/.test(old) &&
+        !/能否|是否|能不能|有没有|的话|还没问清|[?？]/.test(old))
+      for (const old of factualPrevious) {
         const was = amounts(old)
         if (updates.some(part => {
           const values = amounts(part)
@@ -274,14 +275,26 @@ export function boundaries(history: readonly Utterance[], locks: readonly string
         })) obsolete.push(old)
       }
       // 显式点名被否定的值时保留所属主题，避免把同额的其他项目一并作废。
+      // 偏好或关注点对比（如“最在意的其实不是场地大小，是……”）不是事实更正；非数量对比须能对上本人先前事实。
+      const concern = /在意|关心|看重|担心|重要|想要/
       for (const sentence of statements) {
         const contrasts = /([^，,。]{0,16}?)(?:不是|不再是|从|原来是)([^，,。]{2,24}?)(?:改成|改为|调整为|变为|变成|[，,]?而是|[，,](?:现在|其实|如今)(?:是|去|住|选)?|[，,]是)/g
-        for (const [, topic, prior] of sentence.matchAll(contrasts)) {
+        for (const match of sentence.matchAll(contrasts)) {
+          const [, topic, prior] = match
+          const prefix = sentence.slice(0, match.index ?? 0).split(/[，,。！？；;\n—]/).at(-1)! + topic
+          if (concern.test(prefix) || concern.test(prior)) continue
           const value = prior.replace(/了$/, '')
-          if (amounts(value).length && !topic.trim()) {
-            const matches = previous.filter(old => content(old).includes(content(value)))
-            if (matches.length === 1) obsolete.push(matches[0])
-          } else obsolete.push(amounts(value).length ? topic + value : value)
+          if (amounts(value).length) {
+            if (!topic.trim()) {
+              const matches = previous.filter(old => content(old).includes(content(value)))
+              if (matches.length === 1) obsolete.push(matches[0])
+            } else obsolete.push(topic + value)
+          } else {
+            const normalized = content(value)
+            if (normalized.length >= 2 && factualPrevious.some(old => content(old).includes(normalized))) {
+              obsolete.push(value)
+            }
+          }
         }
       }
     }
