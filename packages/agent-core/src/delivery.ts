@@ -65,6 +65,18 @@ export function nativeBody(name: string, args: unknown) {
   return [args.question, 'why' in args && typeof args.why === 'string' ? args.why : '', ...options].filter(Boolean).join('\n')
 }
 
+// 剥离模型误输出到正文的内部消息代号 [mN]，仅移除匹配本轮上下文已分配消息代号的标记。
+export function stripMessageRefs(text: string, refs: ReadonlySet<string>): string {
+  if (!refs.size) return text
+  return text.replace(/([ \t]*)\[(m\d+)\]([ \t]*)/g, (match, before: string, ref: string, after: string, offset: number, whole: string) => {
+    if (!refs.has(ref)) return match
+    const atLineStart = offset === 0 || whole[offset - 1] === '\n'
+    const atLineEnd = offset + match.length === whole.length || whole[offset + match.length] === '\n'
+    if (atLineStart || atLineEnd) return ''
+    return before && after ? ' ' : ''
+  })
+}
+
 // 每轮一份，只把通过校验的完整句子交给调用者。失败诊断只用枚举，原文不进入 trace。
 export function delivery(options: {
   independent: boolean
@@ -110,6 +122,7 @@ export function delivery(options: {
   }
   function observe(turn: BoundTurn, checkLease: () => Promise<void>) {
     const state = turn.context.boundaries!
+    const messageRefs = new Set(turn.context.refs.filter(r => r.row.kind === 'message').map(r => r.ref))
     const choice = prompt.choice
     const target = choice?.mode === 'ask' ? choice.target : undefined
     let pending = '', markup = '', native = false
@@ -120,7 +133,8 @@ export function delivery(options: {
       for (const block of split.removed) remove('tool_markup', block, 'marker')
       const { complete, rest } = sentences(pending + split.text, flush)
       pending = rest
-      for (const part of complete) {
+      for (const rawPart of complete) {
+        const part = stripMessageRefs(rawPart, messageRefs)
         if (!part.trim() && !body) continue
         const bad = violation(part, state)
         if (bad) { remove(bad, part); continue }
@@ -159,9 +173,10 @@ export function delivery(options: {
           if (!text.trim()) { remove('invalid_tool', c.argsJson, 'tool'); continue }
           // 不把不能独立成立的“为什么”和备选项留在被拒问题之后。
           if (c.name === 'ask_user') {
-            const bad = violation(args.question, state)
-            if (bad) { remove(bad, args.question); continue }
-            if (target && !follows(target, args.question)) text = args.question
+            const cleanQuestion = stripMessageRefs(args.question, messageRefs)
+            const bad = violation(cleanQuestion, state)
+            if (bad) { remove(bad, cleanQuestion); continue }
+            if (target && !follows(target, cleanQuestion)) text = cleanQuestion
           }
           if (body.slice(initialLength).trim() !== text.trim()) await feed((body ? '\n' : '') + text, true)
           if (Array.isArray(args.cites)) for (const ref of args.cites) {
@@ -255,15 +270,16 @@ export function delivery(options: {
         for (const block of split.removed) remove('tool_markup', block, 'marker')
         markup = ''
       }
-      if (!pending.trim() || native) return
+      const tail = stripMessageRefs(pending, messageRefs)
+      if (!tail.trim() || native) return
       await turn.verify()
-      const bad = violation(pending, state)
-      if (bad) { remove(bad, pending); return }
-      if (!/[\p{L}\p{N}\p{So}]/u.test(pending) || /[，、：,]|(?:因为|如果|你说|但是|所以|而且|关于)\s*$/.test(pending.slice(-2))) {
-        remove('truncated', pending)
+      const bad = violation(tail, state)
+      if (bad) { remove(bad, tail); return }
+      if (!/[\p{L}\p{N}\p{So}]/u.test(tail) || /[，、：,]|(?:因为|如果|你说|但是|所以|而且|关于)\s*$/.test(tail.slice(-2))) {
+        remove('truncated', tail)
         return
       }
-      body += pending
+      body += tail
       pending = ''
     }
     return { feed, check, keepTail }

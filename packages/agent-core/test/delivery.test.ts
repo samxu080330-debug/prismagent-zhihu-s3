@@ -389,3 +389,31 @@ test('同批把路线登记为待确认后不再补问路线，两个命中指�
   assert.equal(f.body, '请核对候选。')
   assert.deepEqual([f.out.delivery.followed, f.out.delivery.afterFallback, f.out.delivery.standardQuestion], [false, false, false])
 })
+
+test('两臂提示禁止输出内部代号，交付时剥离匹配本轮消息代号的 [mN]，保留普通方括号与未分配编号', async () => {
+  const history: ContextRow[] = [
+    { ...message('我记得活动厅能坐八十人。'), id: 'u1' },
+    { ...row, kind: 'message', role: 'assistant', id: 'a1', text: '收到，先记下。' },
+    message('明晚得发通知。'),
+  ]
+  for (const independent of [false, true]) {
+    const f = await play(history, [plain('[m', '3] [m2] 已记下[方案A]和 [m99]，也按 [m1] 核对过。')], {}, undefined, undefined, independent)
+    assert.match(f.sent[0].system, /不要写进给用户看的正文/)
+    assert.equal(f.out.source, 'model')
+    assert.ok('delivery' in f.out)
+    assert.equal(f.out.delivery.disposition, 'clean')
+    const expected = '已记下[方案A]和 [m99]，也按 核对过。'
+    assert.equal(f.displayed, expected)
+    assert.equal(f.body, independent ? expected : expected + routesQuestion)
+    assert.doesNotMatch(f.body, /\[m[123]\]/)
+    assert.doesNotMatch(f.displayed, /\[m[123]\]/)
+  }
+  // 超时收尾的半句同样剥离内部消息代号；仅剩代号时视为无正文。
+  const timed = await play([message('请比较')], [plain('[m1] 建议先核对租金', '后到内容')],
+    { firstMs: 50, totalMs: 100 }, e => e.type === 'text_delta' && e.text.startsWith('后到') ? 105 : 0, undefined, true)
+  assert.equal(timed.out.source, 'model')
+  assert.equal(timed.body, '建议先核对租金')
+  const onlyRef = await play([message('请比较')], [plain('[m1]'), plain('先看时间。')], {}, undefined, undefined, true)
+  assert.equal(onlyRef.body, '先看时间。')
+  assert.equal(onlyRef.sent.length, 2)
+})

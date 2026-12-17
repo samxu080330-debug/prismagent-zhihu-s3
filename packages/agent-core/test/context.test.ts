@@ -157,3 +157,16 @@ test('同一事实槽跨 ID 倒序读取仍选最高版本，删除新版本不�
   }
   assert.ok(!(await cases([{ ...fresh, deleted: true }, old])).refs.some(x => x.row.kind === 'fact'))
 })
+
+test('对话历史中仅用户消息带 [mN] 前缀，助手历史不加代号前缀以避免模型照抄', async () => {
+  const ctx = await cases([
+    { ...row, kind: 'message', role: 'user', id: 'u1', text: '第一句提问' },
+    { ...row, kind: 'message', role: 'assistant', id: 'a1', text: '第一句回答' },
+  ])
+  const userMessages = ctx.messages.filter(m => m.role === 'user' && !m.content.startsWith('<ledger>'))
+  const assistantMessages = ctx.messages.filter(m => m.role === 'assistant')
+  assert.equal(assistantMessages.length, 1)
+  assert.equal(assistantMessages[0].content, '第一句回答')
+  assert.doesNotMatch(assistantMessages[0].content, /^\[m\d+\]/)
+  assert.ok(userMessages.every(m => /^\[m\d+\] /.test(m.content)))
+})

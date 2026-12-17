@@ -241,7 +241,11 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
     const extra = [...memories, ...sources].map(material).join('\n')
     const dialogue = [...recent, current!].map((r): ModelMessage => {
       if (r.kind !== 'message') throw new Error('invalid_reference')
-      return { role: r.role, content: r.material ? material(r) : '[' + refOf(r.id) + '] ' + escape(r.text) }
+      // 助手历史不能作为原话引用来源，不再加 [mN] 前缀，避免模型照抄内部代号到可见正文。
+      return {
+        role: r.role,
+        content: r.material ? material(r) : r.role === 'assistant' ? escape(r.text) : '[' + refOf(r.id) + '] ' + escape(r.text),
+      }
     })
     const messages: ModelMessage[] = [header, ...(extra ? [{ role: 'user' as const, content: extra }] : []), ...dialogue, ...tail]
     const inputTokens = countInput({ countTokens: input.countTokens, tools }, system, messages)
