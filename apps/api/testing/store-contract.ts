@@ -83,7 +83,7 @@ export function storeContract(name: string, setup: Setup) {
     const run = await left.claim(target(created), 'chat-worker', interrupted ? 60_000 : 1000)
     const req = begin(run, 1, { ...call, inputTokens: 200, inputLimit: 8000, maxTokens: 2000 })
     assert.equal((await left.beginAttempt(req)).kind, 'started')
-    advance(7999)
+    advance(19_999)
     assert.deepEqual(await sweepTasks(left, a), [])
     assert.equal((await left.get(a, run.runId)).budget.money.reserved, 32_000)
     advance(1)
