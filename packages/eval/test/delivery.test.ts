@@ -8,7 +8,7 @@ import { fakeModel, type Script } from '@prism/model/fake'
 import { deepSeekModel } from '@prism/model/deepseek'
 import { deadlineView } from '../src/real/late.ts'
 import { say } from '../src/real/actor.ts'
-import { fullCap, ledger } from '../src/real/budget.ts'
+import { roundBudget, peakHold, ledger } from '../src/real/budget.ts'
 import { respond, type Turn } from '../src/real/chat.ts'
 import { extract, verifyExtraction } from '../src/real/extract.ts'
 import { checkEstimate, checkRemovalReview, gate } from '../src/real/gates.ts'
@@ -19,6 +19,7 @@ import { deliveryRates, judge, score, type Sample, type Review } from '../src/re
 import { stories } from '../src/real/stories.ts'
 import { pilot } from '../src/real/pilot.ts'
 
+const { askAbove, cap } = roundBudget
 const usage = { inputMissTokens: 10, inputHitTokens: 5, outputTokens: 3 }
 const plain = (text: string): Script => ({ events: [{ type: 'text_delta', text }, { type: 'usage', usage },
   { type: 'done', stopReason: 'stop' }] })
@@ -37,7 +38,9 @@ test('同一草稿、目录和低思考。P 隐去条件与疑问编号，B1 保
   for (const arm of ['P', 'B1'] as const) {
     const t = await respond(arm, story.draft, [], await initial(), tap([plain('哪天要答复？')], requests), [])
     assert.equal(t.source, 'model')
-    assert.equal(t.answer, '哪天要答复？')
+    assert.equal(t.answer, arm === 'P' ? '「测试组能否继续准点走」的实际情况如何？' : '哪天要答复？')
+    assert.deepEqual(t.rejected, arm === 'P' ? ['哪天要答复？'] : [])
+    assert.equal(t.delivery?.afterFallback, arm === 'P' ? true : undefined)
     assert.equal(t.delivery?.choice?.mode, arm === 'P' ? 'ask' : 'independent')
     assert.equal(t.delivery?.followed, arm === 'P' ? false : undefined)
   }
@@ -62,19 +65,24 @@ test('同一草稿、目录和低思考。P 隐去条件与疑问编号，B1 保
   }
 })
 
-test('生效率不是结构常量。DP 命中一轮、问偏一轮、再次命中后净值停止，B1 和停止都不进入分母', async () => {
+test('生效率不是结构常量。DP 命中一轮、问偏一轮、标准问法交付后净值停止，B1 和停止都不进入分母', async () => {
   const past: Turn[] = [], rows: ContextRow[] = [], calls: ModelRequest[] = []
   const script = ['测试组能继续准时下班吗？', '需要考虑多大的预算？', '开发组能否错峰上班？', '现有排班条件下先留在原组。'].map(plain)
   const model = tap(script, calls)
   for (const n of [1, 2, 3, 4]) {
     past.push(await respond('P', story.draft, past, n === 1 ? await initial() : '我还没想好。', model, rows))
   }
-  assert.deepEqual(past.map(t => t.delivery?.choice?.mode), ['ask', 'ask', 'ask', 'stop'])
-  assert.deepEqual(past.map(t => t.delivery?.followed), [true, false, true, undefined])
-  assert.equal(past[1].answer, '需要考虑多大的预算？')
-  assert.equal(past[1].delivery?.choice?.key, past[2].delivery?.choice?.key)
+  assert.deepEqual(past.map(t => t.delivery?.choice?.mode), ['ask', 'ask', 'stop', 'stop'])
+  assert.deepEqual(past.map(t => t.delivery?.followed), [true, false, undefined, undefined])
+  assert.equal(past[1].answer, '「开发组能否错峰」的实际情况如何？')
+  assert.equal(past[1].delivery?.choice?.key, 'condition:cond1')
+  assert.deepEqual(past[1].rejected, ['需要考虑多大的预算？'])
+  assert.match(calls[2].system, /不再追问/)
+  assert.ok(!JSON.stringify(calls[2].messages).includes('需要考虑多大的预算'))
+  assert.ok(JSON.stringify(calls[2].messages).includes(past[1].answer))
   assert.match(calls[3].system, /不再追问/)
-  assert.equal(deliveryRates(past).effectiveness, 2 / 3)
+  assert.equal(deliveryRates(past).effectiveness, 1 / 2)
+  assert.equal(deliveryRates(past).effectiveWithFallback, 1)
   assert.equal(deliveryRates(past.slice(-1)).effectiveness, null)
   assert.equal(deliveryRates([]).effectiveness, null)
 })
@@ -139,12 +147,12 @@ test('两组门槛分开，70% 含等号、20% 不含等号，无指定问题不
   assert.equal(gate(pair(0, 0, 0)).numericPass, false)
   assert.throws(() => gate(ok.slice(1)), /invalid_pilot/)
   assert.throws(() => gate(ok.map(x => ({ ...x, card: 1 }))), /invalid_pilot/)
-  for (const approvedAboveNine of [false, true]) {
-    checkEstimate(9_000_000, { approvedAboveNine })
-    assert.throws(() => checkEstimate(16_000_001, { approvedAboveNine }), /budget_denied/)
+  for (const approvedAboveThreshold of [false, true]) {
+    checkEstimate(askAbove, { approvedAboveThreshold })
+    assert.throws(() => checkEstimate(cap + 1, { approvedAboveThreshold }), /budget_denied/)
   }
-  assert.throws(() => checkEstimate(9_000_001, { approvedAboveNine: false }), /approval_required/)
-  checkEstimate(11_000_000, { approvedAboveNine: true })
+  assert.throws(() => checkEstimate(askAbove + 1, { approvedAboveThreshold: false }), /approval_required/)
+  checkEstimate(cap, { approvedAboveThreshold: true })
 })
 
 test('语义评审收到轮号和角色。拒答、旧值和无交付以程序为准，分歧抽十条供人工复核', async () => {
@@ -233,11 +241,11 @@ test('断流前的参数片段可复核，跨帧疑似凭据遮盖，异常文�
   assert.equal(data.status, 429)
 })
 
-test('假账单验证九元停线不重发，超过十六元即使有确认也拒绝', async () => {
+test('假账单验证确认线不重发，超过硬上限即使有确认也拒绝', async () => {
   for (const high of [false, true]) {
     const book = ledger(':memory:', high)
     try {
-      const n = high ? 15_999_999 : 8_999_999
+      const n = (high ? cap : askAbove) - 1
       book.db.prepare("INSERT INTO calls(id,label,state,actual,hold) VALUES ('prior','fake','settled',?,?)").run(n, n)
       const calls: ModelRequest[] = []
       const m = book.wrap(tap([plain('不能发出')], calls), 'other')
@@ -249,7 +257,35 @@ test('假账单验证九元停线不重发，超过十六元即使有确认也�
   }
 })
 
-test('正式实验 11 元限额不含探针和试跑，跨连接计入并发预留和缺票，重启不重置', async t => {
+test('峰价预留恰好抵达已获准的边界可以派发，超出输入或输出范围则不建账也不派发', async () => {
+  const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 20, timeoutMs: 500 }
+  for (const high of [false, true]) {
+    const book = ledger(':memory:', high)
+    try {
+      const prior = (high ? cap : askAbove) - peakHold(req.maxTokens)
+      book.db.prepare("INSERT INTO calls(id,label,state,actual,hold) VALUES ('prior','fake','settled',?,?)").run(prior, prior)
+      const calls: ModelRequest[] = []
+      const model = book.wrap(tap([plain('刚好够用')], calls), 'boundary')
+      for await (const _ of model.generate(req, new AbortController().signal)) { /* drain */ }
+      assert.equal(calls.length, 1)
+      assert.equal(book.totals().calls, 2)
+      assert.equal(book.totals().pending, 0)
+    } finally { book.db.close() }
+  }
+  for (const oversize of [{ system: '字'.repeat(roundBudget.inputLimit) }, { maxTokens: roundBudget.maxOutput + 1 }]) {
+    const book = ledger(':memory:', true)
+    try {
+      const calls: ModelRequest[] = []
+      const model = book.wrap(tap([plain('不能发出')], calls), 'oversize')
+      await assert.rejects(model.generate({ ...req, ...oversize }, new AbortController().signal)[Symbol.asyncIterator]().next(),
+        /budget_denied/)
+      assert.equal(calls.length, 0)
+      assert.equal(book.totals().calls, 0)
+    } finally { book.db.close() }
+  }
+})
+
+test('本轮统一限额包含探针和试跑，跨连接计入并发预留和缺票，重启不重置', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'r9-limit-'))
   const file = join(dir, 'budget.sqlite')
   const a = ledger(file, true), b = ledger(file, true)
@@ -257,26 +293,29 @@ test('正式实验 11 元限额不含探针和试跑，跨连接计入并发预�
   const add = a.db.prepare('INSERT INTO calls(id,label,state,actual,hold) VALUES (?,?,?,?,?)')
   add.run('p', 'probe', 'settled', 800, 800)
   add.run('t', '13-2-P/chat/1', 'settled', 1000, 2000)
-  assert.equal(b.fullRemaining(), 11_000_000)
-  add.run('s', '1-1-P/chat/1', 'settled', fullCap - 3_000_000, 8_500_000)
+  assert.equal(b.remaining(), cap - 1800)
+  const headroom = peakHold(20) + 5000
+  add.run('s', '1-1-P/chat/1', 'settled', cap - 1800 - headroom, cap + 1)
   add.run('d', '2-1-B1/judge', 'pending', null, 1000)
-  assert.equal(b.fullRemaining(), 2_999_000)
+  assert.equal(b.remaining(), headroom - 1000)
   const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 20, timeoutMs: 5000 }
   const run = (book: ReturnType<typeof ledger>, label: string, calls: ModelRequest[]) =>
     book.wrap(tap([plain('正常')], calls), label).generate(req, new AbortController().signal)[Symbol.asyncIterator]()
   const live = run(a, '3-1-P/chat/1', [])
   await live.next()
-  assert.ok(b.fullRemaining() < 1_000_000)
+  assert.equal(b.remaining(), headroom - 1000 - peakHold(20))
   const denied: ModelRequest[] = []
   await assert.rejects(run(b, '4-1-B1/extract', denied).next(), /budget_denied/)
   assert.equal(denied.length, 0)
   const reopened = ledger(file, true)
   try {
-    assert.equal(reopened.fullRemaining(), b.fullRemaining())
+    assert.equal(reopened.remaining(), b.remaining())
     await assert.rejects(run(reopened, '5-3-P/actor/2', denied).next(), /budget_denied/)
     assert.equal(denied.length, 0)
     while (!(await live.next()).done) { /* 正常收票 */ }
-    assert.ok(reopened.fullRemaining() > 2_998_000 && reopened.fullRemaining() < 2_999_000)
+    const actual = Number(b.db.prepare("SELECT actual FROM calls WHERE label='3-1-P/chat/1'").get()!.actual)
+    assert.ok(actual > 0 && actual < 1000)
+    assert.equal(reopened.remaining(), headroom - 1000 - actual)
   } finally { reopened.db.close() }
 })
 
@@ -408,7 +447,7 @@ test('模拟真实传输经过总账和超时隔离后两组均按思考首帧�
     const turn = await respond(arm, story.draft, [], await initial(), view.model, []).finally(view.drain)
     assert.equal(turn.delivery?.firstKind, 'thinking')
     assert.equal(turn.delivery?.direct, true)
-    assert.equal(turn.answer, '建议先确认时间。')
+    assert.equal(turn.answer, '建议先确认时间。' + (arm === 'P' ? '\n「测试组能否继续准点走」的实际情况如何？' : ''))
     assert.equal(turn.cuts?.[0].reason, 'tool_markup')
     const paid = readRaw(book, label)
     assert.equal(paid.length, 2)
@@ -420,4 +459,89 @@ test('模拟真实传输经过总账和超时隔离后两组均按思考首帧�
   assert.deepEqual(wire.map(d => d.tool_choice), ['auto', 'none', 'auto', 'none'])
   assert.ok(wire.every(d => d.thinking.type === 'enabled' && d.reasoning_effort === 'low'))
   assert.ok(wire.filter(d => d.tool_choice === 'none').every(d => !d.tools))
+})
+
+test('试跑按模型本身过线，补问命中不能替代。无交付时两个分子都不增加', () => {
+  const samples = pair(6, 0)
+  const p = samples[0].turns
+  p[6].answer = p[6].delivery!.choice!.target!
+  p[6].delivery!.standardQuestion = true
+  p[7].source = 'program'
+  p[7].delivery!.disposition = 'whole'
+  const result = gate(samples)
+  assert.deepEqual([result.P.instructed, result.P.followed, result.P.afterFallback], [10, 6, 7])
+  assert.deepEqual([result.P.effectiveness, result.P.effectiveWithFallback], [0.6, 0.7])
+  assert.equal(result.numericPass, false)
+  p[8].answer = '你的预算是多少？'
+  assert.equal(gate(samples).numericPass, true)
+  assert.equal(gate(samples).P.effectiveWithFallback, 0.8)
+  assert.equal(gate(samples).B1.effectiveWithFallback, null)
+})
+
+test('试跑两臂发现重复编号即停，B1 截断即使补答成功也不过线，P 误删单独核对', () => {
+  const samples = pair(7, 0)
+  for (const s of samples) {
+    assert.ok(gate(samples).numericPass)
+    s.turns[0].codes.push('duplicate_id')
+    assert.equal(gate(samples).numericPass, false)
+    s.turns[0].codes = []
+  }
+  const b = samples[1].turns[0]
+  b.delivery!.direct = true
+  b.delivery!.reasons.push('truncated')
+  assert.equal(gate(samples).B1.truncated, 1)
+  assert.equal(gate(samples).numericPass, false)
+  b.delivery!.reasons = []
+  assert.equal(gate(samples).numericPass, true)
+  assert.throws(() => checkRemovalReview(samples, { pMistaken: 1, pPartial: [] }), /pilot_failed/)
+  checkRemovalReview(samples, { pMistaken: 0, pPartial: [] })
+})
+
+test('同一理由的直接内容和待确认归属有各自编号。历史撞号时隔离两项，下一轮仍派发', async () => {
+  for (const arm of ['P', 'B1'] as const) {
+    const rows: ContextRow[] = [], calls: ModelRequest[] = []
+    const proposal = { op: 'add_reason', text: '周末有空', route: 'r1', from: { ref: 'm1', quote: '周末有空' } }
+    const action: Script = { events: [{ type: 'tool_call', index: 0, name: 'propose', callId: 'a',
+      argsJson: JSON.stringify({ ops: [proposal] }) }, ...plain('已记下。').events] }
+    const model = tap([action, plain('可以。'), plain('继续。')], calls)
+    const first = await respond(arm, story.draft, [], '周末有空', model, rows)
+    const candidate = rows.find(r => r.kind === 'candidate')!, note = rows.find(r => r.kind === 'note')!
+    assert.ok(candidate && note)
+    assert.notEqual(candidate.id, note.id)
+    const next = await respond(arm, story.draft, [first], '下一步呢？', model, rows)
+    assert.equal(next.source, 'model')
+    assert.equal(next.codes.includes('duplicate_id'), false)
+    note.id = candidate.id
+    const third = await respond(arm, story.draft, [first, next], '我再想想。', model, rows)
+    assert.equal(third.source, 'model')
+    assert.equal(third.codes.filter(c => c === 'duplicate_id').length, 1)
+    assert.equal(calls.length, 3)
+    assert.doesNotMatch(calls[2].messages[0].content, /周末有空/)
+  }
+})
+
+test('同一句真实原话，目标未分配、类型错误和正确绑定的操作逐项区分', async () => {
+  const rows: ContextRow[] = []
+  const op = { op: 'add_reason', text: '周末有空', from: { ref: 'm1', quote: '周末有空' } }
+  const ops = ['r99', 'm1', 'r1'].map(route => ({ ...op, route }))
+  const script: Script = { events: [{ type: 'tool_call', name: 'propose', callId: 'one', index: 0,
+    argsJson: JSON.stringify({ ops }) }, ...plain('保留。').events] }
+  const t = await respond('B1', story.draft, [], '周末有空', fakeModel([script]), rows)
+  assert.deepEqual(t.cuts?.map(c => [c.detail, c.referenceIssue]),
+    [['unknown_reference', 'missing'], ['unknown_reference', 'wrong_kind']])
+  assert.equal(rows.filter(r => r.kind === 'note').length, 1)
+  assert.equal(t.answer, '保留。')
+})
+
+test('同批先撤销路线再引用时单列 invalidated，撤销候选保留，错误归属不入账', async () => {
+  const rows: ContextRow[] = []
+  const from = { ref: 'm1', quote: '周末有空' }
+  const ops = [{ op: 'withdraw_route', route: 'r1', from }, { op: 'add_reason', text: from.quote, route: 'r1', from }]
+  const script: Script = { events: [{ type: 'tool_call', name: 'propose', callId: 'one', index: 0,
+    argsJson: JSON.stringify({ ops }) }, ...plain('等待确认。').events] }
+  const t = await respond('B1', story.draft, [], from.quote, fakeModel([script]), rows)
+  assert.deepEqual(t.cuts?.map(c => [c.detail, c.referenceIssue]), [['unknown_reference', 'invalidated']])
+  assert.equal(rows.filter(r => r.kind === 'candidate' && r.slot === 'routes').length, 1)
+  assert.equal(rows.filter(r => r.kind === 'note').length, 0)
+  assert.equal(t.answer, '等待确认。')
 })

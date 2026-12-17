@@ -11,7 +11,7 @@ export const schedule = [1, 2, 3].flatMap(repeat => stories.flatMap((_, index) =
   ((index + repeat) % 2 ? ['P', 'B1'] : ['B1', 'P']).map(arm => ({ card: index + 1, repeat, arm: arm as Arm }))))
 export const name = (s: Omit<Sample, 'turns'>) => [s.card, s.repeat, s.arm].join('-')
 export const read = (file: string) => JSON.parse(readFileSync(file, 'utf8'))
-export const evidenceDir = () => externalDir(process.env.R9_DIR)
+export const evidenceDir = () => externalDir(process.env.R10_DIR)
 export function save(file: string, value: unknown) {
   const tmp = file + '.' + randomUUID()
   writeFileSync(tmp, JSON.stringify(value, null, 2), { mode: 0o600, flag: 'wx' })

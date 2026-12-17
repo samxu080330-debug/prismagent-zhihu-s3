@@ -1,5 +1,5 @@
 import type { Ledger } from './budget.ts'
-import { askAbove, cap } from './budget.ts'
+import { roundBudget } from './budget.ts'
 import { deliveryRates, type Sample, type ScoringKey } from './score.ts'
 import { stories, type Story } from './stories.ts'
 
@@ -23,12 +23,14 @@ export function gate(samples: Sample[]) {
   }
   const P = rates('P'), B1 = rates('B1')
   return { P, B1, numericPass: P.wholeRate < 0.2 && B1.wholeRate < 0.2 &&
+    P.duplicates === 0 && B1.duplicates === 0 && B1.truncated === 0 &&
     P.effectiveness !== null && P.effectiveness >= 0.7 }
 }
 
-export function checkEstimate(estimate: number, book: Pick<Ledger, 'approvedAboveNine'>) {
+export function checkEstimate(estimate: number, book: Pick<Ledger, 'approvedAboveThreshold'>) {
+  const { cap, askAbove } = roundBudget
   if (!Number.isSafeInteger(estimate) || estimate <= 0 || estimate > cap) throw new Error('budget_denied')
-  if (estimate > askAbove && !book.approvedAboveNine) throw new Error('approval_required')
+  if (estimate > askAbove && !book.approvedAboveThreshold) throw new Error('approval_required')
 }
 
 // 数值达标不证明没有误删。按交付记录逐轮核对原文复核清单，禁止以漏项或空值代替零。

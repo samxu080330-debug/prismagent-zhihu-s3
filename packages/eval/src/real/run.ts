@@ -10,7 +10,7 @@ import { frozenRevision, name, protocolDigest, read, register, save, schedule } 
 import { extract, verifyExtraction } from './extract.ts'
 import { pilot as trial } from './pilot.ts'
 import { say } from './actor.ts'
-import { askAbove, cap, fullCap, type Ledger } from './budget.ts'
+import { peakHold, quote, roundBudget, type Ledger } from './budget.ts'
 import { respond } from './chat.ts'
 import { stories } from './stories.ts'
 import { keys } from './keys.ts'
@@ -44,12 +44,21 @@ function rawDigest(book: Ledger, pass: number) {
 
 function pilotEvidence(dir: string, book: Ledger, pass: 1 | 2) {
   const jobs = pilotQueue(pass)
-  const costs = jobs.map(s => book.db.prepare(
-    'SELECT sum(actual) actual,sum(CASE WHEN id IN (SELECT id FROM covered) THEN 0 ELSE hold END) peak FROM calls WHERE label LIKE ?')
-    .get(name(s) + '/%') as { actual: number, peak: number })
+  // node:sqlite 的行没有原型。与落盘 JSON 严格比较前，显式投影为同形的普通对象。
+  const costs = jobs.map(s => {
+    const { actual, peak } = book.db.prepare(
+      'SELECT sum(actual) actual,sum(CASE WHEN id IN (SELECT id FROM covered) THEN 0 ELSE hold END) peak FROM calls WHERE label LIKE ?')
+      .get(name(s) + '/%') as { actual: number, peak: number }
+    return { actual, peak }
+  })
   const samples: Sample[] = jobs.map(s => read(join(dir, name(s) + '.json')).sample)
   const sampleDigest = createHash('sha256').update(JSON.stringify(samples)).digest('hex')
-  return { samples, costs, sampleDigest, rates: gate(samples) }
+  // 业务超时后只收票的流也可能实际撞到长度上限，逐轮回读原始结束原因。
+  const checked = samples.map(s => ({ ...s, turns: s.turns.map(t => {
+    const length = readRaw(book, name(s) + '/chat/' + t.n).some(r => r.finish_reason === 'length')
+    return length ? { ...t, codes: [...t.codes, 'raw:length'] } : t
+  }) }))
+  return { samples, costs, sampleDigest, rates: gate(checked) }
 }
 
 // 只读原复试。只在试跑登记和离线导出时使用，绝不传入正式分组或盲抽取请求。
@@ -95,19 +104,18 @@ export function requirePilot(dir: string, book: Ledger, reported: boolean, mode:
     !review.findings.trim()) throw new Error('raw_review_required')
   checkRemovalReview(samples, review)
   const digest = protocolDigest(false)
-  if (pilot.digest !== digest) {
-    const proof = review.rescore
-    if (pass !== 2 || mode !== 'live' || proof?.oldDigest !== pilot.digest || proof.digest !== digest ||
-      proof.sampleDigest !== sampleDigest || proof.rawDigest !== pilot.rawDigest || proof.allowed !== true ||
-      pilot.digest !== protocolDigest(false, join(dir, 'before-rescore'))) throw new Error('protocol_changed')
-    const updated = samples.map(s => rescorePilotSample(dir, book, s))
-    if (!isDeepStrictEqual(rates, gate(updated))) throw new Error('pilot_changed')
-  }
-  const estimated = pilot.totals.exposure + schedule.length * Math.max(...costs.map(x => x.peak))
-  if (pilot.projectedPeak < estimated || !Number.isSafeInteger(estimated)) throw new Error('pilot_changed')
-  if (pilot.projectedPeak - pilot.totals.exposure > fullCap) throw new Error('budget_denied')
-  checkEstimate(pilot.projectedPeak, book)
+  if (pilot.digest !== digest) throw new Error('protocol_changed')
+  const peak = pilot.totals.exposure + schedule.length * Math.max(...costs.map(x => x.peak))
+  if (pilot.projectedPeak !== peak || !Number.isSafeInteger(peak) || !isDeepStrictEqual(pilot.costs, costs) ||
+    pilot.projected !== projection(costs, pilot.totals, pilot.period)) throw new Error('pilot_changed')
+  checkEstimate(Math.max(pilot.projected, projection(costs, pilot.totals, quote(Date.now()).period)), book)
   return pilot
+}
+
+// 各臂各 36 段，按试跑的同用量折到预计开跑时段。另列较贵臂全峰价压力情形。
+function projection(costs: { peak: number }[], totals: { actual: number, pending: number }, period: string) {
+  const price = period === 'offPeak' ? 0.5 : 1
+  return totals.actual + totals.pending + Math.ceil(costs.reduce((n, c) => n + c.peak, 0) * price * schedule.length / 2)
 }
 
 function startPilot(dir: string, options: RunOptions) {
@@ -115,7 +123,11 @@ function startPilot(dir: string, options: RunOptions) {
   const firstFile = join(dir, 'pilot.1.json')
   if (existsSync(join(dir, '登记.json')) || existsSync(join(dir, 'pilot.' + pass + '.json'))) throw new Error('pilot_finished')
   const digest = protocolDigest(false)
-  if (pass === 2 && (!existsSync(firstFile) || read(firstFile).numericPass || !options.reported ||
+  const firstReview = join(dir, 'pilot-review.1.json')
+  const review = existsSync(firstReview) ? read(firstReview) : undefined
+  const mistaken = review?.reviewed === true && Number.isSafeInteger(review.pMistaken) && review.pMistaken > 0 &&
+    existsSync(firstFile) && review.rawDigest === read(firstFile).rawDigest
+  if (pass === 2 && (!existsSync(firstFile) || read(firstFile).numericPass && !mistaken || !options.reported ||
     read(join(dir, 'pilot-start.1.json')).title !== options.pilot.story.title ||
     options.mode === 'live' && digest === read(firstFile).digest)) throw new Error('invalid_bugfix')
   const file = join(dir, 'pilot-start.' + pass + '.json')
@@ -140,16 +152,15 @@ export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full', op
   const needsReview: string[] = []
   let stopped = false
   let workers = phase === 'pilot' ? 1 : 4
-  const ceiling = book.approvedAboveNine ? cap : askAbove
-  const remaining = () => Math.min(ceiling - book.totals().exposure,
-    phase === 'full' ? book.fullRemaining() : cap)
+  const { cap, askAbove, maxOutput } = roundBudget
+  const remaining = () => book.remaining() - (book.approvedAboveThreshold ? 0 : cap - askAbove)
   // 按未结算的并发请求数调节下一批并行度。保留一段运行余量，
   // 真正派发前仍由总账在同一事务内逐笔核准。
   function take() {
     if (stopped || !queue.length) return
     const active = book.db.prepare("SELECT coalesce(sum(hold),0) n FROM calls WHERE state='started'").get()
     const available = remaining() + Number(active?.n)
-    if (workers > 1 && available < workers * 2_320_000) { workers--; return }
+    if (workers > 1 && available < workers * peakHold(maxOutput)) { workers--; return }
     return queue.shift()
   }
   const worker = async () => {
@@ -163,7 +174,9 @@ export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full', op
       if (name(state.sample) !== id || state.mode !== options.mode) throw new Error('reconciliation_required')
       const turns = state.sample.turns as Sample['turns']
       for (let n = turns.length + 1; n <= 12; n++) {
-        if (stopped || remaining() < 2_120_000) throw new Error('budget_denied')
+        if (stopped) return
+        if (remaining() < peakHold(maxOutput)) throw new Error(book.remaining() < peakHold(maxOutput)
+          ? 'budget_denied' : 'approval_required')
         const actorLabel = id + '/actor/' + n
         const chatLabel = id + '/chat/' + n
         // 已派发但未保存的轮次不能在重启时自动重发。
@@ -225,7 +238,8 @@ export async function run(dir: string, book: Ledger, phase: 'pilot' | 'full', op
     if (digest !== read(join(dir, 'pilot-start.' + pass + '.json')).digest) throw new Error('protocol_changed')
     const totals = book.totals()
     const evidence = samples.flatMap(s => rawAudit(book, name(s), s))
-    const estimate = { pass, mode: options.mode, digest, sampleDigest, rawDigest: rawDigest(book, pass),
+    const period = quote(Date.now()).period
+    const estimate = { period, projected: projection(costs, totals, period), pass, mode: options.mode, digest, sampleDigest, rawDigest: rawDigest(book, pass),
       costs, totals, ...rates, projectedPeak: totals.exposure + schedule.length * Math.max(...costs.map(x => x.peak)) }
     save(join(dir, 'pilot-audit.' + pass + '.json'), evidence)
     save(join(dir, 'pilot.' + pass + '.json'), estimate)

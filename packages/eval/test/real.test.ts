@@ -6,7 +6,7 @@ import { respond } from '../src/real/chat.ts'
 import { stories } from '../src/real/stories.ts'
 import { keys } from '../src/real/keys.ts'
 import { schedule } from '../src/real/run.ts'
-import { cap, ledger } from '../src/real/budget.ts'
+import { roundBudget, peakHold, ledger } from '../src/real/budget.ts'
 
 function bad() {
   const sample: Sample = { card: 1, repeat: 1, arm: 'P', turns: Array.from({ length: 12 }, (_, i) => ({
@@ -76,8 +76,8 @@ test('总账不因新实例或缺票而释放封顶预留，余额不足时不�
     const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 2, timeoutMs: 200 }
     const consume = async () => { for await (const _ of model.generate(req, new AbortController().signal)) { /* drain */ } }
     await assert.rejects(consume(), /stream_interrupted/)
-    assert.equal(book.totals().pending, 2_097_168)
-    book.db.prepare('UPDATE calls SET hold=?').run(cap - 1)
+    assert.equal(book.totals().pending, peakHold(2))
+    book.db.prepare('UPDATE calls SET hold=?').run(roundBudget.cap - 1)
     await assert.rejects(consume(), /budget_denied/)
     assert.equal(book.totals().calls, 1)
   } finally { book.db.close() }
@@ -104,7 +104,7 @@ test('跨进程日界共用一本总账，撞号冻结、缺票保留，不能�
   assert.equal((await run()).exposure, 14)
   await assert.rejects(run(), /reconciliation_required/)
   const db = ledger(join(path, 'ledger.sqlite'))
-  assert.equal(db.totals().exposure, 2_097_168 + 14)
+  assert.equal(db.totals().exposure, peakHold(2) + 14)
   db.db.close()
 })
 
@@ -124,14 +124,15 @@ test('账单总量仅覆盖原来的缺票，另一次缺票仍完整占用，�
   const { reconcilePilot } = await import('../src/real/statement.ts')
   const book = ledger(':memory:')
   try {
-    const missing = book.db.prepare("INSERT INTO calls(id,label,hold,state) VALUES (?, '13-1-P/chat/1',2113152,'pending')")
-    missing.run('one')
+    const hold = peakHold(roundBudget.maxOutput)
+    const missing = book.db.prepare("INSERT INTO calls(id,label,hold,state) VALUES (?, '13-1-P/chat/1',?,'pending')")
+    missing.run('one', hold)
     assert.throws(() => reconcilePilot(book, { requests: 2, tokens: 10000, displayedFen: 1 }))
     const form = { requests: 1, tokens: 10000, displayedFen: 1 }
     assert.equal(reconcilePilot(book, form).after.exposure, 80_001)
     assert.throws(() => reconcilePilot(book, form))
-    missing.run('two')
-    assert.equal(book.totals().exposure, 80_001 + 2_113_152)
+    missing.run('two', hold)
+    assert.equal(book.totals().exposure, 80_001 + hold)
     assert.equal(book.totals().uncertain, 2)
   } finally { book.db.close() }
 })
@@ -264,4 +265,27 @@ test('同一阶段登记不可改，线下补标必须有三笔已结算的评�
     for (const i of [1, 2, 3]) add.run(i)
     assert.equal(offlineReview(dir, book, '1-1-P')?.marks.length, 12)
   } finally { book.db.close() }
+})
+
+test('H2 只看末轮有效判断率，双侧区间分开判定，包含零时未决。两种命中率独立按卡抽样', async () => {
+  const { paired } = await import('../src/real/results.ts')
+  const { sample, review } = bad()
+  const rows = schedule.map(s => ({ ...score({ ...sample, ...s }, review), paid: 0, pending: 0, chatPaid: 0,
+    choice: s.arm === 'P' ? 0 as const : null, instructed: s.arm === 'P' ? 4 : 0,
+    followed: s.arm === 'P' ? 1 : 0, afterFallback: s.arm === 'P' ? 3 : 0 }))
+  const stats = paired(rows)
+  assert.equal(stats.h2, '支持')
+  assert.equal(stats.repetitions, 2000)
+  assert.deepEqual(stats.table.find(t => t.metric === 'readable')!.ci95, [1, 1])
+  assert.deepEqual(stats.pEffectivenessCI95, [0.25, 0.25])
+  assert.deepEqual(stats.pWithFallbackCI95, [0.75, 0.75])
+  assert.deepEqual(stats.decisionPairs.map(g => g.count), [0, 36, 0, 0])
+  const mixed = paired(rows.map(r => {
+    const decided = r.arm === 'P' ? [1, 3].includes(r.card % 4) : [2, 3].includes(r.card % 4)
+    return { ...r, choice: decided ? 0 as const : null, regret: decided ? 0 : 1 }
+  }).reverse())
+  assert.deepEqual(mixed.decisionPairs.map(g => [g.count, g.P, g.B1]),
+    [[9, 0, 0], [9, 0, 9], [9, 9, 0], [9, 9, 9]])
+  assert.equal(paired(rows.map(r => ({ ...r, choice: null }))).h2, '未决')
+  assert.equal(paired(rows.map(r => ({ ...r, choice: r.arm === 'B1' ? 1 : null }))).h2, '反向')
 })

@@ -52,12 +52,18 @@ export interface ScoringKey { loss: readonly [number, number], stale: string, de
 
 export function deliveryRates(turns: Turn[]) {
   const decided = turns.filter(t => t.delivery?.choice?.mode === 'ask')
-  const followed = decided.filter(t => t.source === 'model' &&
-    !!t.delivery?.choice?.target && follows(t.delivery.choice.target, t.answer)).length
+  const hits = decided.filter(t => t.source === 'model' &&
+    !!t.delivery?.choice?.target && follows(t.delivery.choice.target, t.answer))
+  const followed = hits.filter(t => !t.delivery?.standardQuestion).length
+  const duplicates = turns.filter(t => t.codes.includes('duplicate_id')).length
+  const truncated = turns.filter(t => t.delivery?.reasons.includes('truncated') || t.codes.some(c => c.endsWith(':length'))).length
+  const unknownReference = turns.flatMap(t => t.cuts ?? []).filter(c => c.detail === 'unknown_reference').length
   const fallback = turns.filter(t => t.source === 'program').length
   const partial = turns.filter(t => t.source === 'model' && t.delivery?.disposition === 'partial').length
   const direct = turns.filter(t => t.delivery?.direct).length
-  return { fallback, partial, direct, instructed: decided.length, followed,
+  return { fallback, partial, direct, duplicates, truncated, unknownReference, instructed: decided.length, followed,
+    afterFallback: hits.length, supplemented: decided.filter(t => t.delivery?.standardQuestion).length,
+    effectiveWithFallback: decided.length ? hits.length / decided.length : null,
     effectiveness: decided.length ? followed / decided.length : null }
 }
 

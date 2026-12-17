@@ -1,5 +1,5 @@
 import { costMicroCny } from '@prism/agent-core'
-import { peak, type Ledger } from './budget.ts'
+import { peak, roundBudget, type Ledger } from './budget.ts'
 
 // 仅在人工核对覆盖范围后导入整批账单。保留逐笔状态、原预留和已知回执，不分摊未知用量。
 export function reconcilePilot(book: Ledger, evidence: { requests: number, tokens: number, displayedFen: number }) {
@@ -19,7 +19,9 @@ export function reconcilePilot(book: Ledger, evidence: { requests: number, token
       known += u.inputMissTokens + u.inputHitTokens + u.outputTokens
     }
     const extra = tokens - known
-    if (!missing || extra <= 0 || extra > missing * 1_048_576) throw new Error('inconsistent_tokens')
+    if (!missing || extra <= 0 || extra > missing * (roundBudget.inputLimit + roundBudget.maxOutput)) {
+      throw new Error('inconsistent_tokens')
+    }
     // 即便所有差额都是最贵的输出。每笔再加 1 微元覆盖独立取整。
     const bound = costMicroCny(peak,
       { inputMissTokens: 0, inputHitTokens: 0, outputTokens: extra }) + missing

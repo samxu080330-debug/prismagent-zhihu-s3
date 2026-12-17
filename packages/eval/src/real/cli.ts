@@ -43,7 +43,7 @@ const lock = new DatabaseSync(join(dir, 'runner.lock'))
 lock.exec('BEGIN EXCLUSIVE')
 if (phase === 'probe' && (existsSync(join(dir, 'probe.json')) || existsSync(path))) throw new Error('already_probed')
 if (phase !== 'probe' && !existsSync(path)) throw new Error('missing_ledger')
-const book = ledger(path, process.argv.includes('--approved-above-nine'))
+const book = ledger(path, process.argv.includes('--approved-above-five'))
 try {
   const reported = process.argv.includes('--reported')
   if (phase === 'register') {

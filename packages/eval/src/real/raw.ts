@@ -169,6 +169,11 @@ export function rawAudit(book: Ledger, id: string, sample: Sample) {
       oldB1: sample.arm === 'B1' ? legacyReason(c, known) : undefined }))
     const reasons = new Set(evidence.flatMap(c => c.reasons))
     if (!raw.length) reasons.add('no_dispatch')
+    if (t.codes.includes('duplicate_id')) reasons.add('duplicate_id')
+    for (const cut of t.cuts ?? []) {
+      if (cut.referenceIssue) reasons.add('unknown_reference_' + cut.referenceIssue)
+      if (cut.reason === 'off_topic') reasons.add('off_topic')
+    }
     let elapsed = 0, first: number | undefined
     for (const c of raw) {
       if (c.firstMs !== null) first ??= elapsed + c.firstMs

@@ -1,15 +1,20 @@
 import { capture, rawDirectory } from './raw.ts'
 import { randomUUID } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
-import { bindReceipt, dailyBudget, newRunBudget, reserve, settle, type Quote } from '@prism/agent-core'
+import { bindReceipt, costMicroCny as reserveCost, dailyBudget, newRunBudget, reserve, settle, type Quote } from '@prism/agent-core'
 import type { Model, ModelReceipt } from '@prism/model'
 import { costMicroCny, PRICE_VERSION, pricePeriodAt } from '../../../../worker/src/ops/deepseek-price.ts'
 
-export const cap = 16_000_000
-export const askAbove = 9_000_000
-export const fullCap = 11_000_000
-export const billing = { provider: 'deepseek', billingAccountRef: 'local-r9' }
+// 金额统一为微元。每个角色都受同一输入上界约束，另留四次工具思考和协议包装空间。
+export const roundBudget = Object.freeze({
+  cap: 6_000_000, askAbove: 5_000_000, inputLimit: 131_072, framing: 16_384, maxOutput: 2_000,
+})
+const { cap, askAbove, inputLimit, framing, maxOutput } = roundBudget
+export const billing = { provider: 'deepseek', billingAccountRef: 'local-r10' }
 export const peak: Quote = { version: PRICE_VERSION, period: 'peak', miss: 200, hit: 4, output: 800 }
+export function peakHold(outputTokens: number) {
+  return reserveCost(peak, { inputMissTokens: inputLimit, inputHitTokens: 0, outputTokens })
+}
 export function quote(now: number) {
   const period = pricePeriodAt(new Date(now + 8 * 3600_000))
   if (!period) throw new Error('unknown_price')
@@ -17,8 +22,8 @@ export function quote(now: number) {
 }
 
 // 跨进程、跨日共享同一个实验上限。两臂使用产品循环，禁用工具补答也单独占用总账。
-// 外层每笔使用个人 deep 档容纳 Flash 完整上下文，以峰价封顶。缺票、崩溃均不释放。
-export function ledger(file: string, approvedAboveNine = false) {
+// 外层每笔使用个人 deep 档承载受限请求，以峰价封顶。缺票、崩溃均不释放。
+export function ledger(file: string, approvedAboveThreshold = false) {
   const raw = file === ':memory:' ? undefined : rawDirectory(file)
   const db = new DatabaseSync(file)
   db.exec(`PRAGMA busy_timeout=5000;
@@ -36,10 +41,11 @@ export function ledger(file: string, approvedAboveNine = false) {
         coalesce(sum(CASE WHEN actual IS NULL THEN hold ELSE 0 END),0) + (SELECT * FROM batch) pending
       FROM adjusted`).get() as { calls: number, exposure: number, actual: number, uncertain: number, pending: number }
   }
-  // 正式实验的新增额度独立于探针和两次试跑。并发中和缺票的请求保留峰价预留，
-  // 已结算按回执计算。原总账仍以峰价占用限制 16 元。重启后从同一张表恢复。
-  const spent = db.prepare("SELECT coalesce(sum(coalesce(actual,hold)),0) n FROM calls WHERE label <> 'probe' AND label NOT LIKE '13-%'")
-  function fullRemaining() { return fullCap - Number(spent.get()!.n) }
+  // exposure 保留为全峰价敏感性分析。限额按实付加在途、缺票与整批待核上界执行。
+  function remaining() {
+    const t = totals()
+    return cap - t.actual - t.pending
+  }
   // collect 会把异常作为结果交给循环。总账拒绝不应被误当作模型兜底样本。
   let failure: 'budget_denied' | 'reconciliation_required' | 'approval_required' | undefined
   function verify() { if (failure) throw new Error(failure) }
@@ -53,8 +59,12 @@ export function ledger(file: string, approvedAboveNine = false) {
         const period = quote(nowMs).period === 'peak' ? 'peak' : 'offPeak'
         const run = newRunBudget(runId, { mode: 'task', tier: 'deep', funding: 'personal' })
         const daily = dailyBudget(nowMs, 'personal')
-        const call = { ...billing, quote: peak, inputLimit: 1_048_576,
-          inputTokens: Buffer.byteLength(JSON.stringify(req)), maxTokens: req.maxTokens }
+        const inputTokens = Buffer.byteLength(JSON.stringify(req)) + framing
+        if (inputTokens > inputLimit || !Number.isSafeInteger(req.maxTokens) || req.maxTokens < 1 || req.maxTokens > maxOutput) {
+          failure = 'budget_denied'
+          throw new Error(failure)
+        }
+        const call = { ...billing, quote: peak, inputLimit, inputTokens, maxTokens: req.maxTokens }
         db.exec('BEGIN IMMEDIATE')
         let start
         try {
@@ -62,13 +72,12 @@ export function ledger(file: string, approvedAboveNine = false) {
             failure = 'reconciliation_required'
             throw new Error(failure)
           }
-          const held = totals()
-          const available = !approvedAboveNine || label === 'probe' || label.startsWith('13-') ? cap : fullRemaining()
-          run.money.limit = Math.max(0, Math.min(run.money.limit, cap - held.exposure, available))
+          const available = remaining()
+          run.money.limit = Math.max(0, Math.min(run.money.limit, available))
           start = reserve({ run, daily }, { runId, step: 1, attempt: 1 }, call, { nowMs, activeMs: 0, latest: null })
           if (start.kind !== 'started') { failure = 'budget_denied'; throw new Error(failure) }
           // 逐笔核准时计入并发占用和本次预留，不能等到下一次调用才发现已经越线。
-          if (!approvedAboveNine && held.exposure + start.charge.amount > askAbove) {
+          if (!approvedAboveThreshold && cap - available + start.charge.amount > askAbove) {
             failure = 'approval_required'
             throw new Error(failure)
           }
@@ -108,6 +117,6 @@ export function ledger(file: string, approvedAboveNine = false) {
       },
     }
   }
-  return { totals, fullRemaining, wrap, verify, db, raw, approvedAboveNine }
+  return { totals, remaining, wrap, verify, db, raw, approvedAboveThreshold }
 }
 export type Ledger = ReturnType<typeof ledger>

@@ -45,13 +45,13 @@ function draftRows(d: Draft): ContextRow[] {
 }
 
 // 将已提交操作投影为下一轮的可见快照。需本人确认的候选不转正。
-function apply(rows: ContextRow[], record: OperationRecord) {
+function apply(rows: ContextRow[], record: OperationRecord, event: string) {
   const { op, args, effects, source } = record
-  const id = 'event' + rows.length
+  const id = 'event:' + event
   const text = String(args.text ?? args.value ?? args.question ?? args.label ?? args.name ?? source?.quote ?? '')
   const base = { ...row, id, text }
   if (effects.some(e => e.mode === 'confirm')) {
-    rows.push({ ...base, kind: 'candidate', slot: String(args.slot ?? (op === 'set_lean' ? 'lean' :
+    rows.push({ ...base, id: id + ':candidate', kind: 'candidate', slot: String(args.slot ?? (op === 'set_lean' ? 'lean' :
       op === 'add_reason' ? 'reason:' + args.route : op.endsWith('route') ? 'routes' : id)) })
     if (!effects.some(e => e.part === 'content' && e.mode === 'direct')) return
   }
@@ -97,7 +97,9 @@ export async function respond(arm: Arm, draft: Draft, past: Turn[], user: string
     canAffordSearch: false, canStartTask: false, continueRequested: false,
   })
   const out = await runChat(run, { clock, circuit, model, runs, authority, pricing: { quote },
-    trace: { emit(e) { codes.push(e.type + (e.code ? ':' + e.code : '')) } }, read: memoryRead(rows) },
+    trace: { emit(e) { codes.push(e.type + (e.code ? ':' + e.code : '')) } }, read: memoryRead(rows, () => {
+      if (!codes.includes('duplicate_id')) codes.push('duplicate_id')
+    }) },
   { modelId: flash, billing, purpose: 'decision', currentId, countTokens,
     independent: arm === 'B1', capability: arm === 'B1' ? conversationSkill : undefined,
     onCut(cut) { cuts.push(cut) }, // 仅限仓库外核验，不进入模拟用户、评审提示或公开追踪。
@@ -112,12 +114,12 @@ export async function respond(arm: Arm, draft: Draft, past: Turn[], user: string
   if ('reply' in out && out.reply.name === 'answer') for (const id of out.reply.args.cites) {
     cites.push(rows.find(r => r.id === id)?.text ?? '无法定位')
   }
-  for (const record of database.operations.values()) apply(rows, record)
+  for (const [event, record] of database.operations) apply(rows, record, event)
   const { source, delivery } = out
   if (out.reply.name !== 'answer') throw new Error('unexpected_permission')
   const answer = out.reply.args.text
   const question = source === 'model' ? sentences(answer).complete.find(isQuestion)?.trim() : undefined
   rows.push({ ...row, kind: 'message', id: 'a' + n, role: 'assistant', text: answer,
-    askedKey: delivery.followed ? delivery.choice?.key : undefined })
+    askedKey: delivery.afterFallback ? delivery.choice?.key : undefined })
   return { n, user, source, question, answer, delivery, strategy: delivery.choice?.strategy, codes, rejected, cuts, ms, cites }
 }
