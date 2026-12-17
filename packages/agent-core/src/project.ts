@@ -15,6 +15,15 @@ function literal(excerpt: string, value: string) {
   return excerpt.includes(value) && !/[?？]|不一定|不想|不再|不是|并非|没说|没有说|未必|也许|可能|假如|如果|不(?:太|怎么|更)?(?:倾向|偏向|喜欢|能)|不要/.test(excerpt)
 }
 
+// 只记录失败类型，不将引用字符串带入异常或公开追踪。
+export class UnboundReference extends Error {
+  issue: 'missing' | 'invalidated' | 'wrong_kind'
+  constructor(issue: UnboundReference['issue']) {
+    super('unknown_reference')
+    this.issue = issue
+  }
+}
+
 export function projection(ctx: Context) {
   const refs = new Map(ctx.refs.map(b => [b.ref, b.row]))
   let rows = ctx.refs.map(b => b.row)
@@ -29,7 +38,9 @@ export function projection(ctx: Context) {
   }
   function resolve(ref: string, kind?: ContextRow['kind']) {
     const r = refs.get(ref)
-    if (!r || invalid.has(r.id) || (kind && r.kind !== kind)) throw new Error('unknown_reference')
+    if (!r) throw new UnboundReference('missing')
+    if (invalid.has(r.id)) throw new UnboundReference('invalidated')
+    if (kind && r.kind !== kind) throw new UnboundReference('wrong_kind')
     return r
   }
   function cite(ref: string) {

@@ -73,11 +73,12 @@ function currentGrant(ctx: PolicyContext) {
 }
 
 export function allowedTools(profile: RunProfile, ctx: PolicyContext): string[] {
-  if (profile.mode !== 'task' || !(ctx.remainingActions > 0)) return []
+  if (!(ctx.remainingActions > 0) || (profile.mode === 'chat' && ctx.role !== 'main')) return []
   const grant = currentGrant(ctx)
   return ctx.tools.filter(tool => {
     if (!ctx.allowedTools.includes(tool.name)) return false
     if (tool.kind === 'read') return true
+    if (profile.mode === 'chat') return false
     if (!grant || !grant.platforms.length || !grant.queries.length) return false
     return tool.kind === 'search' || (tool.kind === 'original' && grant.readOriginal)
   }).map(tool => tool.name)

@@ -79,7 +79,7 @@ export function checkedEffects(update: StepUpdate, profile: RunProfile, messages
         }
         calls.push({ name: 'propose', args: { ops } })
       } else if (action.kind === 'tool') {
-        if (profile.mode !== 'task' || !only(action, 'kind', 'name', 'args', 'callId') || !action.callId.trim()
+        if (!only(action, 'kind', 'name', 'args', 'callId') || !action.callId.trim()
           || (action.name !== 'read_source' && action.name !== 'locate_quote')) return null
         calls.push({ name: action.name, args: action.args })
       } else {
@@ -96,7 +96,7 @@ export function checkedEffects(update: StepUpdate, profile: RunProfile, messages
       if (next.status !== 'paused' || !only(next, 'status', 'pause') || !only(next.pause, 'action', 'payload')
         || next.pause.action !== last.name || digest(next.pause.payload) !== digest(last.args)) return null
     } else if (!only(next, 'status') || (stop === 'end' ? next.status !== 'done'
-      : profile.mode !== 'task' || next.status !== 'running')) return null
+      : next.status !== 'running')) return null
     return { operations, plan: plans[0]?.args.steps.map(s => s.goal) }
   } catch {
     return null

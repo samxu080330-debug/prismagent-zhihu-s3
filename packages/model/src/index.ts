@@ -45,10 +45,25 @@ export type ModelEvent =
   | ({ type: 'usage' } & ModelReceipt)
   | { type: 'done', stopReason: StopReason }
 
+// 对业务仍只发布约定的停止枚举。核验器可在消费原事件时取回供应商新增的未识别值。
+// 弱引用随本次事件释放，不把额外字符串写入通用事件、trace 或存档。
+type DoneEvent = Extract<ModelEvent, { type: 'done' }>
+const rawReasons = new WeakMap<DoneEvent, string>()
+export function rawFinishReason(event: DoneEvent) {
+  return rawReasons.get(event) ?? event.stopReason
+}
+
 export type ModelEventStream = AsyncIterable<ModelEvent>
+// 只传首个非空片段的类型。正文仍走事件流，推理文字只保留在传输层。
+export type ContentKind = 'thinking' | 'tool' | 'text'
+export type FirstContent = (kind: ContentKind) => void
+export function contentKind(e: ModelEvent): ContentKind | undefined {
+  if (e.type === 'text_delta') return e.text.length ? 'text' : undefined
+  if (e.type === 'tool_call' || e.type === 'tool_call_delta' && (e.name || e.callId || e.argsDelta)) return 'tool'
+}
 
 export interface Model {
-  generate(req: ModelRequest, signal: AbortSignal): ModelEventStream
+  generate(req: ModelRequest, signal: AbortSignal, first?: FirstContent): ModelEventStream
   discardReasoning(): void
 }
 
@@ -156,7 +171,7 @@ export function createModel(open: StreamFactory): Model {
       generation++
       memory.clear()
     },
-    async *generate(req, signal) {
+    async *generate(req, signal, first) {
       if (!valid(req.timeoutMs) || req.timeoutMs > 2_147_483_647) throw new Error('invalid_timeout')
       const startGeneration = generation
       const deadline = performance.now() + req.timeoutMs
@@ -170,7 +185,7 @@ export function createModel(open: StreamFactory): Model {
 
       const stream = assembler()
       let sequence = 0
-      let finish: StopReason | undefined
+      let finish: StopReason | undefined, rawReason: string | undefined
       let reasoning = ''
       let providerRequestId: string | undefined
       let received: Usage | undefined
@@ -207,15 +222,21 @@ export function createModel(open: StreamFactory): Model {
             if (typeof frame.reasoning_content !== 'string') throw new Error('invalid_frame')
             reasoning += frame.reasoning_content
             if (Buffer.byteLength(reasoning) > MAX_BYTES) throw new Error('stream_too_large')
+            if (first && frame.reasoning_content.length) { first('thinking'); first = undefined }
           }
           for (const part of frame.parts ?? []) {
             const event = stream.add(part)
+            if (first) {
+              const kind = contentKind(part)
+              if (kind) { first(kind); first = undefined }
+            }
             if (event) yield event
             check()
           }
           if (frame.finish !== undefined) {
             if (!nonempty(frame.finish) || finish) throw new Error('invalid_finish')
             finish = stop(frame.finish)
+            if (finish !== frame.finish) rawReason = frame.finish
           }
           if (received && !usageSent) {
             calls.push(...stream.complete())
@@ -241,7 +262,9 @@ export function createModel(open: StreamFactory): Model {
         if (reasoning && finish === 'tool_calls') {
           for (const call of calls) memory.set(call.callId, reasoning)
         }
-        yield { type: 'done', stopReason: finish }
+        const done: DoneEvent = { type: 'done', stopReason: finish }
+        if (rawReason) rawReasons.set(done, rawReason)
+        yield done
       } catch (error) {
         // 包括末帧已经到达、调用方恰在读片段时取消的情况。
         if (received && !usageSent) yield bill(received)

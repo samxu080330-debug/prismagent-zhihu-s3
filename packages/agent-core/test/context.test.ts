@@ -130,6 +130,24 @@ test('读取器丢失当前原话、找不到真实关联或代号来源时，�
   await assert.rejects(cases([{ ...row, kind: 'route', id: 'last', text: '同号' }]), /duplicate_id/)
 })
 
+test('重复笔记只装一次，候选与笔记冲突连同外部检索命中一起隔离，未知命中仍拒绝', async () => {
+  const note = { ...row, kind: 'note', id: 'n', text: '实习时间' } as const
+  const conflict = { ...note, id: 'conflict', text: '不确定的归属' }
+  const candidate = { ...conflict, kind: 'candidate', slot: 'limit' } as const
+  const rows = [note, { ...note }, candidate, conflict, latest]
+  const hits = [conflict, note, note]
+  const reader = { scoped: () => ({
+    ...memoryRead(rows).scoped(scope),
+    async snapshot() { return rows },
+    async relevant() { return hits },
+  }) }
+  const ctx = await buildContext(reader, input)
+  assert.deepEqual(ctx.refs.map(x => x.row.id), ['n', 'last'])
+  assert.doesNotMatch(JSON.stringify(ctx.messages), /不确定的归属/)
+  hits.push({ ...conflict, id: 'unknown' })
+  await assert.rejects(buildContext(reader, input), /invalid_reference/)
+})
+
 test('同一事实槽跨 ID 倒序读取仍选最高版本，删除新版本不复活旧值', async () => {
   const old = { ...row, kind: 'fact', slot: 'limit', state: 'known', id: 'z', text: '周二' } as const
   const fresh = { ...old, id: 'a', version: 2, text: '周五' }
@@ -138,4 +156,17 @@ test('同一事实槽跨 ID 倒序读取仍选最高版本，删除新版本不�
     assert.deepEqual(ctx.refs.filter(x => x.row.kind === 'fact').map(x => x.row.text), ['周五'])
   }
   assert.ok(!(await cases([{ ...fresh, deleted: true }, old])).refs.some(x => x.row.kind === 'fact'))
+})
+
+test('对话历史中仅用户消息带 [mN] 前缀，助手历史不加代号前缀以避免模型照抄', async () => {
+  const ctx = await cases([
+    { ...row, kind: 'message', role: 'user', id: 'u1', text: '第一句提问' },
+    { ...row, kind: 'message', role: 'assistant', id: 'a1', text: '第一句回答' },
+  ])
+  const userMessages = ctx.messages.filter(m => m.role === 'user' && !m.content.startsWith('<ledger>'))
+  const assistantMessages = ctx.messages.filter(m => m.role === 'assistant')
+  assert.equal(assistantMessages.length, 1)
+  assert.equal(assistantMessages[0].content, '第一句回答')
+  assert.doesNotMatch(assistantMessages[0].content, /^\[m\d+\]/)
+  assert.ok(userMessages.every(m => /^\[m\d+\] /.test(m.content)))
 })

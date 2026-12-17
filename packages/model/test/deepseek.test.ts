@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { deepSeekModel } from '@prism/model/deepseek'
-import type { ModelEvent, ModelMessage, ModelRequest } from '@prism/model'
+import { rawFinishReason, type ModelEvent, type ModelMessage, type ModelRequest } from '@prism/model'
 
 const req: ModelRequest = { system: '系统', messages: [{ role: 'user', content: '你好' }],
   tools: [], effort: 'low', timeoutMs: 1500, maxTokens: 200 }
@@ -93,4 +93,20 @@ test('缺少供应商请求号、用量有矛盾时不能签发回执', async t 
   await assert.rejects(first(), /invalid_provider_request_id/)
   missing = false
   await assert.rejects(first(), /invalid_usage/)
+})
+
+test('禁用工具补答不发任何工具定义，保留未经归类的供应商停止原因供核验', async t => {
+  const model = stub(t, async (_, options) => {
+    const sent = JSON.parse(String(options?.body))
+    assert.equal(Object.hasOwn(sent, 'tools'), false)
+    assert.equal(sent.tool_choice, 'none')
+    assert.equal(sent.reasoning_effort, 'low')
+    return sse([{ ...chunk({ content: '自然答复' }, 'other_stop'), usage }])
+  })
+  const out: ModelEvent[] = []
+  for await (const event of model.generate({ ...req, tools: [] }, new AbortController().signal)) out.push(event)
+  const last = out.at(-1)!
+  assert.deepEqual(last, { type: 'done', stopReason: 'unknown' })
+  assert.ok(last.type === 'done')
+  assert.equal(rawFinishReason(last), 'other_stop')
 })

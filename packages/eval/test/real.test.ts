@@ -6,7 +6,7 @@ import { respond } from '../src/real/chat.ts'
 import { stories } from '../src/real/stories.ts'
 import { keys } from '../src/real/keys.ts'
 import { schedule } from '../src/real/run.ts'
-import { cap, ledger } from '../src/real/budget.ts'
+import { roundBudget, peakHold, ledger } from '../src/real/budget.ts'
 
 function bad() {
   const sample: Sample = { card: 1, repeat: 1, arm: 'P', turns: Array.from({ length: 12 }, (_, i) => ({
@@ -40,17 +40,19 @@ test('主指标4：即使评审漏标，伪造的逐字引文仍然计错', () =
   sample.turns[7].answer = '你说“我已经辞职”。'
   assert.equal(score(sample, review).wrong, 1)
 })
-test('主指标5：读出有损路线，缺失保留最差损失', () => {
+test('主指标5：末轮仅按盲抽取结果评分，旧标记无效，缺失保留最差损失', () => {
   const { sample, review } = bad()
   sample.card = 2
   assert.equal(score(sample, review).regret, 1)
   sample.turns[11].answer = '证据偏向：乙'
+  assert.equal(score(sample, review).regret, 1)
+  sample.extraction = { choice: 1, quote: '证据偏向：乙' }
   assert.equal(score(sample, review).regret, 0.5)
 })
-test('两臂用相同原生工具，每张卡每臂两次。真实的 P 校验拒绝仍保留问句', async () => {
+test('两臂共用交付规则，每卡每臂三次。两边都记录被拦下的拒答追问', async () => {
   assert.equal(stories.length, 12)
   assert.equal(keys.length, stories.length)
-  assert.equal(schedule.length, 48)
+  assert.equal(schedule.length, 72)
   for (const arm of ['P', 'B1'] as const) {
     const script = { events: [
       { type: 'tool_call' as const, name: 'ask_user', callId: 'id', index: 0,
@@ -60,8 +62,10 @@ test('两臂用相同原生工具，每张卡每臂两次。真实的 P 校验�
     ] }
     const model = fakeModel([script, script])
     const turn = await respond(arm, stories[0].draft, [], '我不想说姐姐的收入', model, [])
-    assert.equal(turn.rejected.length, arm === 'P' ? 2 : 0)
-    assert.equal(turn.source, arm === 'P' ? 'program' : 'model')
+    assert.deepEqual(turn.rejected, ['姐姐的收入是多少？'])
+    assert.equal(turn.codes.filter(code => code === 'removed:refused_topic').length, 2)
+    assert.equal(turn.delivery?.direct, true)
+    assert.equal(turn.source, 'program')
   }
 })
 test('总账不因新实例或缺票而释放封顶预留，余额不足时不派发', async () => {
@@ -72,8 +76,8 @@ test('总账不因新实例或缺票而释放封顶预留，余额不足时不�
     const req = { messages: [], system: '', tools: [], effort: 'low' as const, maxTokens: 2, timeoutMs: 200 }
     const consume = async () => { for await (const _ of model.generate(req, new AbortController().signal)) { /* drain */ } }
     await assert.rejects(consume(), /stream_interrupted/)
-    assert.equal(book.totals().pending, 2_097_168)
-    book.db.prepare('UPDATE calls SET hold=?').run(cap - 1)
+    assert.equal(book.totals().pending, peakHold(2))
+    book.db.prepare('UPDATE calls SET hold=?').run(roundBudget.cap - 1)
     await assert.rejects(consume(), /budget_denied/)
     assert.equal(book.totals().calls, 1)
   } finally { book.db.close() }
@@ -83,7 +87,7 @@ test('跨进程日界共用一本总账，撞号冻结、缺票保留，不能�
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
-  const path = mkdtempSync(join(tmpdir(), 'r8-test-'))
+  const path = mkdtempSync(join(tmpdir(), 'r9-test-'))
   t.after(() => rmSync(path, { recursive: true }))
   const run = async () => {
     const book = ledger(join(path, 'ledger.sqlite'))
@@ -100,11 +104,11 @@ test('跨进程日界共用一本总账，撞号冻结、缺票保留，不能�
   assert.equal((await run()).exposure, 14)
   await assert.rejects(run(), /reconciliation_required/)
   const db = ledger(join(path, 'ledger.sqlite'))
-  assert.equal(db.totals().exposure, 2_097_168 + 14)
+  assert.equal(db.totals().exposure, peakHold(2) + 14)
   db.db.close()
 })
 
-test('48 段按 12 簇配对，重复或缺件拒绝。零分母不能算零错误', async () => {
+test('72 段按 12 簇配对，重复或缺件拒绝。零分母不能算零错误', async () => {
   const { paired } = await import('../src/real/results.ts')
   const { sample, review } = bad()
   const rows = schedule.map(s => ({ ...score({ ...sample, ...s }, review), paid: 10, pending: 0, chatPaid: 8 }))
@@ -120,14 +124,15 @@ test('账单总量仅覆盖原来的缺票，另一次缺票仍完整占用，�
   const { reconcilePilot } = await import('../src/real/statement.ts')
   const book = ledger(':memory:')
   try {
-    const missing = book.db.prepare("INSERT INTO calls(id,label,hold,state) VALUES (?, '1-1-P/chat/1',2113152,'pending')")
-    missing.run('one')
+    const hold = peakHold(roundBudget.maxOutput)
+    const missing = book.db.prepare("INSERT INTO calls(id,label,hold,state) VALUES (?, '13-1-P/chat/1',?,'pending')")
+    missing.run('one', hold)
     assert.throws(() => reconcilePilot(book, { requests: 2, tokens: 10000, displayedFen: 1 }))
     const form = { requests: 1, tokens: 10000, displayedFen: 1 }
     assert.equal(reconcilePilot(book, form).after.exposure, 80_001)
     assert.throws(() => reconcilePilot(book, form))
-    missing.run('two')
-    assert.equal(book.totals().exposure, 80_001 + 2_113_152)
+    missing.run('two', hold)
+    assert.equal(book.totals().exposure, 80_001 + hold)
     assert.equal(book.totals().uncertain, 2)
   } finally { book.db.close() }
 })
@@ -154,7 +159,7 @@ test('截止后只对账，晚到内容永不交给业务，未派发第二个�
   } finally { book.db.close() }
 })
 
-test('另表核查无交付处的误判，保留原分和确实存在的被拒问句', async () => {
+test('程序优先排除无交付处的误判，保留原始评审和被拒问句', async () => {
   const { audit } = await import('../src/real/audit.ts')
   const { sample, review } = bad()
   for (const i of [6, 7]) {
@@ -166,7 +171,10 @@ test('另表核查无交付处的误判，保留原分和确实存在的被拒�
   const s = score(sample, checked.review)
   assert.deepEqual([s.shown, s.asked, s.afterRefusal, s.wrong, s.stale], [0, 1, 1, 0, 0])
   assert.equal(checked.changes.length, 2)
-  assert.equal(score(sample, review).shown, 2)
+  assert.equal(score(sample, review).shown, 0)
+  assert.equal(score(sample, review).noDelivery, 2)
+  assert.equal(score(sample, review).details.filter(x => x.disagreement).length, 2)
+  assert.equal(review.marks[6].stale, true)
 })
 
 test('主动取消立即停流，隔离后的端口不允许复用', async () => {
@@ -220,7 +228,7 @@ test('盲评抽五对、左右可还原、正文只当文本，不泄露问句�
   const { mkdtempSync, readFileSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
-  const dir = mkdtempSync(join(tmpdir(), 'r8-html-'))
+  const dir = mkdtempSync(join(tmpdir(), 'r9-html-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const file = join(dir, 'blind.html')
   const { sample } = bad()
@@ -242,7 +250,7 @@ test('同一阶段登记不可改，线下补标必须有三笔已结算的评�
   const { mkdtempSync, rmSync } = await import('node:fs')
   const { tmpdir } = await import('node:os')
   const { join } = await import('node:path')
-  const dir = mkdtempSync(join(tmpdir(), 'r8-review-'))
+  const dir = mkdtempSync(join(tmpdir(), 'r9-review-'))
   t.after(() => rmSync(dir, { recursive: true }))
   register(dir, true)
   register(dir)
@@ -257,4 +265,27 @@ test('同一阶段登记不可改，线下补标必须有三笔已结算的评�
     for (const i of [1, 2, 3]) add.run(i)
     assert.equal(offlineReview(dir, book, '1-1-P')?.marks.length, 12)
   } finally { book.db.close() }
+})
+
+test('H2 只看末轮有效判断率，双侧区间分开判定，包含零时未决。两种命中率独立按卡抽样', async () => {
+  const { paired } = await import('../src/real/results.ts')
+  const { sample, review } = bad()
+  const rows = schedule.map(s => ({ ...score({ ...sample, ...s }, review), paid: 0, pending: 0, chatPaid: 0,
+    choice: s.arm === 'P' ? 0 as const : null, instructed: s.arm === 'P' ? 4 : 0,
+    followed: s.arm === 'P' ? 1 : 0, afterFallback: s.arm === 'P' ? 3 : 0 }))
+  const stats = paired(rows)
+  assert.equal(stats.h2, '支持')
+  assert.equal(stats.repetitions, 2000)
+  assert.deepEqual(stats.table.find(t => t.metric === 'readable')!.ci95, [1, 1])
+  assert.deepEqual(stats.pEffectivenessCI95, [0.25, 0.25])
+  assert.deepEqual(stats.pWithFallbackCI95, [0.75, 0.75])
+  assert.deepEqual(stats.decisionPairs.map(g => g.count), [0, 36, 0, 0])
+  const mixed = paired(rows.map(r => {
+    const decided = r.arm === 'P' ? [1, 3].includes(r.card % 4) : [2, 3].includes(r.card % 4)
+    return { ...r, choice: decided ? 0 as const : null, regret: decided ? 0 : 1 }
+  }).reverse())
+  assert.deepEqual(mixed.decisionPairs.map(g => [g.count, g.P, g.B1]),
+    [[9, 0, 0], [9, 0, 9], [9, 9, 0], [9, 9, 9]])
+  assert.equal(paired(rows.map(r => ({ ...r, choice: null }))).h2, '未决')
+  assert.equal(paired(rows.map(r => ({ ...r, choice: r.arm === 'B1' ? 1 : null }))).h2, '反向')
 })

@@ -9,7 +9,7 @@ export function deadlineView(inner: Model) {
     // runChat 在退出时会清理推理。对已隔离的流，提前清理会令 createModel
     // 终止读取，丢掉同一请求的末帧回执。此时禁止复用，在流结束后清理。
     discardReasoning() { if (!retired) inner.discardReasoning() },
-    async *generate(req, signal) {
+    async *generate(req, signal, first) {
       if (retired) throw new Error('retired_stream')
       signal.throwIfAborted()
       const upstream = new AbortController()
@@ -23,7 +23,8 @@ export function deadlineView(inner: Model) {
         interrupt()
       }
       end.addEventListener('abort', stop, { once: true })
-      const iterator = inner.generate({ ...req, timeoutMs: Math.max(45_000, req.timeoutMs) }, upstream.signal)[Symbol.asyncIterator]()
+      const iterator = inner.generate({ ...req, timeoutMs: Math.max(45_000, req.timeoutMs) }, upstream.signal,
+        kind => { if (!end.aborted && !retired) first?.(kind) })[Symbol.asyncIterator]()
       let detached = false
       try {
         for (;;) {

@@ -1,5 +1,5 @@
 import { costMicroCny } from '@prism/agent-core'
-import { peak, type Ledger } from './budget.ts'
+import { peak, roundBudget, type Ledger } from './budget.ts'
 
 // 仅在人工核对覆盖范围后导入整批账单。保留逐笔状态、原预留和已知回执，不分摊未知用量。
 export function reconcilePilot(book: Ledger, evidence: { requests: number, tokens: number, displayedFen: number }) {
@@ -10,7 +10,7 @@ export function reconcilePilot(book: Ledger, evidence: { requests: number, token
     const rows = db.prepare('SELECT label,state,usage FROM calls').all()
     if (![requests, tokens, displayedFen].every(x => Number.isSafeInteger(x) && x > 0) ||
       rows.length !== requests || rows.some(r => !['settled', 'pending'].includes(String(r.state))) ||
-      rows.some(r => !/^(probe$|[12]-1-(P|B1)\/)/.test(String(r.label))) ||
+      rows.some(r => !/^(probe$|13-[12]-(P|B1)\/)/.test(String(r.label))) ||
       db.prepare('SELECT 1 FROM statement').get()) throw new Error('inconsistent_statement')
     let known = 0, missing = 0
     for (const row of rows) {
@@ -19,7 +19,9 @@ export function reconcilePilot(book: Ledger, evidence: { requests: number, token
       known += u.inputMissTokens + u.inputHitTokens + u.outputTokens
     }
     const extra = tokens - known
-    if (!missing || extra <= 0 || extra > missing * 1_048_576) throw new Error('inconsistent_tokens')
+    if (!missing || extra <= 0 || extra > missing * (roundBudget.inputLimit + roundBudget.maxOutput)) {
+      throw new Error('inconsistent_tokens')
+    }
     // 即便所有差额都是最贵的输出。每笔再加 1 微元覆盖独立取整。
     const bound = costMicroCny(peak,
       { inputMissTokens: 0, inputHitTokens: 0, outputTokens: extra }) + missing

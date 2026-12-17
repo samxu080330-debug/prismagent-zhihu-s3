@@ -62,8 +62,8 @@ test('校验和网络失败的重试都要重新预留、计次和结算，不�
     const done = settle(next.accounts, next.charge, receipt, null)
     assert.equal(done.accounts.run.money.settled, 560)
     assert.equal(done.accounts.run.calls, 2)
-    assert.deepEqual(reserve(done.accounts, { ...key, step: 2 }, request, time), { kind: 'denied', reason: 'calls' })
-    assert.deepEqual(reserve(failed.accounts, { ...key, attempt: 2 }, request, { ...snapshot, activeMs: 3_001 }),
+    assert.deepEqual(reserve(done.accounts, { ...key, step: 2 }, request, time), { kind: 'denied', reason: 'conflict' })
+    assert.deepEqual(reserve(failed.accounts, { ...key, attempt: 2 }, request, { ...snapshot, activeMs: 20_000 }),
       { kind: 'denied', reason: 'time' })
   }
 })
