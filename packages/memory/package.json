@@ -1,0 +1,24 @@
+{
+  "name": "@prism/memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./mysql": "./src/service.ts",
+    "./testing": "./test/support.ts"
+  },
+  "dependencies": {
+    "@prism/db": "0.1.0",
+    "kysely": "0.29.9"
+  },
+  "devDependencies": {
+    "@prism/api": "0.1.0"
+  },
+  "scripts": {
+    "migrate": "node src/migrate.ts",
+    "check": "tsc -p tsconfig.json",
+    "test": "node --test \"test/*.test.ts\"",
+    "test:mysql": "node --test --test-concurrency=1 \"test/mysql/*.test.ts\""
+  }
+}
