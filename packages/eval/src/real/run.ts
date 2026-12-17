@@ -102,6 +102,7 @@ export function requirePilot(dir: string, book: Ledger, reported: boolean, mode:
   const review = read(reviewPath)
   if (review.reviewed !== true || review.rawDigest !== pilot.rawDigest || typeof review.findings !== 'string' ||
     !review.findings.trim()) throw new Error('raw_review_required')
+  if (review.rejected === true) throw new Error('pilot_failed')
   checkRemovalReview(samples, review)
   const digest = protocolDigest(false)
   if (pilot.digest !== digest) throw new Error('protocol_changed')
@@ -125,11 +126,15 @@ function startPilot(dir: string, options: RunOptions) {
   const digest = protocolDigest(false)
   const firstReview = join(dir, 'pilot-review.1.json')
   const review = existsSync(firstReview) ? read(firstReview) : undefined
-  const mistaken = review?.reviewed === true && Number.isSafeInteger(review.pMistaken) && review.pMistaken > 0 &&
-    existsSync(firstFile) && review.rawDigest === read(firstFile).rawDigest
-  if (pass === 2 && (!existsSync(firstFile) || read(firstFile).numericPass && !mistaken || !options.reported ||
+  const firstPilot = existsSync(firstFile) ? read(firstFile) : undefined
+  const reviewedFirst = review?.reviewed === true && !!firstPilot && review.rawDigest === firstPilot.rawDigest &&
+    typeof review.findings === 'string' && !!review.findings.trim()
+  const reviewFailed = reviewedFirst && (
+    Number.isSafeInteger(review.pMistaken) && review.pMistaken > 0 || review.rejected === true
+  )
+  if (pass === 2 && (!firstPilot || firstPilot.numericPass && !reviewFailed || !options.reported ||
     read(join(dir, 'pilot-start.1.json')).title !== options.pilot.story.title ||
-    options.mode === 'live' && digest === read(firstFile).digest)) throw new Error('invalid_bugfix')
+    options.mode === 'live' && digest === firstPilot.digest)) throw new Error('invalid_bugfix')
   const file = join(dir, 'pilot-start.' + pass + '.json')
   const record = { digest, mode: options.mode, bugfix: options.bugfix ?? '', title: options.pilot.story.title }
   if (!existsSync(file)) save(file, record)

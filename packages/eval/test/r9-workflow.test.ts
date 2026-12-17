@@ -143,3 +143,50 @@ test('纯 fake 全链路覆盖 72 段，核验原始输出、成本、盲评和�
   await run(dir, book, 'full', options)
   assert.deepEqual(book.totals(), before)
 })
+
+test('数值门槛通过但原文复核拒收时须同时满足 reviewed、rawDigest、findings 非空和代码变化才允许复试且限一次', async t => {
+  const { dir, book, options } = await setup(t)
+  const one = await run(dir, book, 'pilot', options)
+  assert.equal(one?.numericPass, true)
+  const retry = { ...options, reported: true, bugfix: '修复原文复核发现的缺陷' }
+  const reviewPath = join(dir, 'pilot-review.1.json')
+  const baseReview = { reviewed: true, rawDigest: one.rawDigest, findings: '原文复核发现缺陷', pMistaken: 0, b1Mistaken: 1, pPartial: [], rejected: true }
+
+  // findings 为空 -> 拒绝
+  save(reviewPath, { ...baseReview, findings: '   ' })
+  await assert.rejects(run(dir, book, 'pilot', retry), /invalid_bugfix/)
+
+  // rawDigest 不一致 -> 拒绝
+  save(reviewPath, { ...baseReview, rawDigest: '0'.repeat(64) })
+  await assert.rejects(run(dir, book, 'pilot', retry), /invalid_bugfix/)
+
+  // reviewed 为假 -> 拒绝
+  save(reviewPath, { ...baseReview, reviewed: false })
+  await assert.rejects(run(dir, book, 'pilot', retry), /invalid_bugfix/)
+
+  // 正常 rejected -> 禁止直接进全量；live 模式下代码摘要未变仍拒绝；fake/变化后允许唯一一次 pass 2，pass 3 仍拒绝
+  save(reviewPath, baseReview)
+  assert.throws(() => requirePilot(dir, book, true), /pilot_failed/)
+
+  // 模拟 live 模式下代码摘要未变 -> 拒绝（零模型调用）
+  const liveDir = mkdtempSync(join(tmpdir(), 'r10-live-gate-'))
+  const liveBook = ledger(join(liveDir, 'budget.sqlite'))
+  t.after(() => { liveBook.db.close(); rmSync(liveDir, { recursive: true }) })
+  for await (const _ of liveBook.wrap(scripted('probe', false), 'probe').generate(req, new AbortController().signal)) { /* drain */ }
+  save(join(liveDir, 'probe.json'), { mode: 'live', valid: true })
+  save(join(liveDir, 'pilot-start.1.json'), { digest: one.digest, mode: 'live', bugfix: '', title: fixture.story.title })
+  save(join(liveDir, 'pilot.1.json'), { ...one, mode: 'live' })
+  save(join(liveDir, 'pilot-review.1.json'), baseReview)
+  await assert.rejects(
+    run(liveDir, liveBook, 'pilot', { mode: 'live', pilot: fixture, reported: true, bugfix: 'no-code-change',
+      model: () => { throw new Error('must_not_dispatch') } }),
+    /invalid_bugfix/,
+  )
+  assert.equal(liveBook.totals().calls, 1)
+
+  const two = await run(dir, book, 'pilot', retry)
+  assert.equal(two?.pass, 2)
+  assert.equal(two?.numericPass, true)
+  await assert.rejects(run(dir, book, 'pilot', retry), /pilot_finished/)
+  assert.equal(book.totals().calls, 85)
+})
