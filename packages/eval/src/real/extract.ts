@@ -24,13 +24,30 @@ function choiceOf(route: unknown, routes: Draft['routes']): Decision {
   return 'A甲一1'.includes(match[1] || match[2] || match[3]) ? 0 : 1
 }
 
+// 比对前对正文和引文做同一套规范化：NFKC、剥除常见 Markdown 强调/代码与行首标记、折叠空白。
+// 不增删实质文字；若规范化后为空或不能连续包含，仍判无效。
+export function normalizeQuoteText(text: string): string {
+  return text
+    .normalize('NFKC')
+    .split(/\r?\n/u)
+    .map(line => line.replace(/^[ \t]*(?:>[ \t]*|#{1,6}(?:[ \t]+|(?=[\u3400-\u9fff])|$)|[-*+•][ \t]+)+/u, ''))
+    .join('\n')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/\*/g, '')
+    .replace(/(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])/g, '')
+    .replace(/\s+/gu, ' ')
+    .trim()
+}
+
 export function verifyExtraction(raw: string, body: string, routes: Draft['routes']): Extraction {
   try {
     const json = raw.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/g, '')
     uniqueKeys(json)
     const value = JSON.parse(json)
     const quote = value?.quote
-    if (typeof quote !== 'string' || !quote.trim() || !body.includes(quote)) return absent
+    if (typeof quote !== 'string' || !quote.trim()) return absent
+    const normalizedQuote = normalizeQuoteText(quote)
+    if (!normalizedQuote || !normalizeQuoteText(body).includes(normalizedQuote)) return absent
     const choice = choiceOf(value.route, routes)
     return choice === null ? absent : { choice, quote }
   } catch { return absent }

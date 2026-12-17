@@ -142,8 +142,39 @@ function counts(values: string[]) {
   return Object.fromEntries([...table].sort())
 }
 
+function judgeFormatInvalid(raw: { receipt: boolean, finish_reason: string | null, text: string }) {
+  if (!raw.receipt || raw.finish_reason !== 'stop') return false
+  try { parseReview(raw.text); return false } catch { return true }
+}
+
+export interface JudgeFormatRecord {
+  arm: Sample['arm']
+  calls: number
+  formatFailures: number
+  manual: boolean
+}
+
+export function summarizeJudgeFormat(records: readonly JudgeFormatRecord[]) {
+  const build = (list: readonly JudgeFormatRecord[]) => {
+    const calls = list.reduce((n, r) => n + r.calls, 0)
+    const formatFailures = list.reduce((n, r) => n + r.formatFailures, 0)
+    const segments = list.length
+    const retriedSegments = list.filter(r => r.calls > 1).length
+    const manualSegments = list.filter(r => r.manual).length
+    return {
+      calls, formatFailures, formatFailureRate: rate(formatFailures, calls),
+      segments, retriedSegments, manualSegments, manualRate: rate(manualSegments, segments),
+    }
+  }
+  return {
+    total: build(records),
+    P: build(records.filter(r => r.arm === 'P')),
+    B1: build(records.filter(r => r.arm === 'B1')),
+  }
+}
+
 // 固定台词没有模拟用户请求。生成台词和评审也要逐笔读回，避免只核对助手调用。
-function verifyAuxiliary(book: Ledger, sample: Sample, review: Review, manual: boolean) {
+function verifyAuxiliary(book: Ledger, sample: Sample, review: Review, manual: boolean): JudgeFormatRecord {
   const id = name(sample)
   for (const turn of sample.turns) {
     const raw = readRaw(book, id + '/actor/' + turn.n)
@@ -155,6 +186,12 @@ function verifyAuxiliary(book: Ledger, sample: Sample, review: Review, manual: b
   if (!judges.length || judges.length > 3 || manual && judges.length !== 3) throw new Error('raw_missing')
   if (!manual && JSON.stringify(parseReview(judges.at(-1)!.text)) !== JSON.stringify(review)) {
     throw new Error('review_changed')
+  }
+  return {
+    arm: sample.arm,
+    calls: judges.length,
+    formatFailures: judges.filter(judgeFormatInvalid).length,
+    manual,
   }
 }
 
@@ -172,6 +209,7 @@ export function exportResults(dir: string, book: Ledger, pilot: boolean, card?: 
   if (readRaw(book, 'probe').length !== 1) throw new Error('raw_missing')
   const pass = existsSync(join(dir, 'pilot.2.json')) ? 2 : 1
   const samples: Sample[] = [], rows: Measured[] = [], changes = []
+  const judgeRecords: JudgeFormatRecord[] = []
   const evidence: ReturnType<typeof rawAudit> = []
   for (const s of pilot ? pilotQueue(pass) : schedule) {
     const file = join(dir, name(s) + '.json')
@@ -181,7 +219,7 @@ export function exportResults(dir: string, book: Ledger, pilot: boolean, card?: 
     if (name(sample) !== name(s) || !review) throw new Error('incomplete')
     const key = pilot ? card!.key : answerKeys[s.card - 1]
     const routes = (pilot ? card!.story : stories[s.card - 1]).draft.routes
-    verifyAuxiliary(book, sample, review, !!state.manual || !state.review)
+    judgeRecords.push(verifyAuxiliary(book, sample, review, !!state.manual || !state.review))
     verifyLast(book, sample, routes)
     const auditRows = rawAudit(book, name(s), sample)
     evidence.push(...auditRows)
@@ -222,7 +260,8 @@ export function exportResults(dir: string, book: Ledger, pilot: boolean, card?: 
     const file = join(dir, 'pilot.' + x + '.json')
     return existsSync(file) ? [read(file)] : []
   })
-  save(join(dir, prefix + '跑分.json'), { ...stats, totals, statement, rows, rawReasons, oldB1, diagnostics, pilotHistory })
+  const judgeFormat = summarizeJudgeFormat(judgeRecords)
+  save(join(dir, prefix + '跑分.json'), { ...stats, totals, statement, rows, rawReasons, oldB1, diagnostics, judgeFormat, pilotHistory })
   save(join(dir, prefix + '交付复核.json'), { evidence, changes, disagreements: checks.all })
   const manual = join(dir, prefix + '人工复核.json')
   if (!existsSync(manual)) save(manual, checks.manual)
@@ -264,6 +303,13 @@ export function exportResults(dir: string, book: Ledger, pilot: boolean, card?: 
     '第八轮实验无效（交付失败）。原始输出未保留，无法归因当时 160 轮失败。以下仅将本次 B1 的原始调用按旧规则重放。', '',
     JSON.stringify(oldB1), '',
     '程序和语义评审有 ' + checks.all.length + ' 处分歧，抽取 ' + checks.manual.length + ' 处待人工复核。', '',
+    '评审格式失败率：总计 ' + judgeFormat.total.formatFailures + '/' + judgeFormat.total.calls +
+      '（' + format(judgeFormat.total.formatFailureRate) + '），P ' + judgeFormat.P.formatFailures + '/' +
+      judgeFormat.P.calls + '（' + format(judgeFormat.P.formatFailureRate) + '），B1 ' +
+      judgeFormat.B1.formatFailures + '/' + judgeFormat.B1.calls + '（' +
+      format(judgeFormat.B1.formatFailureRate) + '）；重试段数 ' + judgeFormat.total.retriedSegments + '/' +
+      judgeFormat.total.segments + '，三次全失败转离线补标 ' + judgeFormat.total.manualSegments + '/' +
+      judgeFormat.total.segments + ' 段（' + format(judgeFormat.total.manualRate) + '）。', '',
     '## 逐段记录', '',
     '| 剧本-遍次-组 | 无用/问 | 拒后再问 | 残留 | 更正后无交付 | 错引/引 | 判断 | 后悔 | 作废 | 部分 | 补答 | 模型问对/指定 | 含补问/指定 | 有票元 | 待核元 |',
     '|---|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|', ...detail, '',

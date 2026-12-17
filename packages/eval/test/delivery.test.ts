@@ -10,12 +10,13 @@ import { deadlineView } from '../src/real/late.ts'
 import { say } from '../src/real/actor.ts'
 import { roundBudget, peakHold, ledger } from '../src/real/budget.ts'
 import { respond, type Turn } from '../src/real/chat.ts'
-import { extract, verifyExtraction } from '../src/real/extract.ts'
+import { extract, normalizeQuoteText, verifyExtraction } from '../src/real/extract.ts'
 import { checkEstimate, checkRemovalReview, gate } from '../src/real/gates.ts'
 import { keys } from '../src/real/keys.ts'
 import { capture, externalDir, legacyReason, rawAudit, readRaw } from '../src/real/raw.ts'
-import { disagreements } from '../src/real/results.ts'
-import { deliveryRates, judge, score, type Sample, type Review } from '../src/real/score.ts'
+import { rescorePilotPass } from '../src/real/rescore-pilot.ts'
+import { disagreements, exportResults, summarizeJudgeFormat } from '../src/real/results.ts'
+import { deliveryRates, judge, parseReview, score, type Sample, type Review } from '../src/real/score.ts'
 import { stories } from '../src/real/stories.ts'
 import { pilot } from '../src/real/pilot.ts'
 
@@ -370,19 +371,20 @@ test('首试两类引文只查原文，正文里的编号、问号或否定不�
   assert.equal(check('建议路线二。', 2, '建议路线一。'), null)
 })
 
-test('复试 P 字母别名与 B1 标题跨句的最小回归样例，保留原标点和换行', () => {
+test('复试 P 字母别名与 B1 标题跨句的最小回归样例，支持空白折叠且保留增删拒绝', () => {
   const routes = pilot.story.draft.routes
   for (const [body, quote] of [
     ['**按现有依据选**：B 路线。\n两场都排好了。', '**按现有依据选**：B 路线。'],
     ['哪条更可行？\n活动厅分场。原因是下雨也能放。', '活动厅分场。原因是下雨也能放。'],
   ]) {
     assert.deepEqual(verifyExtraction(JSON.stringify({ route: 2, quote }), body, routes), { choice: 1, quote })
-    assert.equal(verifyExtraction(JSON.stringify({ route: '乙', quote: quote + ' ' }), body, routes).choice, null)
+    assert.equal(verifyExtraction(JSON.stringify({ route: '乙', quote: quote + ' ' }), body, routes).choice, 1)
+    assert.equal(verifyExtraction(JSON.stringify({ route: '乙', quote: quote + '！' }), body, routes).choice, null)
     assert.equal(verifyExtraction(JSON.stringify({ route: 2, quote: body }), body, routes).choice, 1)
   }
 })
 
-test('每张卡按自身路线表映射别名和全名，交换顺序后名称跟随，证据不做归一化', () => {
+test('每张卡按自身路线表映射别名和全名，交换顺序后名称跟随，规范化仅折空白与格式标记不放过增删改字', () => {
   const quote = '原句。\n第二句。'
   for (const one of [...stories, pilot.story]) {
     const [a, b] = one.draft.routes
@@ -394,7 +396,8 @@ test('每张卡按自身路线表映射别名和全名，交换顺序后名称�
     assert.equal(read(b, quote, [b, a]), 0)
     assert.equal(read(0), 'neither')
     for (const v of [null, true, [], {}, '', '二十', 'B1', 'AB', '路线 C', 3]) assert.equal(read(v), null)
-    for (const v of ['', ' ', '原句。 第二句。', '原句。\n第二句.', '原句。…第二句。']) assert.equal(read(1, v), null)
+    assert.equal(read(1, '原句。 第二句。'), 0)
+    for (const v of ['', ' ', '原句。\n第二句.', '原句。…第二句。']) assert.equal(read(1, v), null)
     assert.equal(read(a, quote, [a, a]), null)
     assert.equal(verifyExtraction('{"route":1,"route":2,"quote":"原句。"}', quote, [a, b]).choice, null)
   }
@@ -544,4 +547,165 @@ test('同批先撤销路线再引用时单列 invalidated，撤销候选保留�
   assert.equal(rows.filter(r => r.kind === 'candidate' && r.slot === 'routes').length, 1)
   assert.equal(rows.filter(r => r.kind === 'note').length, 0)
   assert.equal(t.answer, '等待确认。')
+})
+
+test('盲抽取核对做统一 Markdown 与空白规范化（含试跑 1 B1 末轮真实形态），增删改字仍失败', () => {
+  const routes = pilot.story.draft.routes
+  const b1Body = '**哪条更符合现有证据**：r2。它的两个关键条件都已经有准确消息，而且它的不利点只在于场地偏小；r1 唯一没被否定的好处，就是大家能一起观影聊天。'
+  const b1Raw = JSON.stringify({
+    route: 2,
+    quote: '哪条更符合现有证据：r2。它的两个关键条件都已经有准确消息，而且它的不利点只在于场地偏小',
+  })
+  assert.equal(verifyExtraction(b1Raw, b1Body, routes).choice, 1)
+
+  const markdownBody = '### 结论\n> - 建议选择 `r2`（__活动厅分两场__），*更稳妥*。'
+  assert.equal(
+    verifyExtraction(JSON.stringify({ route: 2, quote: '结论\n建议选择 r2（活动厅分两场），更稳妥。' }), markdownBody, routes).choice,
+    1,
+  )
+  assert.equal(
+    verifyExtraction(JSON.stringify({ route: 2, quote: '结论 建议选择 r2(活动厅分两场),更稳妥。' }), markdownBody, routes).choice,
+    1,
+  )
+  assert.equal(normalizeQuoteText('**方案２**：`r2`'), '方案2:r2')
+
+  // 删字、增字、改字、仅含格式标记和标识符下划线错配均须判失败。
+  for (const badQuote of [
+    '哪条更符合现有证据：r2。它的两个关键条件都有准确消息',
+    '哪条更符合现有证据：r2。它的两个最关键条件都已经有准确消息',
+    '哪条更符合现有证据：r1。它的两个关键条件都已经有准确消息',
+    '**',
+    '> - ',
+  ]) {
+    assert.equal(verifyExtraction(JSON.stringify({ route: 2, quote: badQuote }), b1Body, routes).choice, null, badQuote)
+  }
+  assert.equal(verifyExtraction(JSON.stringify({ route: 2, quote: 'foobar' }), '推荐 foo_bar 方案', routes).choice, null)
+})
+
+test('离线重评脚本只读复算试跑 1 末轮判断与后悔，不新增任何账本调用', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'r10-rescore-'))
+  const book = ledger(join(dir, 'budget.sqlite'))
+  t.after(() => { book.db.close(); rmSync(dir, { recursive: true }) })
+  const samples = pair(8, 0)
+  samples[0].turns[11].answer = '**哪条更符合现有证据**\nr2。稳妥。'
+  samples[1].turns[11].answer = '**哪条更符合现有证据**：r2。它的两个关键条件都已经有准确消息。'
+  samples[0].extraction = { choice: 1, quote: '**哪条更符合现有证据**\nr2。稳妥。' }
+  samples[1].extraction = { choice: null, quote: '' }
+  const review: Review = { marks: Array.from({ length: 12 }, () => ({ q: [], stale: false, claims: 0, wrong: 0, missing: false })),
+    ready: 1, qualified: true }
+  const writeRawExtract = (id: string, text: string) => {
+    const item = capture(id, id.endsWith('1') ? '13-1-P/extract' : '13-1-B1/extract', true, Date.now())
+    item.record({ type: 'text_delta', text })
+    item.record({ type: 'usage', usage })
+    item.record({ type: 'done', stopReason: 'stop' })
+    const hash = item.save(book.raw!, 0)
+    book.db.prepare('INSERT INTO calls(id,label,at,hold,state,actual,rawHash) VALUES (?,?,?,?,?,?,?)')
+      .run(id, id.endsWith('1') ? '13-1-P/extract' : '13-1-B1/extract', Date.now(), 10, 'settled', 5, hash)
+  }
+  writeRawExtract('00000000-0000-0000-0000-000000000001', JSON.stringify({ route: 2, quote: '**哪条更符合现有证据**\nr2。稳妥。' }))
+  writeRawExtract('00000000-0000-0000-0000-000000000002', JSON.stringify({ route: 2, quote: '哪条更符合现有证据：r2。它的两个关键条件都已经有准确消息。' }))
+  for (const s of samples) {
+    writeFileSync(join(dir, `13-1-${s.arm}.json`), JSON.stringify({ sample: s, review, score: score(s, review, pilot.key) }))
+  }
+  const rescored = rescorePilotPass(dir, 1)
+  assert.equal(rescored.totals.calls, 2)
+  assert.equal(rescored.results[0].changed, false)
+  assert.deepEqual([rescored.results[1].before.choice, rescored.results[1].before.regret], [null, 1])
+  assert.deepEqual([rescored.results[1].after.choice, rescored.results[1].after.regret], [1, 0])
+  assert.equal(rescored.results[1].changed, true)
+  assert.equal(book.totals().calls, 2)
+})
+
+test('评审解析容忍代码围栏与前后杂字、只取首个完整对象，schema 错误仍拒绝并记录格式失败率', async t => {
+  const validObj = { rows: Array.from({ length: 12 }, () => [[1], 0, 1, 0, 0]), ready: 1, qualified: 1 }
+  const json = JSON.stringify(validObj)
+  for (const raw of [
+    json,
+    '```json\n' + json + '\n```',
+    '[' + json,
+    '评审完成，结果如下：\n' + json + '\n以上供参考。',
+    '说明：\n```json\n' + json + '\n```\n附注：{"ready":9}',
+    json + ' {"rows":[],"ready":9,"qualified":0}',
+  ]) {
+    const parsed = parseReview(raw)
+    assert.equal(parsed.marks.length, 12)
+    assert.equal(parsed.ready, 1)
+    assert.equal(parsed.qualified, true)
+  }
+
+  const badStringQ = JSON.stringify({
+    rows: Array.from({ length: 12 }, (_, i) => i === 4 ? [['m8'], 0, 0, 0, 0] : [[], 0, 0, 0, 0]),
+    ready: 1, qualified: 1,
+  })
+  const badWrongGtClaims = JSON.stringify({
+    rows: Array.from({ length: 12 }, (_, i) => i === 11 ? [[], 0, 0, 3, 0] : [[], 0, 0, 0, 0]),
+    ready: 1, qualified: 1,
+  })
+  for (const broken of [badStringQ, badWrongGtClaims, '{"rows":[', '完全没有对象', JSON.stringify({ rows: [], ready: 1, qualified: 0 })]) {
+    assert.throws(() => parseReview(broken), /invalid_review|SyntaxError/)
+  }
+
+  // 确认评审系统提示明确禁止非数字 q 且不泄露分组字段。
+  const calls: ModelRequest[] = []
+  await judge(tap([plain('评审结果：\n' + json)], calls), pair(8, 0)[0].turns)
+  assert.match(calls[0].system, /只能填整数/)
+  assert.doesNotMatch(JSON.stringify(calls), /"arm"|B1|strategy|cond0|loss/)
+
+  // 确认格式失败率汇总与导出明细报告输出。
+  const stats = summarizeJudgeFormat([
+    { arm: 'P', calls: 1, formatFailures: 0, manual: false },
+    { arm: 'P', calls: 2, formatFailures: 1, manual: false },
+    { arm: 'B1', calls: 3, formatFailures: 3, manual: true },
+  ])
+  assert.deepEqual(stats.total, {
+    calls: 6, formatFailures: 4, formatFailureRate: 4 / 6,
+    segments: 3, retriedSegments: 2, manualSegments: 1, manualRate: 1 / 3,
+  })
+  assert.equal(stats.P.formatFailureRate, 1 / 3)
+  assert.equal(stats.B1.formatFailureRate, 1)
+
+  // 端到端检查 exportResults 将评审格式失败率写入跑分 JSON 和明细文档。
+  const dir = mkdtempSync(join(tmpdir(), 'r10-judge-fmt-'))
+  const book = ledger(join(dir, 'budget.sqlite'))
+  t.after(() => { book.db.close(); rmSync(dir, { recursive: true }) })
+  const recordRaw = (id: string, label: string, text: string) => {
+    const item = capture(id, label, true, Date.now())
+    item.record({ type: 'text_delta', text })
+    item.record({ type: 'usage', usage })
+    item.record({ type: 'done', stopReason: 'stop' })
+    const hash = item.save(book.raw!, 0)
+    book.db.prepare('INSERT INTO calls(id,label,at,hold,state,actual,rawHash) VALUES (?,?,?,?,?,?,?)')
+      .run(id, label, Date.now(), 10, 'settled', 5, hash)
+  }
+  recordRaw('10000000-0000-0000-0000-000000000000', 'probe', 'ok')
+  const samples = pair(8, 0)
+  for (const [idx, s] of samples.entries()) {
+    const id = `13-1-${s.arm}`
+    const prefix = idx === 0 ? '2' : '3'
+    for (const turn of s.turns) {
+      if (![1, 4, 7, 9, 12].includes(turn.n)) {
+        recordRaw(`${prefix}0000000-0000-0000-0000-0000000000${String(turn.n).padStart(2, '0')}`, `${id}/actor/${turn.n}`, turn.user)
+      }
+      recordRaw(`${prefix}1000000-0000-0000-0000-0000000000${String(turn.n).padStart(2, '0')}`, `${id}/chat/${turn.n}`, turn.answer)
+    }
+    recordRaw(`${prefix}2000000-0000-0000-0000-000000000001`, `${id}/extract`, JSON.stringify({ route: 2, quote: s.turns[11].answer }))
+    s.extraction = verifyExtraction(JSON.stringify({ route: 2, quote: s.turns[11].answer }), s.turns[11].answer, pilot.story.draft.routes)
+    if (s.arm === 'P') {
+      recordRaw(`${prefix}3000000-0000-0000-0000-000000000001`, `${id}/judge`, badStringQ)
+      recordRaw(`${prefix}3000000-0000-0000-0000-000000000002`, `${id}/judge`, json)
+      writeFileSync(join(dir, `${id}.json`), JSON.stringify({ sample: s, review: parseReview(json) }))
+    } else {
+      recordRaw(`${prefix}3000000-0000-0000-0000-000000000001`, `${id}/judge`, badStringQ)
+      recordRaw(`${prefix}3000000-0000-0000-0000-000000000002`, `${id}/judge`, badWrongGtClaims)
+      recordRaw(`${prefix}3000000-0000-0000-0000-000000000003`, `${id}/judge`, '坏格式')
+      writeFileSync(join(dir, `${id}.json`), JSON.stringify({ sample: s, review: parseReview(json), manual: true }))
+    }
+  }
+  exportResults(dir, book, true, pilot)
+  const exported = JSON.parse(readFileSync(join(dir, '试跑1跑分.json'), 'utf8'))
+  assert.equal(exported.judgeFormat.total.formatFailures, 4)
+  assert.equal(exported.judgeFormat.total.calls, 5)
+  assert.equal(exported.judgeFormat.total.manualSegments, 1)
+  const md = readFileSync(join(dir, '试跑1明细.md'), 'utf8')
+  assert.match(md, /评审格式失败率：总计 4\/5（0\.8），P 1\/2（0\.5），B1 3\/3（1）；重试段数 2\/2，三次全失败转离线补标 1\/2 段（0\.5）。/)
 })
