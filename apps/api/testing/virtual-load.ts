@@ -33,7 +33,13 @@ export async function replayRate() {
 export async function virtualLoad(level: number) {
   const { load } = plan
   const next = arrivals()
-  let now = 0, afterCancel = 0
+  let now = 0, blockedAfterGrant = 0
+  const cancelled = new Set<number>()
+  const sentAfterCancel:number[] = []
+  function dispatch(serial:number,finish:()=>void,duration:number) {
+    if (cancelled.has(serial)) sentAfterCancel.push(serial)
+    events.push({at:now+duration,run:finish})
+  }
   const records: Record[] = [], slots: SlotSample[] = []
   const fresh = () => new Admission({ now: () => now, sample: s => slots.push(s) })
   let gate = fresh()
@@ -51,6 +57,7 @@ export async function virtualLoad(level: number) {
       if (done) return
       done = true
       active.delete(end)
+      if (state==='cancelled' || state==='restart') cancelled.add(row.serial)
       records.push({ ...row, state, elapsedMs: now - start })
       control.abort()
       release?.()
@@ -62,10 +69,11 @@ export async function virtualLoad(level: number) {
       profile: row.kind === 'chat' ? { mode: 'chat', funding: 'team' } : { mode: 'task', tier: 'quick', funding: 'team' },
       runId: String(row.serial), step: 1, attempt: 1, signal: control.signal,
     }).then(fn => {
-      if (done) return fn()
+      // A slot can be granted synchronously just as the process is stopped.
+      // Model admission rechecks its signal before reaching the dispatch port.
+      if (control.signal.aborted) { blockedAfterGrant++; return fn() }
       release = fn
-      if (control.signal.aborted) afterCancel++
-      events.push({ at: now + row.duration, run: () => end('served') })
+      dispatch(row.serial,()=>end('served'),row.duration)
     }, () => end('denied'))
     if (row.kind === 'chat') events.push({ at: now + 8000, run: () => gate.sweep() })
   }
@@ -87,7 +95,7 @@ export async function virtualLoad(level: number) {
   }
   gate.close()
   assert.equal(active.size, 0)
-  return summarize(level, records, slots, afterCancel)
+  return {...summarize(level, records, slots, sentAfterCancel.length),blockedAfterGrant}
 }
 
 if (import.meta.main) console.log(JSON.stringify({
