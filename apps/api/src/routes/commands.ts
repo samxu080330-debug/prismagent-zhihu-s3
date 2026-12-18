@@ -2,14 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { sql } from 'kysely'
 import { costMicroCny, limitsFor, sameScope, sweepTasks, taskVersionPin, type RunProfile, type RunRecord, type Scope } from '@prism/agent-core'
 import { identifier } from '@prism/agent-core/run-store'
-import { DataError, mysqlRunStore, type Db } from '@prism/db'
+import { DataError, mysqlRunStore, type Db, type Session } from '@prism/db'
 import { denied } from '@prism/memory'
 import { eraseExternal, invalidateMemory, memoryBinding, memoryCommand, recallMemory, type MemoryCommand, type Selection } from '../adapters/memory.ts'
 import { listMaterials, materialCommand, type MaterialCommand } from '../adapters/materials.ts'
 import { boundaries, history } from './history.ts'
 import { basicLimits } from './limits.ts'
 import { runtime, inputFor, quote, taskView } from './runtime.ts'
-import { acknowledge, advanceGrant, authorize, grantVersion, internal, read, receipt, requestDigest, runFor, target, text, userId, writeMessage } from './store.ts'
+import { acknowledge, advanceGrant, authorize, grantVersion, internal, key, read, receipt, requestDigest, runFor, target, text, userId, writeMessage } from './store.ts'
 import { fail, features, type ApiOptions, type Command, type CommandContext, type Context, type Event } from './types.ts'
 
 const cancels = ['chat_cancel','task_cancel']
@@ -30,9 +30,11 @@ function validate(c:Command, flags:ReturnType<typeof features>) {
   if (cancels.includes(kind) || kind.startsWith('decision_')) return
   if (tasks.includes(kind)) {
     if (!flags.taskMode) fail(503,'disabled')
+    if (!c.expectedVersion) fail(400,'invalid')
     if (kind !== 'task_resume') taskConfig(c)
   } else if (memories.includes(kind)) {
     if (!flags.memory && kind !== 'memory_delete') fail(503,'disabled')
+    if (!c.expectedVersion) fail(400,'invalid')
   } else if (materials.includes(kind)) {
     if (!flags.retrieval && kind === 'material_add') fail(503,'disabled')
     if (kind === 'material_add') text(c.text,100_000)
@@ -54,17 +56,22 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
   const reserve = safety?.reserve ?? basic.reserve
   const engine = runtime(env,options,reserve)
   const active = new Map<string,{ctx:Context,controller:AbortController}>()
-  const inflight = new Map<string,{hash:string,promise:Promise<unknown>}>()
-  function abort(scope:Scope) {
+  const inflight = new Map<string,{hash:string,promise:Promise<unknown>,controller:AbortController}>()
+  let recovering:Promise<void>|undefined, closing = false
+  function refresh(scope:Scope,session:Session) {
+    emit({db,scope,session},{type:'refresh',reason:'security_abort'})
+  }
+  function abort(scope:Scope,session?:Session) {
     options.abort?.(scope)
+    if (session) refresh(scope,session)
     for (const {ctx,controller} of active.values()) if (sameScope(ctx.scope,scope)) controller.abort('security_abort')
   }
   function flush(ctx:Context,turn:string) {
-    return memoryBinding(db,ctx.session,ctx.scope,turn,invalidateMemory(db,ctx.session,abort)).flush()
+    return memoryBinding(db,ctx.session,ctx.scope,turn,invalidateMemory(db,ctx.session,s=>abort(s,ctx.session))).flush()
   }
   async function snapshot(ctx:Context) {
     const {session,scope} = ctx, flags = features(env)
-    return transaction(db).execute(async tx => {
+    const apply = async (tx:Db) => {
       await userId(tx,session,true)
       const local = {...ctx,db:tx}
       const matter = await read(local)
@@ -73,10 +80,12 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
       const memory = memoryBinding(tx,session,scope,matter.messages.at(-1)?.id ?? 'none')
       const {rights,consentVersion} = flags.memory ? await memory.context() : {rights:denied,consentVersion:0}
       const memories = []
-      for (const f of flags.memory ? await memory.review() : []) if (await memory.current(f)) {
+      for (const f of flags.memory ? await memory.manage() : []) if (await memory.current(f)) {
         const {owner:_,domain:__,purpose:___,...safe} = f
         memories.push(safe)
       }
+      const ids = new Set(memories.map(f=>f.id))
+      for (const f of memories) f.conflicts = f.conflicts.filter(id=>ids.has(id))
       const {rows} = await sql<{id:string}>`select run_id as id from agent_run where ${target(scope)}
         and team_id='team' and mode='task' order by active_since desc,run_id`.execute(tx)
       const tasks = []
@@ -88,7 +97,8 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
         extensions:await options.snapshot?.(local),boundaries:await boundaries(local,matter),features:flags,memories,rights,consentVersion,
         materials:flags.retrieval ? await listMaterials(tx,scope) : [],tasks,
         activeTask:tasks.find(t=>['running','paused','migration_required'].includes(t.status)) ?? null}
-    })
+    }
+    return ctx.db.isTransaction ? apply(ctx.db) : transaction(ctx.db).execute(apply)
   }
 
   async function cancel(ctx:CommandContext) {
@@ -111,13 +121,16 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
   async function manual(ctx:CommandContext) {
     const {command:c,scope,session} = ctx
     if (materials.includes(c.kind)) {
+      const opening = c.kind === 'material_add' && c.expectedVersion === 0
+      await transaction(db).execute(tx=>authorize(tx,ctx,opening))
       const result = await materialCommand(db,scope,c as unknown as MaterialCommand,async tx => {
-        await authorize(tx,ctx)
+        const prior = await authorize(tx,ctx,opening)
+        if (!prior) await tx.insertInto('matter').values({...key(scope),version:0}).execute()
         if (c.kind !== 'material_add' || !await grantVersion(tx,scope)) await advanceGrant({...ctx,db:tx})
         if (c.kind !== 'material_add') await eraseExternal(tx,scope,'source')
         await acknowledge(tx,ctx)
       })
-      if (c.kind !== 'material_add') abort(scope)
+      if (c.kind !== 'material_add') abort(scope,session)
       return result
     }
     const result = await transaction(db).execute(async tx => {
@@ -132,7 +145,13 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
       if (c.kind === 'edit') {
         await writeMessage(tx,ctx)
         await advanceGrant(local)
-        await eraseExternal(tx,scope)
+        // 未标 cites 的转述也可能依赖旧文。原文所在轮及之后已生成的答复一并失效。
+        await sql`update agent_run r join run_step p on r.run_id=p.run_id
+          join matter_message m using(owner_id,matter_id,topic)
+          set p.result=sha2(p.result,256) where r.owner_id=${scope.userId} and r.matter_id=${scope.matterId}
+            and r.topic=${scope.topicRevision} and r.team_id='team' and r.mode='chat' and r.status='done'
+            and r.expected_matter_version>=m.position and m.message_id=${c.messageId} and m.version=${c.sourceVersion}
+            and p.step_no=r.step_no-1 and p.logical_key not in ('chat-side','revoke-1') and p.winner is not null`.execute(tx)
       } else {
         if (c.action !== 'withdraw' && c.action !== 'relock') fail(400,'invalid')
         await mysqlRunStore(tx,session).revokeLedger({scope,requestId:internal('revoke',c.requestId),expectedMatterVersion:c.expectedVersion,
@@ -141,7 +160,14 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
       return {change:await acknowledge(tx,ctx)}
     })
     if (result.turn) await flush(ctx,result.turn)
-    else abort(scope)
+    else {
+      abort(scope,session)
+      if (c.kind === 'edit') {
+        const peers = await db.selectFrom('matter').select(['matter_id','topic']).where('owner_id','=',scope.userId)
+          .where('matter_id','!=',scope.matterId).execute()
+        for (const p of peers) refresh({...scope,matterId:p.matter_id,topicRevision:p.topic},session)
+      }
+    }
     return result.change
   }
   async function launch(ctx:CommandContext,controller:AbortController) {
@@ -203,6 +229,9 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
     try {
       const originals = permission ? await options.originals!({db,scope,session,permission,signal}) : undefined
       return await engine.execute({...ctx,run,requestId:c.requestId},chat?'chat':'task',{selected,ignoreMemory:c.ignoreMemory === true,originals})
+    } catch (err) {
+      await engine.closeOwned(ctx,run.runId,run.lease?.owner)
+      throw err
     } finally { active.delete(run.runId) }
   }
 
@@ -215,10 +244,18 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
     } else {
       const old = await receipt(ctx)
       if (old) {
+        if (c.kind === 'material_add') return {id:c.requestId,version:1}
+        if (materials.includes(c.kind)) return {id:c.id}
+        if (c.kind === 'chat_cancel') return {requestId:c.requestId,runId:old.runId,source:'cancelled'}
         if (old.runId && c.kind.startsWith('task_')) return engine.inspect(ctx,old.runId)
         if (old.runId && c.kind === 'chat') {
-          const {answers} = await history(ctx,await read(ctx),features(env))
-          return answers.find(a=>a.runId === old.runId) ?? {requestId:c.requestId,runId:old.runId,source:'stale'}
+          return transaction(db).execute(async tx=>{
+            await userId(tx,ctx.session,true)
+            const local = {...ctx,db:tx}, matter = await read(local)
+            if (matter.topic !== ctx.scope.topicRevision) throw new DataError('conflict')
+            const {answers} = await history(local,matter,features(env))
+            return answers.find(a=>a.runId === old.runId) ?? {requestId:c.requestId,runId:old.runId,source:'stale'}
+          })
         }
         return {requestId:c.requestId,version:old.version,replayed:true}
       }
@@ -243,12 +280,15 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
       return pending.promise
     }
     const promise = dispatch(input,controller).finally(()=>{inflight.delete(key)})
-    inflight.set(key,{hash,promise})
+    inflight.set(key,{hash,promise,controller})
     return promise
   }
-  async function sweep() {
+  const controlled = (e:unknown) => e instanceof Error &&
+    ['conflict','permission','not_found','unauthenticated','rate_limited','read_only'].includes(e.message)
+  async function sweep(background=false) {
     await safety?.sweep?.(db)
     const flags = features(env)
+    const ready:{ctx:Context,runId:string}[] = []
     const memory = flags.memory ? sql`or exists(select 1 from memory_outbox o where o.owner_id=m.owner_id)` : sql``
     const {rows} = await sql<{tokenHash:string,userId:string,matterId:string,topicRevision:number}>`
       select s.token_hash tokenHash,m.owner_id userId,m.matter_id matterId,m.topic topicRevision
@@ -264,22 +304,41 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
         const runs = mysqlRunStore(db,session)
         for (const {target,state} of await sweepTasks(runs,scope)) {
           if (state !== 'ready' || !features(env).taskMode || active.has(target.runId)) continue
-          const run = await runs.get(scope,target.runId)
-          if (options.ownsTask?.(run) || run.origin.kind !== 'user') continue
-          const controller = new AbortController()
-          active.set(run.runId,{ctx,controller})
-          try {
-            await engine.execute({...ctx,run,signal:controller.signal,publish:e=>emit(ctx,e),requestId:run.origin.requestId},'recover')
-          } finally { active.delete(run.runId) }
+          ready.push({ctx,runId:target.runId})
         }
-      } catch (e) {
-        if (!(e instanceof Error && ['conflict','permission','not_found','unauthenticated','rate_limited','read_only'].includes(e.message))) throw e
-      }
+      } catch (e) { if (!controlled(e)) throw e }
     }
     await options.sweep?.(db)
+    if (recovering || !ready.length) return recovering
+    // 启动先收回失效租约、补结账，再让可继续任务在后台顺序领取。等待模型时可读、可取消。
+    recovering = (async ()=>{
+      for (const {ctx,runId} of ready) {
+        const {scope,session} = ctx
+        if (closing || !features(env).taskMode || active.has(runId)) continue
+        try {
+          await safety?.check?.(db,scope)
+          const run = await mysqlRunStore(db,session).get(scope,runId)
+          if (run.status !== 'running' || options.ownsTask?.(run) || run.origin.kind !== 'user') continue
+          const origin = run.origin.requestId
+          const {rows} = await sql<{id:string}>`select request_id id from run_request where owner_id=${scope.userId}
+            and run_id=${runId} and left(request_id,8)<>'__prism_'`.execute(db)
+          const requestId = rows.find(r=>internal('create',r.id)===origin)?.id ?? rows[0]?.id ?? runId
+          if (closing || active.has(runId)) continue
+          const controller = new AbortController()
+          active.set(runId,{ctx,controller})
+          try { await engine.execute({...ctx,run,signal:controller.signal,publish:e=>emit(ctx,e),requestId},'recover') }
+          finally { active.delete(runId) }
+        } catch (e) { if (!controlled(e)) throw e }
+      }
+    })().finally(()=>{recovering=undefined})
+    if (background) void recovering.catch(()=>console.error('任务恢复中断，下次扫描重试'))
+    else await recovering
   }
-  return {snapshot,inspect:engine.inspect,submit,sweep,abort,close() {
+  return {snapshot,inspect:engine.inspect,submit,sweep,abort,newSession:safety?.allow ? undefined : basic.newSession,async close() {
+    closing = true
     options.abort?.()
+    for (const {controller} of inflight.values()) controller.abort('cancelled')
     for (const {controller} of active.values()) controller.abort('cancelled')
+    await recovering?.catch(()=>{})
   }}
 }

@@ -1,7 +1,7 @@
 import { sql } from 'kysely'
 import { createHash } from 'node:crypto'
 import { mysqlRunStore } from '@prism/db'
-import { opObjectKey } from '@prism/agent-core/run-store'
+import { digest, liveRevision, opObjectKey } from '@prism/agent-core/run-store'
 import type { ChatCommit, ChatReply, ContextRow, ResolvedSource } from '@prism/agent-core'
 import { currentEvidence, memoryBinding } from '../adapters/memory.ts'
 import { readMaterial } from '../adapters/materials.ts'
@@ -39,6 +39,17 @@ export async function history(ctx:Context, matter:Matter, flags:Features) {
       if (text && createHash('sha256').update(text).digest('hex') === e.hash) return {...e,quote:text.slice(e.start,e.end)}
       return
     }
+    if (!e.kind && e.objectKey) {
+      const {rows} = await sql<{revision:number,id?:string,version:number,start:number,end:number,quote:string}>`
+        select v.revision,x.message_id id,x.source_version version,x.start_offset as start,x.end_offset as end,x.quote
+        from ledger_revision v left join op_source x using(run_id,step_no,op_no)
+        where v.owner_id=${s.userId} and v.matter_id=${s.matterId} and v.topic=${s.topicRevision}
+          and v.object_key=${e.objectKey} order by v.revision desc`.execute(db)
+      const live = liveRevision(e.objectKey,rows.map(({revision,id,...src})=>({
+        revision,source:id ? {id,...src} : undefined,
+      })),messages)
+      if (!live || digest(live) !== digest(e)) return
+    }
     const m = messages.get(e.id)
     if (!e.kind && m && m.version === e.version && m.text.slice(e.start,e.end) === e.quote) return e
   }
@@ -57,6 +68,11 @@ export async function history(ctx:Context, matter:Matter, flags:Features) {
     }
     if (unavailable.has(runId)) continue
     const reply = {name:end.kind,args:end.payload} as ChatReply['reply']
+    if (reply.name === 'request_permission' && (
+      !flags.taskMode && reply.args.purpose === 'start_task' ||
+      !flags.retrieval && reply.args.purpose === 'search' ||
+      !flags.memory && reply.args.purpose === 'use_memory'
+    )) continue
     if (!flags.taskMode && reply.name === 'answer' && reply.args.next) {
       reply.args.next = reply.args.next.filter(n => n.command !== 'start_task')
     }
