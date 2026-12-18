@@ -274,7 +274,7 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
   function submit(ctx:Context,request:CommandContext['request'],command:Command) {
     const controller = new AbortController()
     const input:CommandContext = {...ctx,request,command,reserve,signal:controller.signal,publish:e=>emit(ctx,e)}
-    const key = ctx.scope.userId+'/'+command.requestId, hash = requestDigest(input)
+    const key = ctx.scope.userId+'/'+command.requestId, hash = ctx.scope.topicRevision+'/'+requestDigest(input)
     const pending = inflight.get(key)
     if (pending) {
       if (pending.hash !== hash) fail(409,'conflict')
@@ -289,7 +289,7 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
   async function sweep(background=false) {
     await safety?.sweep?.(db)
     const flags = features(env)
-    const ready:{ctx:Context,runId:string}[] = []
+    const ready:{ctx:Context,runId:string,expectedVersion:number}[] = []
     const memory = flags.memory ? sql`or exists(select 1 from memory_outbox o where o.owner_id=m.owner_id)` : sql``
     const {rows} = await sql<{tokenHash:string,userId:string,matterId:string,topicRevision:number}>`
       select s.token_hash tokenHash,m.owner_id userId,m.matter_id matterId,m.topic topicRevision
@@ -304,8 +304,8 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
         if (flags.memory) await flush(ctx,'sweep')
         const runs = mysqlRunStore(db,session)
         for (const {target,state} of await sweepTasks(runs,scope)) {
-          if (state !== 'ready' || !features(env).taskMode || active.has(target.runId)) continue
-          ready.push({ctx,runId:target.runId})
+          if (state !== 'ready' || !features(env).taskMode && !options.recoverTask || active.has(target.runId)) continue
+          ready.push({ctx,runId:target.runId,expectedVersion:target.expectedVersion})
         }
       } catch (e) { if (!controlled(e)) throw e }
     }
@@ -313,13 +313,15 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
     if (recovering || !ready.length) return recovering
     // 启动先收回失效租约、补结账，再让可继续任务在后台顺序领取。等待模型时可读、可取消。
     recovering = (async ()=>{
-      for (const {ctx,runId} of ready) {
+      for (const {ctx,runId,expectedVersion} of ready) {
         const {scope,session} = ctx
-        if (closing || !features(env).taskMode || active.has(runId)) continue
+        if (closing || active.has(runId)) continue
         try {
           await safety?.check?.(db,scope)
           const run = await mysqlRunStore(db,session).get(scope,runId)
-          if (run.status !== 'running' || options.ownsTask?.(run) || run.origin.kind !== 'user') continue
+          if (run.status !== 'running' || run.version!==expectedVersion || run.origin.kind !== 'user') continue
+          const extension = options.ownsTask?.(run)
+          if (extension ? !options.recoverTask : !features(env).taskMode) continue
           const origin = run.origin.requestId
           const {rows} = await sql<{id:string}>`select request_id id from run_request where owner_id=${scope.userId}
             and run_id=${runId} and left(request_id,8)<>'__prism_'`.execute(db)
@@ -327,8 +329,11 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
           if (closing || active.has(runId)) continue
           const controller = new AbortController()
           active.set(runId,{ctx,controller})
-          try { await engine.execute({...ctx,run,signal:controller.signal,publish:e=>emit(ctx,e),requestId},'recover') }
-          finally { active.delete(runId) }
+          try {
+            const worker = {...ctx,signal:controller.signal,publish:(e:Event)=>emit(ctx,e)}
+            if (extension) await options.recoverTask!({...worker,reserve},run)
+            else await engine.execute({...worker,run,requestId},'recover')
+          } finally { active.delete(runId) }
         } catch (e) { if (!controlled(e)) throw e }
       }
     })().finally(()=>{recovering=undefined})

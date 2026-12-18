@@ -9,9 +9,24 @@ import {
   type Source as GrantSource,
 } from '@prism/search-mcp'
 import { readMaterial } from '../adapters/materials.ts'
-import type { CommandContext, Options } from './types.ts'
+import type { TaskContext, Options } from './types.ts'
 
 const original = {start_index:0,max_length:1000}
+const ttl=60_000
+// 只发最短剩余时长，不要求浏览器与服务端校时。缺期限或到期的外站片段立即丢弃。
+export function temporarySources(sources:Source[],expiry:ReadonlyMap<string,number>,now=Date.now()) {
+  let remaining=Infinity
+  const safe=sources.map((x):Source=>{
+    if (x.provider==='personal' || x.status!=='original') return x
+    const ms=(expiry.get(x.id) ?? 0)-now
+    if (!Number.isSafeInteger(ms) || ms<=0 || ms>ttl)
+      return {id:x.id,provider:x.provider,version:x.version,runId:x.runId,status:'expired',reason:'网页授权已过期'}
+    remaining=Math.min(remaining,ms)
+    return x
+  })
+  return {sources:safe,...(Number.isFinite(remaining) && {sourceTtlMs:remaining})}
+}
+
 const sites = {'alpha.example':'alpha','beta.example':'beta'} as const
 function example(provider:'alpha'|'beta') {
   const text = provider==='alpha'?'申请时间以受理单位公布为准。':'申请时间可能随批次变化，提交前请再次核实。'
@@ -20,7 +35,7 @@ function example(provider:'alpha'|'beta') {
 }
 
 interface Input {
-  run:RunRecord, runs:RunStore, ctx:CommandContext, signal:AbortSignal, providers:Options['providers']
+  run:RunRecord, runs:RunStore, ctx:TaskContext, signal:AbortSignal, providers:Options['providers']
   current():Promise<void>
   approval:Research, keep:number
 }
@@ -30,7 +45,7 @@ export async function withResearch<T>(input:Input, execute:(read:Reading[],verif
   const {ctx,run,runs,approval,providers,signal,current,keep} = input
   const {runId} = run, {query} = approval
   const scope = {...run.scope,runId,teamId:'team',purpose:'decision',grantVersion:run.grantVersion+1}
-  const expiresAtMs = Date.now()+60_000
+  const expiresAtMs = Date.now()+ttl
   const local:PersonalMaterial[] = []
   await current()
   for (const {id,version} of approval.materials) {

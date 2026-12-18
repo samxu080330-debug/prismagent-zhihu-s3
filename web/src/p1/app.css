@@ -81,6 +81,7 @@ html:has(.p1-app), body:has(.p1-app) { overflow: hidden; scrollbar-gutter: auto 
 .p1-app .p1-chat .p1-input textarea { flex: 1; margin: 0; border: 0; resize: none; background: transparent; font-size: 18px }
 .p1-composer .p1-check { width: fit-content; padding-top: 8px; font-size: 14px }
 @media (max-width:760px) {
+  .p1-app :where(button:not(.prism-cite)) { min-height: 44px }
   .p1-app > header { padding: 10px 14px; font-size: 13px }
   .p1-app > header strong { font-size: 19px }
   .p1-app > header > div { gap: 8px }

@@ -22,7 +22,7 @@ export class ApiError extends Error {
   }
 }
 export async function request<T>(url: string, signal: AbortSignal, init: RequestInit = {}): Promise<T> {
-  if (!url.startsWith(base + '/')) throw new ApiError(400, 'invalid_path')
+  if (!/^\/api\/p1\/[\w-]+(?:\/[\w-]+)*(?:\?[^#]*)?$/.test(url)) throw new ApiError(400, 'invalid_path')
   const response = await fetch(url, { ...init, signal, credentials: 'same-origin', cache: 'no-store', redirect: 'error' })
     .catch(() => { throw new ApiError(0, 'network') })
   if (!response.ok) {
@@ -48,7 +48,8 @@ export function blank(matterId: string): Snapshot {
 /** 引用只有在来源仍有效、范围和逐字内容都一致时才可高亮。 */
 export function citedMessage(view: Snapshot, cite: Citation) {
   const { start, end, quote } = cite
-  if (cite.allowed !== true || cite.kind === 'source' || cite.kind === 'memory' && !cite.local || !Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end) return
+  if (cite.allowed !== true || cite.local === false || !(cite.kind === 'message' || cite.kind === 'memory' && cite.local)) return
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || start >= end || /[\uD800-\uDFFF]/u.test(quote)) return
   const message = view.messages.find(m => m.id === cite.messageId && m.version === cite.version)
   if (message && end <= message.text.length && message.text.slice(start, end) === quote) return message
 }
@@ -67,7 +68,7 @@ export function advance(previous: Progress | undefined, event: Progress): Progre
 
 /** 网络中断后，用户主动用同一编号重试不能悄悄换版本、内容或命令。 */
 export function commandBody(view: Snapshot, kind: string, requestId: string, fields: Record<string, unknown>, saved?: string) {
-  if (!identifier.test(requestId)) throw new ApiError(400, 'invalid_request_id')
+  if (!identifier.test(requestId) || requestId.startsWith('__prism_')) throw new ApiError(400, 'invalid_request_id')
   const prior = saved && JSON.parse(saved)
   const body = JSON.stringify({ ...fields, kind, requestId, topic: prior?.topic ?? view.topic,
     expectedVersion: prior?.expectedVersion ?? view.version })
@@ -84,11 +85,12 @@ export function transientAnswer(before: Snapshot, after: Snapshot, id: string, r
     before.matterId !== after.matterId || after.answers.some(answer => answer.requestId === id)) return
   if (before.version && (before.consentVersion !== after.consentVersion ||
     JSON.stringify(before.features) !== JSON.stringify(after.features))) return
-  if (!item.citations.every(c => {
-    if (!c.allowed) return false
+  if (!Array.isArray(item.citations) || !item.citations.every(c => {
+    if (c.allowed !== true) return false
     if (c.kind === 'message') return !!citedMessage(after, c)
-    if (c.kind === 'memory') return after.features.memory && after.memories.some(m =>
-      'memory:' + m.id === c.ref && m.sourceId === c.messageId && m.sourceVersion === c.version)
+    if (c.kind === 'memory') return after.features.memory && (c.local === false
+      ? before.rights.recommend && after.rights.recommend
+      : after.memories.some(m => 'memory:' + m.id === c.ref && m.sourceId === c.messageId && m.sourceVersion === c.version))
     return c.kind === 'source' && after.features.retrieval &&
       (c.local === false || after.materials.some(m => m.id === c.messageId && m.version === c.version))
   })) return

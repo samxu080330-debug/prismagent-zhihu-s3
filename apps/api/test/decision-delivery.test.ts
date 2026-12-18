@@ -3,7 +3,6 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { createModel, type ModelRequest } from '@prism/model'
 import { decisionOptions } from '../src/decision/index.ts'
-import { localModel } from '../src/adapters/local-model.ts'
 import { deliveryProbes, fixture, scenarios } from '../testing/decisions.ts'
 
 function answer(req:ModelRequest,text:string) {
@@ -34,7 +33,7 @@ test('H 默认关，通过 J3 交付挂点仅按本段引证核对；伪引不�
       return verify(input)
     },
     modelFor(ctx) {
-      if (ctx.lane!=='body') return localModel(ctx,{},'',1,false)
+      if (ctx.lane!=='body') return
       let reads=0
       const {claim,source}=probes.get(ctx.scope.matterId)!
       return createModel(async function* (req) {

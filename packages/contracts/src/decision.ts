@@ -102,4 +102,6 @@ export type DecisionCommand = {requestId:string,expectedVersion:number,topic:num
 export interface DecisionReceipt {
   requestId:string, kind:DecisionCommand['kind'], version:number, id?:string, number?:number
   runId?:string, status?:Job['status'], sources?:Source[]
+  // 仅当次外站原文回执。浏览器还应扣除该请求的往返耗时。
+  sourceTtlMs?:number
 }

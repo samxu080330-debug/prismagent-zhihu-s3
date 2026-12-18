@@ -13,8 +13,8 @@ import {
 } from '@prism/decision'
 import { readMaterial } from '../adapters/materials.ts'
 import { offlineModel } from './model.ts'
-import { withResearch } from './research.ts'
-import type { CommandContext, Options } from './types.ts'
+import { temporarySources, withResearch } from './research.ts'
+import type { TaskContext, Options } from './types.ts'
 
 const clock = {now:Date.now,sleep:(ms:number,signal:AbortSignal)=>delay(ms,undefined,{signal})}
 const price = {version:'local-1',period:'fake',miss:100,hit:2,output:400}
@@ -32,13 +32,14 @@ const pinOf = (run:RunRecord):TaskVersionPin|undefined=>{
   if (raw) return JSON.parse(raw.text)
 }
 export function ownsTask(run:RunRecord) {
-  return run.extension===true || pinOf(run)?.capabilityVersion===version
+  const pin=pinOf(run)
+  return run.extension===true || pin?.extension===true || pin?.capabilityVersion===version
 }
-function pin(roles:Role[],tier:Plan['tier'],approvedCostLimit:number):TaskVersionPin {
+function pin(roles:Role[],tier:Plan['tier'],approvedCostLimit:number,pause=false,targetId?:string):TaskVersionPin {
   const base:Omit<TaskVersionPin,'protocolHash'> = {v:2,extension:true,archiveFormat:1,promptVersion:'task-2',capabilityVersion:version,tier,approvedCostLimit,
     toolsDigest:expertProtocol,toolsVersion:1,modelId,effort:'high',pricingVersion:price.version,
     readTools:roles.includes('research')?['search','read_source']:[]} as const
-  return {...base,protocolHash:digest([base,roles,roles.map(r=>labels[r])])}
+  return {...base,protocolHash:digest([base,roles,roles.map(r=>labels[r]),pause,targetId])}
 }
 function rolesFor(purpose:Job['purpose'],withSearch:boolean):Role[] {
   if (purpose==='profile') return withSearch?['research','profile','review']:['profile','review']
@@ -78,6 +79,23 @@ export function preflight(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionReposit
   return approval
 }
 
+function compatible(run:RunRecord,job:NonNullable<DecisionRecord['job']>,roles:Role[]) {
+  const profile=run.budget.profile
+  if (profile.mode!=='task' || run.runId!==job.runId || run.step<1 || run.step>roles.length) return false
+  const expected=pin(roles,profile.tier,run.budget.money.limit,job.pause,job.targetId)
+  if (digest(pinOf(run) ?? null)!==digest(expected) || digest(run.plan)!==digest(roles.map(r=>labels[r]))) return false
+  try {
+    for (let step=1;step<run.step;step++) {
+      const prior=run.notes.filter(n=>n.callId==='task-step-'+step)
+      if (prior.length!==1) return false
+      const note=JSON.parse(prior[0].text)
+      if (note.v!==1 || note.step!==step || note.protocol!==expected.protocolHash ||
+        !Array.isArray(note.actions) || note.actions.length!==1 || note.actions[0]!==roles[step-1]) return false
+    }
+  } catch { return false }
+  return true
+}
+
 export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepository,s:DecisionRecord,c:Start):Promise<Work> {
   if (c.kind==='decision_resume') {
     const status = gate(scope,requireState(s.config),repo.latest)
@@ -85,11 +103,10 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
     const run=await repo.runs.get(scope,c.runId)
     const roles=rolesFor(job.purpose,run.plan.length===3)
     requireFeature(env,roles.includes('research'))
-    const profile=run.budget.profile
-    if (profile.mode!=='task' || job.purpose!=='profile' || job.runId!==c.runId || !s.board || !status.ready ||
+    if (!job.pause || job.purpose!=='profile' || s.board?.runId!==c.runId || !status.ready ||
       run.status!=='paused' || run.step!==roles.length || run.version!==c.runVersion ||
-      digest(pinOf(run) ?? null)!==digest(pin(roles,profile.tier,run.budget.money.limit)) ||
-      digest(run.plan)!==digest(roles.map(r=>labels[r]))) throw new Error('conflict')
+      run.pause?.runVersion!==run.version || run.pause.protocolHash!==pinOf(run)?.protocolHash ||
+      !compatible(run,job,roles)) throw new Error('conflict')
     job.requestId=c.requestId
     return {run:await repo.runs.resume(target(run),c.requestId,randomUUID(),lease),roles}
   }
@@ -99,18 +116,19 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
   }
   const roles = rolesFor(c.purpose,!!approval)
   const profile={mode:'task',tier:c.tier,funding:c.funding} as RunProfile
-  const created=await repo.runs.create({scope,profile,matterVersion:repo.version,grantVersion:repo.grantVersion,
-    origin:{kind:'user',requestId:c.requestId},plan:roles.map(r=>labels[r]),taskPin:pin(roles,c.tier,c.approvedCostLimit)})
-  const run = await repo.runs.claim(target(created),randomUUID(),lease)
   const targetId=c.purpose==='changes'?c.comparisonId:c.purpose==='experiment'?c.scenarioId:undefined
-  s.job={runId:run.runId,purpose:c.purpose,requestId:c.requestId,targetId,missing:[]}
+  const pause=c.purpose==='profile' && !!c.pauseBeforeReview
+  const created=await repo.runs.create({scope,profile,matterVersion:repo.version,grantVersion:repo.grantVersion,
+    origin:{kind:'user',requestId:c.requestId},plan:roles.map(r=>labels[r]),taskPin:pin(roles,c.tier,c.approvedCostLimit,pause,targetId)})
+  const run = await repo.runs.claim(target(created),randomUUID(),lease)
+  s.job={runId:run.runId,purpose:c.purpose,requestId:c.requestId,targetId,pause,missing:[]}
   if (c.purpose==='changes') {
     const comp=requireState(s.comparison)
     comp.authorized=true
     comp.runId=run.runId
     for (const d of comp.diffs) {delete d.suggestion;delete d.reason}
   }
-  return {run,roles,approval,pause:c.purpose==='profile' && c.pauseBeforeReview}
+  return {run,roles,approval,pause}
 }
 
 async function accepted(repo:DecisionRepository,run:RunRecord) {
@@ -177,11 +195,11 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
     for (const r of active.values()) if (!scope || sameScope(scope,r.scope)) r.controller.abort()
   }
   const stop=(id:string)=>active.get(id)?.controller.abort()
-  async function execute(ctx:CommandContext,work:Work,out:DecisionReceipt) {
+  async function execute(ctx:TaskContext,work:Work,out:DecisionReceipt) {
     const {scope,db,session}=ctx, {approval,roles}=work, {requestId}=out
     const controller=new AbortController(), signal=AbortSignal.any([ctx.signal,controller.signal])
     let run=work.run, sources:Source[]|undefined, blocked:unknown
-    const reserve:CommandContext['reserve']=async input=>{
+    const reserve:TaskContext['reserve']=async input=>{
       try { return await ctx.reserve(input) }
       catch (error) {
         const status=(error as {statusCode?:number})?.statusCode
@@ -190,12 +208,6 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       }
     }
     const expiry=new Map<string,number>()
-    function available() {
-      return sources?.map((x):Source=>{
-        if (x.provider==='personal' || x.status!=='original' || (expiry.get(x.id) ?? 0)>Date.now()) return x
-        return {id:x.id,provider:x.provider,version:x.version,runId:x.runId,status:'expired',reason:'网页授权已过期'}
-      })
-    }
     const {runId}=run
     const runs=mysqlRunStore(db,session)
     function check() {
@@ -236,6 +248,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       } finally { release() }
     }
     let failure=''
+    active.get(runId)?.controller.abort()
     active.set(runId,{controller,scope})
     try {
       while (run.status==='running') {
@@ -254,7 +267,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
               })
             break
           }
-          case 'profile': await delegate(profile(requireState(s.config),runId,requireState(claim),available() ?? [])); break
+          case 'profile': await delegate(profile(requireState(s.config),runId,requireState(claim),temporarySources(sources ?? [],expiry).sources)); break
           case 'review': await delegate(review(requireState(s.config),requireState(s.board))); break
           case 'experiment': await delegate(experiment(requireState(s.scenarios.find(x=>x.id===s.job?.targetId)))); break
           case 'changes': await delegate(changes(requireState(s.comparison).diffs)); break
@@ -262,9 +275,12 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
         }
       }
     } catch (e) { failure=e instanceof Error?e.message:'failed' }
-    finally { active.delete(runId) }
+    finally { if (active.get(runId)?.controller===controller) active.delete(runId) }
     const {receipt,empty}=await withDecision(db,session,scope,options,async repo=>{
       const current=await repo.runs.get(scope,runId)
+      if (current.status==='running' && current.version!==run.version) {
+        return {receipt:{...out,status:'stale' as const},empty:false}
+      }
       const s=repo.state
       const attached=s?.job?.runId===runId && current.matterVersion===repo.version && current.grantVersion===repo.grantVersion
       let final=current
@@ -279,12 +295,54 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       const status=final.status==='cancelled'?'cancelled':attached?jobView(final,s.job!).status:'stale'
       const receipt:DecisionReceipt={...out,status}
       await repo.resolve(receipt)
-      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') receipt.sources=available()
+      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') Object.assign(receipt,temporarySources(sources,expiry))
       return {receipt,empty:!final.budget.calls && !final.budget.actions}
     })
-    ctx.publish({type:'decision_result',runId,requestId,status:receipt.status})
+    if (receipt.status!=='stale') ctx.publish({type:'decision_result',runId,requestId,status:receipt.status})
     if (empty && blocked) throw blocked
     return receipt
   }
-  return {execute,stop,abort}
+  // 仅接手仍获准且能证明尚未派发的下一步。审批词和网页原文不留档，不能猜测后重发。
+  async function recover(ctx:TaskContext,before:RunRecord) {
+    const {db,session,scope}=ctx, {runId}=before
+    const picked=await withDecision(db,session,scope,options,async repo=>{
+      const runs=await repo.read(async tx=>mysqlRunStore(tx,session))
+      // 扫描后可能刚续租。与认领共用本人和事项锁，不能拿旧扫描结果关闭新租约。
+      const due=(await runs.recoverable(scope)).find(t=>t.runId===runId && t.expectedVersion===before.version)
+      if (!due) return
+      const run=await repo.runs.get(scope,runId)
+      if (run.status!=='running' || run.version!==due.expectedVersion || !ownsTask(run)) return
+      const pending=(await runs.unsettled(scope)).filter(a=>a.runId===runId)
+      const s=repo.state, job=s?.job
+      const roles=job?rolesFor(job.purpose,run.plan.length===3):[]
+      const role=roles[run.step-1]
+      let writable=true
+      try { await repo.writable() }
+      catch (error) {
+        if (!(error instanceof Error && ['read_only','permission'].includes(error.message))) throw error
+        writable=false
+      }
+      const permitted=writable && job && compatible(run,job,roles) && enabled(env) && env.FEATURE_TASK_MODE==='true' &&
+        (!roles.includes('research') || env.FEATURE_RETRIEVAL_CHAT==='true') &&
+        run.matterVersion===repo.version && run.grantVersion===repo.grantVersion &&
+        !run.budget.frozen && !pending.length && !run.latest && !run.budget.money.pending && !run.budget.money.reserved &&
+        (role==='profile' && roles.length===2 && gate(scope,s.config,repo.latest).ready ||
+         role==='review' && s.board?.runId===runId && gate(scope,s.config,repo.latest).ready ||
+         role==='experiment' && s.scenarios.some(x=>x.id===job.targetId && !x.readOnly) ||
+         role==='changes' && s.comparison?.runId===runId && s.comparison.authorized && s.comparison.id===job.targetId)
+      if (!permitted || run.origin.kind!=='user') {
+        await runs.expire(due,'blocked_version')
+        for (const {state,step,attempt} of pending) if (state==='started') {
+          await runs.finishAttempt({kind:'charge_only',reason:'reconcile',receipt:null,runId,step,attempt})
+        }
+        return
+      }
+      const claimed=await repo.runs.claim(due,randomUUID(),lease)
+      const out:DecisionReceipt={requestId:job.requestId,version:repo.version,runId,
+        kind:job.requestId===run.origin.requestId?'decision_run':'decision_resume'}
+      return {out,work:{run:claimed,roles,pause:job.pause}}
+    })
+    if (picked) await execute(ctx,picked.work,picked.out)
+  }
+  return {execute,stop,abort,recover}
 }

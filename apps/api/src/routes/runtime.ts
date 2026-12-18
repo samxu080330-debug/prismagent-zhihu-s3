@@ -24,6 +24,9 @@ const clock = {now:Date.now,sleep:(ms:number,signal:AbortSignal) => delay(ms,und
 export function taskView(run:RunRecord,result?:TaskOutcome) {
   const {profile,money} = run.budget
   if (profile.mode !== 'task') throw new DataError('not_found')
+  // 终态提交到发布之间可能已换题或撤权。存储脱敏后的空计划优先于先前生成的正文。
+  if (!run.plan.length || result?.status === 'paused' && run.status !== 'paused')
+    result = {status:'stale',steps:0,plan:[]}
   const pause = result?.pause
   return {runId:run.runId,runVersion:run.version,tier:profile.tier,funding:profile.funding,budget:money,
     plan:run.plan,steps:run.step-1,status:run.status === 'failed' ? 'partial' : run.status,...result,
@@ -108,7 +111,9 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
     if (!current || matter.version !== run.matterVersion || matter.topic !== scope.topicRevision) throw new DataError('conflict')
     const {dialogue} = await history(ctx,matter,flags)
     const input = inputFor(current.id)
-    const publish = (event:Event) => ctx.publish({...event,runId,requestId})
+    const publish = (event:Event) => {
+      if (!signal.aborted || event.type === 'reset') ctx.publish({...event,runId,requestId})
+    }
     const live = new Map<string,()=>void>()
     const version = await grantVersion(db,scope)
     let matterVersion = matter.version

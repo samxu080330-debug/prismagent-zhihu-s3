@@ -19,6 +19,8 @@ export type Answer = {
 export type Rights = { excerpt: boolean; retain: boolean; recommend: boolean; cite: boolean; crossDomain: false }
 export type Memory = {
   id: string; revision: number; scope: { matterId: string; topic: number }; sourceId: string; sourceVersion: number
+  subject: string; slot: string; unit: string; polarity: 'positive' | 'negative'
+  validFrom: number | null; validTo: number | null
   exactSpan: Span; shared: boolean; endUncertain: boolean; conflicts?: string[]
 }
 type Question = { question: string; why: string; options: { text: string; exclusive: boolean }[]; multi: boolean }
@@ -35,6 +37,7 @@ export type Snapshot = {
   matterId: string; version: number; topic: number; messages: Message[]; answers: Answer[]
   features: { memory: boolean; retrieval: boolean; taskMode: boolean }
   memories: Memory[]; rights: Rights; consentVersion: number; materials: { id: string; version: number }[]
+  revokedMaterials?: { id: string; version: number }[]
   boundaries: { targetObjectKey: string; targetRevision: number; action: string; quote: string }[]
   activeTask: Task | null; tasks: Task[]; extensions?: Record<string, unknown>
 }

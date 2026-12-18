@@ -5,6 +5,7 @@ export type Mode = 'normal' | 'readonly'
 export type Progress = { type: string; requestId: string; [key: string]: unknown }
 export type DecisionProps = {
   snapshot: Snapshot
+  persisted: boolean
   mode: Mode
   isolated: boolean
   deleted: (status?: 'sealed' | 'deleted') => void

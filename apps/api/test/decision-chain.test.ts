@@ -41,6 +41,7 @@ for (const x of scenarios) {
     const request={...run,requestId:randomUUID(),research}
     const first=await m.send(request)
     assert.equal(first.status,'paused')
+    assert.ok(first.sourceTtlMs && first.sourceTtlMs>0 && first.sourceTtlMs<=60000)
     assert.deepEqual(calls,['research','profile'])
     assert.deepEqual([peak,active],[2,0])
     assert.equal(outbound.length,3)
@@ -70,7 +71,9 @@ for (const x of scenarios) {
     assert.ok(rows.length>=7)
     for (const text of [x.web[0],first.sources![0].quote!,x.material,first.sources![2].quote!]) assert.ok(!JSON.stringify(rows).includes(text))
     await f.restart()
-    assert.equal((await m.send(request)).sources,undefined)
+    const replay=await m.send(request)
+    assert.equal(replay.sources,undefined)
+    assert.equal(replay.sourceTtlMs,undefined)
     const resume={kind:'decision_resume',approved:true,runId:first.runId,runVersion:paused.task!.runVersion}
     assert.equal((await m.send(resume)).status,'partial')
     assert.equal((await m.post(resume)).status,409)

@@ -31,8 +31,8 @@ export async function privacy(
     await tx.selectFrom('principal').select('owner_id').where('owner_id','=',owner).forUpdate().executeTakeFirstOrThrow()
     await life.readable(tx,owner,matter)
     const where = sql`owner_id=${owner} and matter_id=${matter}`
-    const { rows: [item] } = await sql<{version:number,topic:number,active_at:number}>`
-      select version,topic,active_at from matter join isolation_activity using(owner_id,matter_id)
+    const { rows: [item] } = await sql<{version:number,topic:number,active_at:number,scope_revision:number}>`
+      select version,topic,active_at,scope_revision from matter join isolation_activity using(owner_id,matter_id)
       where ${where}`.execute(tx)
     if (!item) throw new DataError('not_found')
     const { rows: [counts] } = await sql<Record<string,number>>`select
@@ -45,7 +45,7 @@ export async function privacy(
       (select count(*) from decision_reference where owner_id=${owner}
         and (source_matter_id=${matter} or matter_id=${matter})) as ${sql.id('references')}`.execute(tx)
     const result = {
-      version: item.version, expiresAt: item.active_at + retention.matterDays * 86_400_000,
+      version: item.version, scopeRevision:item.scope_revision, expiresAt: item.active_at + retention.matterDays * 86_400_000,
       retention, counts, readonly: !life.gate.writable(owner),
     }
     if (!download) return result
@@ -56,8 +56,11 @@ export async function privacy(
       join retrieval_source d using(scope_id,source_id,source_version)
       where s.owner_id=${owner} and s.matter_id=${matter} and h.revoked_at is null and h.deleted_at is null
         and d.valid_from<=${Date.now()} and (d.valid_to is null or d.valid_to>${Date.now()})`.execute(tx)
-    const { rows: candidates } = await sql`select topic,candidate_id id,version,status,claim,quote,message_id,source_version
-      from candidate where ${where}`.execute(tx)
+    const { rows: candidates } = await sql`select c.topic,c.candidate_id id,c.version,c.status,c.claim,c.quote,
+      c.message_id,c.source_version from candidate c join ledger_entry e using(owner_id,matter_id,topic,candidate_id)
+      where c.owner_id=${owner} and c.matter_id=${matter} and c.topic=${item.topic} and c.status='accepted'
+        and c.source_version=(select max(m.version) from matter_message m
+          where m.owner_id=c.owner_id and m.matter_id=c.matter_id and m.topic=c.topic and m.message_id=c.message_id)`.execute(tx)
     const { rows: ledger } = await sql`select topic,object_key,revision,part,matter_version from ledger_revision
       where ${where}`.execute(tx)
     // Use precisely the live view for all derived content. Raw checkpoints

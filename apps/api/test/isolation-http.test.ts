@@ -99,7 +99,8 @@ test('privacy HTTP checks the owner and version, deletes while streaming and nev
   assert.equal((await http(host,audit,other)).status,403)
   assert.equal((await http(host,audit,owner)).body.reviews.length,1)
   assert.equal((await http(host,root+'/export',other)).status,404)
-  const del = {requestId:randomUUID(),expectedVersion:2,confirm:true}
+  const del = {requestId:randomUUID(),expectedVersion:2,expectedScopeRevision:detail.body.scopeRevision,confirm:true}
+  assert.equal((await post({...del,expectedVersion:1},'/delete')).status,409)
   assert.equal((await post(del,'/delete')).status,409)
   assert.equal((await post({...del,expectedVersion:1,extra:true},'/delete')).status,400)
   assert.equal((await post('{"requestId":"a","requestId":"b","expectedVersion":1,"confirm":true}','/delete')).status,400)
@@ -119,6 +120,7 @@ test('privacy HTTP checks the owner and version, deletes while streaming and nev
   const running = post(command('chat',1,{text:second}))
   await Promise.race([pending.promise,running.then(()=>assert.fail('no model start'))])
   try {
+    del.expectedScopeRevision=(await get('/privacy')).body.scopeRevision
     assert.equal((await post(del,'/delete')).status,204)
     deleted = true
     await ended
@@ -153,7 +155,9 @@ test('an atomic read-only switch preserves a paused task, a committed edit and a
   const old = pathFor(randomUUID())
   const deleted = await http(host,old+'/commands',{...owner,body:command('chat',0,{text:first})})
   assert.equal(deleted.status,200)
-  assert.equal((await http(host,old+'/delete',{...owner,body:{requestId:randomUUID(),expectedVersion:1,confirm:true}})).status,204)
+  const revision=(await http(host,old+'/privacy',owner)).body.scopeRevision
+  assert.equal((await http(host,old+'/delete',{...owner,body:{requestId:randomUUID(),expectedVersion:1,
+    expectedScopeRevision:revision,confirm:true}})).status,204)
   const before = calls
   control({enabled:false})
   const visitor = await http(host,base+'/access')
@@ -193,6 +197,7 @@ test('another matter cannot export a revoked history copy or recover it after so
   assert.ok(!JSON.stringify(visible).includes(label))
   assert.equal((await http(host,source.path+'/delete',{...owner,body:{
     requestId:randomUUID(),expectedVersion:source.version(),confirm:true,
+    expectedScopeRevision:(await http(host,source.path+'/privacy',owner)).body.scopeRevision,
   }})).status,204)
   assert.ok(!JSON.stringify(await get()).includes(label))
   assert.ok(!JSON.stringify(await file()).includes(label))
@@ -277,4 +282,57 @@ test('hot close settles an actual in-flight task receipt without projecting the 
   assert.equal(rows.length,1)
   assert.equal(rows[0].paid,49)
   assert.ok(!JSON.stringify((await get('/export')).body).includes('迟到的结果'))
+})
+
+test('duplicate and cancellation can pass an occupied visitor slot, then task starts share one persistent hourly cap',async t=>{
+  const entered=latch(), release=latch()
+  let calls=0
+  const {post,send,server,env,flags,host,owner,root,get}=await fixture(t,{
+    async beforeModel({lane}) {
+      if (lane==='body') { entered.resolve(); await release.promise }
+    },
+    modelFor({lane}) {
+      if (lane==='body') return {
+        async *generate() { calls++; throw new Error('unexpected_dispatch') },
+        discardReasoning(){},
+      }
+    },
+  })
+  const first=command('chat',0,{text:plan.erase.messages[0]})
+  const running=post(first)
+  await Promise.race([entered.promise,running.then(()=>assert.fail('missing body dispatch'))])
+  const duplicate=post(first)
+  try {
+    const denied=await post(command('chat',1,{text:'并发请求'}))
+    assert.equal(denied.status,429)
+    assert.ok(Number(denied.headers['retry-after'])>=1)
+    const stopped=await send(command('chat_cancel',1,{targetRequestId:first.requestId}))
+    assert.equal(stopped.source,'cancelled')
+  } finally { release.resolve() }
+  assert.deepEqual((await running).body,(await duplicate).body)
+  assert.equal(calls,0)
+  const init=command('decision_init',0,{text:scenes[0].text,config:scenes[0].config})
+  const second=pathFor(randomUUID())
+  const sendAt=(host:string,body:unknown)=>http(host,second+'/commands',{...owner,body})
+  assert.equal((await sendAt(host,init)).status,200)
+  const job=task()
+  const start=await send(job)
+  assert.equal(start.status,'paused')
+  const decision=command('decision_run',1,{purpose:'profile',tier:'quick',funding:'team',approvedCostLimit:300_000})
+  const result=await sendAt(host,decision)
+  assert.equal(result.status,200)
+  const denied=await sendAt(host,task())
+  assert.equal(denied.status,429)
+  assert.ok(Number(denied.headers['retry-after'])>3500)
+  assert.equal((await sendAt(host,decision)).status,200)
+  assert.equal((await get()).body.activeTask.runId,start.runId)
+  assert.equal((await send(command('task_cancel',1,{runId:start.runId}))).status,'cancelled')
+  await send(command('edit',1,{messageId:first.requestId,sourceVersion:1,text:'仍然可以手动修订'}))
+  await server.close()
+  const restarted=await startApi({...env,...flags},0)
+  try {
+    assert.equal((await sendAt(restarted.origin,task())).status,429)
+    assert.equal((await sendAt(restarted.origin,decision)).status,200)
+    assert.equal((await http(restarted.origin,root,owner)).body.messages[0].text,'仍然可以手动修订')
+  } finally { await restarted.close() }
 })

@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto'
 import { sql } from 'kysely'
-import { attachIsolation, checkGate, DataError, dependencyKey, type Db } from '@prism/db'
+import { bumpScope, touch, attachIsolation, checkGate, DataError, dependencyKey, type Db } from '@prism/db'
 import { cleanOrphans, evaluation, forgetDerived, purge, seal, verifyDeletion, type Matter } from './purge.ts'
 import { hash } from './access.ts'
+import { items } from './items.ts'
 import { openJournal, targetKey, type Marker } from './journal.ts'
 
 const day = 86_400_000
@@ -17,8 +18,8 @@ export type LifecycleOptions = {
   afterIntent?: () => void
   afterSeal?: () => void
 }
-type DeleteCommand = { requestId: string, expectedVersion: number, confirm: true }
-const fingerprint = (c: DeleteCommand) => hash(JSON.stringify([c.requestId,c.expectedVersion,c.confirm]))
+type DeleteCommand = { requestId: string, expectedVersion: number, expectedScopeRevision:number, confirm: true }
+const fingerprint = (c: DeleteCommand) => hash(JSON.stringify([c.requestId,c.expectedVersion,c.confirm,c.expectedScopeRevision]))
 const date = (n: number) => new Date(n + 8 * 3600_000).toISOString().slice(0,10)
 
 async function lock(tx: Db, key: Matter) {
@@ -31,13 +32,14 @@ async function lock(tx: Db, key: Matter) {
 export async function lifecycle(db: Db, database: string, dir: string, options: LifecycleOptions) {
   const now = options.now ?? Date.now
   const journal = await openJournal(db,dir)
+  const parts = items(journal,now)
   // Independent intents under one visitor may fail at different commits.
   // Do not release the cross-matter guard until all links are invalidated.
   const blocked = new Map<string, string>()
   const ownerBlocked = (owner: string) => [...blocked.values()].includes(owner)
   const gate = {
     sealed: (owner: string, matter: string) => ownerBlocked(owner) || !!journal.get(targetKey(owner,matter)),
-    writable: options.writable,
+    writable: options.writable, remember:parts.remember,
   }
   const context = attachIsolation(db,gate)
   const transaction = <T>(fn: (tx: Db) => Promise<T>) =>
@@ -45,6 +47,7 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
 
   async function readable(tx: Db, owner: string, matter: string) {
     checkGate(gate,owner,matter,false)
+    await parts.confirm(tx,owner)
     const { rows: [row] } = await sql<{active_at: number}>`select active_at from isolation_activity
       where owner_id=${owner} and matter_id=${matter}`.execute(tx)
     if (row && row.active_at <= now() - day * retention.matterDays) throw new DataError('not_found')
@@ -84,7 +87,12 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
           return
         }
         if (!row) throw new DataError('not_found')
-        if (command && row.version !== command.expectedVersion) throw new DataError('conflict')
+        if (command) {
+          const {rows:[activity]}=await sql<{scope_revision:number}>`select scope_revision from isolation_activity
+            where owner_id=${owner} and matter_id=${matter} for update`.execute(tx)
+          if (row.version!==command.expectedVersion || !activity || activity.scope_revision!==command.expectedScopeRevision)
+            throw new DataError('conflict')
+        }
         if (expiredBefore !== undefined) {
           const { rows } = await sql`select 1 from isolation_activity where owner_id=${owner} and
             matter_id=${matter} and active_at<=${expiredBefore} for update`.execute(tx)
@@ -120,13 +128,24 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
   // The journal is authoritative even if an older snapshot lacks the
   // tombstone row entirely. No request is served until this recovery succeeds.
   async function recover() {
+    const entries=[...journal.values()]
     await cleanOrphans(db,database)
     const {rows: tombstones} = await sql<{target:string, reviewed_at:number|null}>`
       select target,reviewed_at from isolation_tombstone`.execute(db)
     const done = new Set(tombstones.filter(t => t.reviewed_at !== null).map(t => t.target))
     const {rows} = await sql<Matter>`select owner_id owner, matter_id matter from matter`.execute(db)
     const live = new Map(rows.map(k => [targetKey(k.owner,k.matter),k]))
-    for (const entry of journal.values()) {
+    for (const entry of entries) {
+      if (entry.part) {
+        if (done.has(entry.target)) continue
+        const item=live.get(entry.part.parent)
+        await transaction(async tx=>{
+          const found=item && await lock(tx,item)
+          await parts.replay(tx,found ? item:undefined,entry)
+        })
+        if (item) options.invalidate(item.owner,item.matter,[],[])
+        continue
+      }
       const { target, requestHash, createdAt } = entry
       const key = live.get(target)
       if (done.has(target) && !key) continue
@@ -149,11 +168,14 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
     await transaction(async tx => {
       if (!await lock(tx,key)) throw new DataError('not_found')
       await writable(tx,key.owner,key.matter)
-      await sql`insert into ${evaluation(database)}
+      const result=await sql`insert into ${evaluation(database)}
         select ${hash(randomUUID())},${targetKey(key.owner,key.matter)},${now()},
           case status when 'done' then 'answered' when 'cancelled' then 'cancelled' else 'incomplete' end, calls
         from agent_run where owner_id=${key.owner} and matter_id=${key.matter}
         order by expected_matter_version desc, run_id desc limit 1`.execute(tx)
+      if (!result.numAffectedRows) throw new DataError('not_found')
+      await touch(tx,key.owner,key.matter)
+      checkGate(gate,key.owner,key.matter,true)
     })
   }
 
@@ -175,6 +197,7 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
       const affected = await forgetDerived(tx,row.owner,[id])
       await sql`update agent_grant set version=version+1
         where owner_id=${row.owner} and matter_id=${row.matter}`.execute(tx)
+      await bumpScope(tx,row.owner,row.matter)
       options.invalidate(row.owner,row.matter,affected,[])
     })
   }
@@ -206,5 +229,5 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
   }
 
   await sweep()
-  return { context, gate, erase, readable, writable, recordReview, sweep }
+  return { context, gate, pending:parts.pending, erase, readable, writable, recordReview, sweep }
 }
