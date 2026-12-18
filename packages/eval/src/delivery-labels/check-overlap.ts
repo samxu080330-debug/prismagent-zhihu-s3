@@ -1,3 +1,6 @@
+import { stories } from '../real/stories.ts'
+import { pilot } from '../real/pilot.ts'
+import { keys } from '../real/keys.ts'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -56,29 +59,19 @@ export function normalizeText(s: string): string {
   return s.replace(/[\s\p{P}\p{S}]/gu, '')
 }
 
+// 递归读取已拼接完的字符串，避免遗漏跨字面量的连续八字。
 function extractStringsFromFile(absPath: string): string[] {
-  const src = readFileSync(absPath, 'utf8')
-  if (absPath.endsWith('.json')) {
-    const out: string[] = []
-    const walk = (v: unknown) => {
-      if (typeof v === 'string') out.push(v)
-      else if (Array.isArray(v)) v.forEach(walk)
-      else if (v && typeof v === 'object') Object.values(v).forEach(walk)
-    }
-    walk(JSON.parse(src))
-    return out
+  const values: unknown = absPath.endsWith('/stories.ts') ? stories : absPath.endsWith('/pilot.ts') ? pilot :
+    absPath.endsWith('/keys.ts') ? keys : JSON.parse(readFileSync(absPath,'utf8'))
+  function strings(v: unknown): string[] {
+    return typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : []
   }
-  const out: string[] = []
-  for (const m of src.matchAll(/'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"/g)) {
-    const val = m[1] ?? m[2]
-    if (val) out.push(val)
-  }
-  return out
+  return strings(values)
 }
 
 function itemTexts(item: DeliveryLabelItem): string[] {
   return [
-    ...item.originals,
+    item.domain, item.hard_case, ...item.originals,
     ...(item.target ? [item.target] : []),
     item.sentence,
     item.reason,
@@ -91,8 +84,21 @@ export function checkOverlap(rootDir: string, minLen = 8) {
   const fixturesDir = join(rootDir, 'packages/eval/fixtures/delivery-labels')
   const refs = REFERENCE_FILES.flatMap(rel =>
     extractStringsFromFile(join(rootDir, rel)).map(text => ({ file: rel, raw: text, norm: normalizeText(text) })))
-  const items: DeliveryLabelItem[] = LABEL_FILES.flatMap(name =>
-    JSON.parse(readFileSync(join(fixturesDir, name), 'utf8')) as DeliveryLabelItem[])
+  if (stories.length !== 12 || keys.length !== 12 || !pilot.story) throw new Error('missing_cards')
+  const ids = new Set<string>()
+  const items = LABEL_FILES.flatMap(name => {
+    const data: DeliveryLabelItem[] = JSON.parse(readFileSync(join(fixturesDir,name),'utf8'))
+    const count = name.includes('.dev.') ? 98 : 42
+    if (data.length !== count || data.filter(x => x.label).length !== count/2 ||
+      new Set(data.map(x=>x.scenario_group)).size !== count/2) throw new Error('invalid_distribution')
+    for (const t of data) {
+      if (ids.has(t.id) || !name.startsWith(t.category+'-') || !name.endsWith('.'+t.split+'.json') ||
+        !t.originals.length || !t.reason || !t.sentence || !t.scenario_group || typeof t.label !== 'boolean' ||
+        t.category === 'g2' && !t.target) throw new Error('invalid_label')
+      ids.add(t.id)
+    }
+    return data
+  })
 
   const hits: OverlapHit[] = []
   const rawRefIndex = new Map<string, string>()
@@ -148,6 +154,9 @@ export function checkOverlap(rootDir: string, minLen = 8) {
     return [name, createHash('sha256').update(bytes).digest('hex')]
   }))
 
+  const manifest = readFileSync(join(fixturesDir,'test-hashes.sha256'),'utf8').trim().split(/\r?\n/).sort()
+  const checks = Object.entries(testHashes).map(([name,sum]) => sum+'  '+name).sort()
+  if (JSON.stringify(checks) !== JSON.stringify(manifest)) throw new Error('frozen_set_changed')
   return {
     totalItems: items.length,
     referenceStrings: refs.length,
