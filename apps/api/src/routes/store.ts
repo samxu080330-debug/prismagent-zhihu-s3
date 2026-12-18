@@ -1,5 +1,5 @@
 import { sql } from 'kysely'
-import { changeMatter, DataError, mysqlRunStore, readMatter, type Db, type Session } from '@prism/db'
+import { checkGate, isolation, touch, changeMatter, DataError, mysqlRunStore, readMatter, type Db, type Session } from '@prism/db'
 import { digest, identifier } from '@prism/agent-core/run-store'
 import type { Scope } from '@prism/agent-core'
 import { fail, type CommandContext, type Context } from './types.ts'
@@ -34,6 +34,8 @@ export async function receipt(ctx:CommandContext,tx = ctx.db) {
 export async function authorize(tx:Db,ctx:CommandContext,opening=false,ignoreVersion=false) {
   const {scope:s,session,command:c} = ctx
   if (await userId(tx,session,true) !== s.userId) throw new DataError('unauthenticated')
+  const gate = isolation(tx)
+  if (gate) checkGate(gate,s.userId,s.matterId,!ignoreVersion)
   if (await receipt(ctx,tx)) throw new DataError('conflict')
   const matter = await tx.selectFrom('matter').select(['topic','version']).where('owner_id','=',s.userId)
     .where('matter_id','=',s.matterId).forUpdate().executeTakeFirst()
@@ -46,6 +48,11 @@ export async function acknowledge(tx:Db,ctx:CommandContext,runId?:string) {
   const {version} = await tx.selectFrom('matter').select('version').where(e=>e.and(key(s))).executeTakeFirstOrThrow()
   await tx.insertInto('request_receipt').values({...key(s),request_id:c.requestId,digest:requestDigest(ctx),version}).execute()
   if (runId) await sql`insert into run_request (owner_id,request_id,run_id) values (${s.userId},${c.requestId},${runId})`.execute(tx)
+  const gate = isolation(tx)
+  if (gate) {
+    await touch(tx,s.userId,s.matterId)
+    checkGate(gate,s.userId,s.matterId,c.kind !== 'chat_cancel' && c.kind !== 'task_cancel')
+  }
   return {version,requestId:c.requestId}
 }
 export function text(input:unknown,limit=4000) {

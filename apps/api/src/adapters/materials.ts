@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { sql } from 'kysely'
 import type { ContextRow, ResolvedSource, Scope } from '@prism/agent-core'
 import { digest } from '@prism/agent-core/run-store'
-import { DataError, type Db } from '@prism/db'
+import { checkGate, isolation, DataError, type Db } from '@prism/db'
 import { fakeEncoder, mysqlRetrieval, withTemporaryIndex, type Hit, type Transient } from '@prism/retrieval'
 import { purpose } from './memory.ts'
 
@@ -35,8 +35,12 @@ export async function materialCommand(db:Db,scope:Scope,c:MaterialCommand,author
   const s = await bind(db,scope), retrieval = mysqlRetrieval(db,fakeEncoder())
   if (c.kind === 'material_add') {
     if (typeof c.text !== 'string' || !c.text.trim() || c.text.length > 100_000) throw new DataError('invalid')
+    const gate = isolation(db)
+    if (gate) checkGate(gate,scope.userId,scope.matterId,true)
     await retrieval.create(s)
-    await retrieval.put(s,{kind:'material',id:c.requestId,version:1,text:c.text,validFrom:0,validTo:null,recordedAt:Date.now()},authorize)
+    const recordedAt = Date.now()
+    const validTo = gate ? recordedAt + 7 * 86_400_000 : null
+    await retrieval.put(s,{kind:'material',id:c.requestId,version:1,text:c.text,validFrom:0,validTo,recordedAt},authorize)
     return {id:c.requestId,version:1}
   }
   if (c.kind !== 'material_delete' && c.kind !== 'material_revoke') throw new DataError('invalid')
