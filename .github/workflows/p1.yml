@@ -26,6 +26,10 @@ jobs:
           node-version: '24'
           cache: npm
       - run: npm ci
+      - name: Claim verification (unit tests and frozen data integrity only)
+        run: |
+          npm --prefix packages/verify run check
+          npm --prefix packages/verify test
       - name: Offline replay (fixed seed, fake only)
         run: |
           npm --prefix packages/eval run check

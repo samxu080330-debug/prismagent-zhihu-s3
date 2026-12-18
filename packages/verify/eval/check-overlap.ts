@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const PKG_ROOT = path.resolve(HERE, '..')
 const REPO_ROOT = path.resolve(PKG_ROOT, '..', '..')
+// 冻结提交 2bd0b9e8，防止数据和随附哈希被一起替换。
+const FROZEN = '7d0c530c1bf1d1366251e5ba80fbb03f8e0b8f9d6e7acb831bbbf138b4c71399'
 
 export function han8gramsRaw(str: string): Set<string> {
   const out = new Set<string>()
@@ -91,15 +93,19 @@ export function runOverlapCheck(): OverlapReport {
   const shaFile = path.join(PKG_ROOT, 'data', 'SHA256.txt')
   const expectedSha256 = fs.readFileSync(shaFile, 'utf8').trim().split(/\s+/)[0] ?? ''
   const actualSha256 = crypto.createHash('sha256').update(fs.readFileSync(testFile)).digest('hex')
-  const sha256Verified = expectedSha256 === actualSha256
+  const sha256Verified = expectedSha256 === FROZEN && actualSha256 === FROZEN
 
   const testRaw = extractFileGrams([testFile], 'raw')
   const testStripped = extractFileGrams([testFile], 'stripped')
 
-  const specs: readonly { name: string; relPaths: readonly string[] }[] = [
+  // 缺少其他分支时明确列为未测。提供仓外只读副本时，三组都要齐全。
+  const peers = process.env.VERIFY_PEERS_ROOT
+  const specs: readonly { name: string; relPaths: readonly string[]; peer?: boolean }[] = [
     { name: 'verify_src', relPaths: ['packages/verify/src'] },
     { name: 'verify_dev', relPaths: ['packages/verify/data/dev.json'] },
-    { name: 'eval_r11', relPaths: ['packages/eval/r11'] },
+    { name: 'eval_r11', relPaths: ['packages/eval/r11'], peer: true },
+    { name: 'memory_holdout_v2', relPaths: ['packages/eval/src/memory/corpus/holdout-v2.json'], peer: true },
+    { name: 'delivery_labels', relPaths: ['packages/eval/fixtures/delivery-labels'], peer: true },
     {
       name: 'memory_holdout_and_corpus',
       relPaths: [
@@ -130,7 +136,11 @@ export function runOverlapCheck(): OverlapReport {
   let passed = sha256Verified
 
   for (const spec of specs) {
-    const absFiles = spec.relPaths.flatMap(rel => listFilesRecursive(path.join(REPO_ROOT, rel)))
+    const absFiles = spec.relPaths.flatMap(rel => {
+      const files = listFilesRecursive(path.join(spec.peer && peers ? peers : REPO_ROOT, rel))
+      if (!files.length && (!spec.peer || peers)) throw new Error(`missing_overlap_target:${rel}`)
+      return files
+    })
     const rawSet = extractFileGrams(absFiles, 'raw')
     const stripSet = extractFileGrams(absFiles, 'stripped')
     const rawOverlap = [...testRaw].filter(g => rawSet.has(g))
@@ -165,8 +175,6 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
     console.log(
       `- ${t.name} (${status}): raw_overlap=${t.rawOverlap.length}, stripped_overlap=${t.strippedOverlap.length}`,
     )
-    if (t.rawOverlap.length) console.log('  raw:', t.rawOverlap.slice(0, 10))
-    if (t.strippedOverlap.length) console.log('  stripped:', t.strippedOverlap.slice(0, 10))
   }
   if (!report.passed) process.exit(1)
 }
