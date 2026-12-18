@@ -30,6 +30,9 @@ test('调研只给原文和短代号，拒绝摘要、伪造、模糊或破坏 U
     assert.equal(bad.sources[0].quote,undefined)
     assert.equal(bad.sources[0].relation,undefined)
   }
+  const empty=research('核实',[{source}]).verify({items:[]})
+  assert.ok(empty.kind==='research')
+  assert.equal(empty.sources[0].status,'missing')
   const repeat=research('核实',[{source,original,window:original+'建议先核实。'}]).verify(answer('建议先核实。'))
   assert.ok(repeat.kind==='research')
   assert.equal(repeat.sources[0].status,'missing')
@@ -73,11 +76,17 @@ test('冻结试算不接受重算或代确认，变化解释不能偷换端点�
   const frozen:Scenario={...freeze(model,'snapshot_private'),archived:false}
   const task=experiment(frozen)
   assert.ok(!JSON.stringify(expertRequest(task)).includes('_private'))
+  assert.deepEqual(JSON.parse(expertRequest(task).messages[0].content).rows.map((r:{route:string})=>r.route),
+    config.routes.map(r=>r.label))
   const items=[{ref:'l0',action:'fill'},{ref:'l1',action:'fill'}]
   assert.equal(task.verify({items}).kind,'experiment')
   assert.throws(()=>task.verify({items,...{value:0}}))
   assert.throws(()=>task.verify({items:[items[0],{ref:'l1',action:'fixed'}]}))
   assert.throws(()=>experiment({...frozen,readOnly:true}))
+  assert.throws(()=>experiment({...frozen,ruleVersion:'other'}))
+  const changed=structuredClone(frozen)
+  changed.result[0].lines[0].effect='favor'
+  assert.throws(()=>experiment(changed))
   const explain=changes([{id:'delta_private',field:'下一步',before:'询问',after:'核查'}])
   assert.ok(!JSON.stringify(expertRequest(explain)).includes('_private'))
   const suggestion={ref:'d0',category:'other',quote:'核查'}

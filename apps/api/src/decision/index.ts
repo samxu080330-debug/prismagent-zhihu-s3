@@ -1,10 +1,11 @@
 import type { RunRecord } from '@prism/agent-core'
 import type { Decision, DecisionCommand, DecisionReceipt, Source } from '@prism/contracts/decision'
 import { withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
-import { blank, calculate, gate, parseDecision, requireState } from '@prism/decision'
+import { blank, calculate, canExplain, gate, parseDecision, requireState } from '@prism/decision'
 import { claimChecker } from '@prism/verify'
 import { readMaterial } from '../adapters/materials.ts'
 import { manual } from './manual.ts'
+import { materialsCurrent } from './research.ts'
 import { enabled, jobView, ownsTask, preflight, start, tasks, type Work } from './tasks.ts'
 import type { CommandContext, Context, Options } from './types.ts'
 
@@ -27,8 +28,6 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
   const {config,values,corrections,scenarios,draft,comparison,job}=s
   const readiness=gate(ctx.scope,config,r.latest)
   const staleResearch=readiness.stale || s.researchGrant!==undefined && s.researchGrant!==r.grantVersion
-  const staleBoard=readiness.stale || s.boardGrant!==undefined && (s.boardGrant!==r.grantVersion ||
-    !s.research?.some(x=>x.runId===s.board?.runId))
   async function evidence(x:Source):Promise<Source> {
     if (x.provider!=='personal' || x.status!=='original') return x
     if (x.version && x.start!==undefined && x.end!==undefined && env.FEATURE_RETRIEVAL_CHAT==='true') {
@@ -38,12 +37,17 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
     return {...x,status:'expired',reason:'未能重新确认原文或授权',relation:undefined}
   }
   const research=!staleResearch && s.research ? await Promise.all(s.research.map(evidence)):undefined
+  const staleBoard=readiness.stale || s.boardGrant!==undefined && (s.boardGrant!==r.grantVersion ||
+    !research?.some(x=>x.runId===s.board?.runId) ||
+    research.some(x=>x.runId===s.board?.runId && x.provider==='personal' && x.status==='expired'))
   const run=job && await r.runs.get(ctx.scope,job.runId)
   const task=run && job ? jobView(run,job):undefined
-  if (run && task && ['running','paused'].includes(task.status) && (run.matterVersion!==r.version || run.grantVersion!==r.grantVersion))
+  if (run && task && ['running','paused'].includes(task.status) && (run.matterVersion!==r.version ||
+    run.grantVersion!==r.grantVersion || staleBoard && s.board?.runId===run.runId))
     task.status='stale'
   return {
-    enabled:enabled(env),config,gate:readiness,values,corrections,scenarios,draft,comparison,research,task,
+    enabled:enabled(env),config,gate:readiness,values,corrections,draft,comparison,research,task,
+    scenarios:scenarios.map(x=>canExplain(x)?x:{...x,readOnly:true,explanation:undefined}),
     board:staleBoard?undefined:s.board,result:config && !readiness.stale?calculate(config,values):[],
     references:await r.references(),versions:await r.versions(),history:await r.history(),
   }
@@ -76,7 +80,8 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
       }
       if (c.kind==='decision_run' || c.kind==='decision_resume') {
         if (c.kind==='decision_run' && active &&
-            (active.matterVersion!==r.version || active.grantVersion!==r.grantVersion)) await cancelRun(active)
+            (active.matterVersion!==r.version || active.grantVersion!==r.grantVersion ||
+            !await materialsCurrent(r,ctx.scope,active.runId))) await cancelRun(active)
         work=await start(env,ctx.scope,r,s,c)
         out.runId=work.run.runId
         out.status='running'
@@ -87,6 +92,9 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
         out.runId=active.runId
         out.status='cancelled'
       } else {
+        if (c.kind==='decision_node' && s.boardGrant!==undefined) {
+          requireState(s.board && env.FEATURE_RETRIEVAL_CHAT==='true' && await materialsCurrent(r,ctx.scope,s.board.runId))
+        }
         await manual(r,s,c,ctx.scope,out)
         // 当前草稿对照只保留到一次相关输入变化。版本对版本的独立比较仍可回看。
         if (s.comparison?.rightId==='current' && ['decision_configure','decision_draft','decision_decline',

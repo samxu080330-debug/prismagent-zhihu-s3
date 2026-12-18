@@ -69,6 +69,12 @@ export function calculate(c:Config, values:Value[]):Result[] {
   }))
 }
 
+// 规则升级或依赖缺失后仍可回看原快照。现行规则不能替旧结果生成解释。
+export function canExplain(s:Scenario) {
+  return !s.readOnly && s.ruleVersion===ruleVersion && s.result.some(r=>r.lines.length) &&
+    digest(calculate(s.config,s.values))===digest(s.result)
+}
+
 export function configure(s:State,c:Config) {
   // 同一条件改掉定义后不沿用旧事实。历史情景按当时版本独立保存。
   const unchanged = new Set(c.conditions.filter(x => s.config?.conditions.some(old =>
