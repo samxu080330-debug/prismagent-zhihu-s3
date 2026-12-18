@@ -73,7 +73,8 @@ export function Tasks(p: Props) {
       <button onClick={() => run('task_cancel', { targetRequestId: sending.requestId })}>取消执行</button></div>}
     {tasks.map(t => <section className="p1-box" key={t.runId}>
       <h2>{tiers[t.tier][0]} · {labels[t.status]}</h2>
-      <ol>{t.plan.map((item, i) => <li key={i}>{item}</li>)}</ol>
+      {t.status === 'stale' && <p>事项、授权或可用版本已变化，旧任务内容不可读取。</p>}
+      {!!t.plan.length && <ol>{t.plan.map((item, i) => <li key={i}>{item}</li>)}</ol>}
       {t.progress?.map(step => <small key={step.step}>第 {step.step} 步
         {step.actions.includes('read_source') ? ' · 已读取材料' : ''}
         {step.changeReason ? ' · ' + step.changeReason : ''}</small>)}

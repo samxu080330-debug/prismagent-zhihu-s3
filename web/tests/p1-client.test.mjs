@@ -5,7 +5,7 @@ import { advance, blank, citedMessage, commandBody, matterUrl, request, transien
 test('同源前缀和事项白名单隔离旧站与其他地址，默认不授予记忆和任务权限', async () => {
   assert.equal(matterUrl('ab-c_1'), '/api/p1/matters/ab-c_1')
   for (const id of ['', '../other', 'a/b', 'a?b', 'x'.repeat(65)]) assert.throws(() => matterUrl(id))
-  for (const url of ['/api/session', 'https://other.invalid']) await assert.rejects(request(url, new AbortController().signal), { status: 400 })
+  for (const url of ['/api/session', '/api/p1/../session', '/api/p1/%2E%2E/session', 'https://other.invalid']) await assert.rejects(request(url, new AbortController().signal), { status: 400 })
   const snapshot = blank('m')
   assert.ok(!Object.values(snapshot.features).some(Boolean))
   assert.ok(!Object.values(snapshot.rights).some(Boolean))
@@ -19,7 +19,7 @@ test('引文按 UTF-16 位置匹配版本、原文和权限，不把材料和另
   assert.equal(citedMessage(view, cite), message)
   assert.equal(citedMessage(view, { ...cite, kind: 'memory', local: true }), message)
   for (const changes of [{ kind: 'source' }, { kind: 'memory', local: false }, { allowed: false }, { version: 1 },
-    { quote: '周四' }, { start: 1 }, { end: 99 }, { messageId: 'other' }]) assert.equal(citedMessage(view, { ...cite, ...changes }), undefined)
+    { quote: '周四' }, { start: 1 }, { start: 1, end: 2, quote: message.text.slice(1, 2) }, { local: false }, { end: 99 }, { messageId: 'other' }]) assert.equal(citedMessage(view, { ...cite, ...changes }), undefined)
 })
 
 test('阅读材料不算首字，跨运行或终止后的迟到增量无效，终答刷新前保留已显示正文', () => {
@@ -41,6 +41,7 @@ test('阅读材料不算首字，跨运行或终止后的迟到增量无效，�
 test('同键重试只发初始请求，不替换为新快照版本，也不能换命令或内容', () => {
   const before = blank('id'), now = { ...before, version: 8, topic: 2 }
   const body = commandBody(before, 'chat', 'req', { text: '原话' })
+  assert.throws(() => commandBody(now, 'chat', '__prism_internal', {}), { status: 400 })
   assert.equal(commandBody(now, 'chat', 'req', { text: '原话' }, body), body)
   assert.throws(() => commandBody(now, 'edit', 'req', { text: '原话' }, body), { status: 409 })
   assert.throws(() => commandBody(now, 'chat', 'req', { text: '不同' }, body), { status: 409 })
