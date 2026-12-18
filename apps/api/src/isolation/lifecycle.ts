@@ -172,8 +172,10 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
       await sql`delete from retrieval_source where ${where} and recorded_at<=${cutoff}`.execute(tx)
       await sql`update retrieval_scope set revision=revision+1 where scope_id=${row.scope_id}`.execute(tx)
       const id = dependencyKey(row.owner,row.matter,{kind:'source',id:'',originId:row.source_id})!
-      await forgetDerived(tx,row.owner,[id])
-      options.invalidate(row.owner,row.matter,[],[])
+      const affected = await forgetDerived(tx,row.owner,[id])
+      await sql`update agent_grant set version=version+1
+        where owner_id=${row.owner} and matter_id=${row.matter}`.execute(tx)
+      options.invalidate(row.owner,row.matter,affected,[])
     })
   }
 

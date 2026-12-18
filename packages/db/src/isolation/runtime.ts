@@ -3,9 +3,11 @@ import { sql } from 'kysely'
 import type { Db } from '../index.ts'
 import { DataError } from '../matter/session.ts'
 
+export type ErasedPart = 'fact' | 'sharing' | 'archive' | 'source' | 'version'
 export type Isolation = {
   sealed: (owner: string, matter: string) => boolean
   writable: (owner: string) => boolean
+  remember?(tx:Db,owner:string,matter:string,topic:number,kind:ErasedPart,id:string):Promise<void>
 }
 
 const local = new AsyncLocalStorage<Isolation>()

@@ -137,6 +137,14 @@ test('MySQL deletion seals across readers, retries after crash, clears derived c
   const conflicting = await runs.finishAttempt(only(pending,bill(randomUUID())))
   assert.equal(conflicting.charge.state,'frozen')
   assert.equal((await proof()).paid,26400)
+  const same = mysqlRunStore(db,other.session,{teamId:owner})
+  const independent = mysqlRunStore(db,other.session,{teamId:other.owner})
+  const blocked = await other.open(), allowed = await other.open()
+  const blockedJob = begin(await start(same,blocked.scope,'same-team'))
+  const allowedJob = begin(await start(independent,allowed.scope,'different-team'))
+  assert.equal((await same.beginAttempt(blockedJob)).kind,'denied')
+  assert.equal((await independent.beginAttempt(allowedJob)).kind,'started')
+  await independent.finishAttempt(only(allowedJob,bill(randomUUID())))
 })
 
 test('MySQL retention expires task outputs, materials, traces, reviews, matters and anonymous bills at their boundaries', async t => {
@@ -156,21 +164,33 @@ test('MySQL retention expires task outputs, materials, traces, reviews, matters 
     (select count(*) from prism_p1_beta_ci_evaluation.approved_sample where target=${targetKey(owner,key.matter)}) reviews,
     (select count(*) from run_step where run_id=${run.runId} and result is not null) results,
     (select count(*) from isolation_bill where anonymous_id=${digest([run.runId,1,1])}) bills`.execute(db)).rows[0]
-  now = Date.now() + 6 * day
+  // Age only this visitor. Other tests can share the same persistent volume.
+  now = Date.now()
+  const age = now - 6 * day
+  await sql`update isolation_result set finished_at=${age} where run_id=${run.runId}`.execute(db)
+  await sql`update isolation_trace set at_ms=${age} where owner_id=${owner}`.execute(db)
+  await sql`update retrieval_source d join retrieval_scope s using(scope_id)
+    set d.recorded_at=${age} where s.owner_id=${owner}`.execute(db)
   await life.sweep()
   assert.deepEqual(await counts(),{traces:1,reviews:1,results:1,bills:0})
-  now += day + 1000
+  now += day
   await life.sweep()
   assert.deepEqual(await counts(),{traces:0,reviews:1,results:0,bills:0})
   assert.equal(await readMaterial(db,scope,'mat',1),null)
   assert.equal((await readMatter(db,session,key.matter)).messages[0].text,firstMessage.text)
+  await sql`update isolation_activity set active_at=${now - 30*day} where owner_id=${owner}`.execute(db)
+  await sql`update prism_p1_beta_ci_evaluation.approved_sample set at_ms=${now - 30*day}
+    where target=${targetKey(owner,key.matter)}`.execute(db)
+  now -= 1
   const {expiresAt} = await privacy(db,key,life)
-  now = expiresAt
+  assert.equal(expiresAt,now+1)
+  now++
   await assert.rejects(life.readable(db,owner,key.matter),{code:'not_found'})
   await life.sweep()
   assert.deepEqual(await counts(),{traces:0,reviews:0,results:0,bills:1})
   await assert.rejects(readMatter(db,session,key.matter))
-  now += 61 * day
+  await sql`update isolation_bill set priced_at=${now - 90*day}
+    where anonymous_id=${digest([run.runId,1,1])}`.execute(db)
   await life.sweep()
   assert.equal((await counts()).bills,0)
 })

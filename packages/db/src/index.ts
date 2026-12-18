@@ -61,7 +61,7 @@ export async function checkSchema(db: Db) {
   if (rows.length !== 1) throw new Error('待执行迁移')
 }
 export { migrateDecision } from '../migrations/decision_001.ts'
-export { withDecision, purgeDecision, decisionData, type DecisionRecord, type DecisionRepository, type DecisionChecks } from './decision.ts'
+export { withDecision, purgeDecision, purgeDecisionVersion, decisionData, type DecisionRecord, type DecisionRepository, type DecisionChecks } from './decision.ts'
 export { archiveAttempts } from './isolation/billing.ts'
-export { attachIsolation, checkGate, isolation, touch } from './isolation/runtime.ts'
+export { attachIsolation, checkGate, isolation, touch, type ErasedPart } from './isolation/runtime.ts'
 export { dependencyKey } from './isolation/transaction.ts'
