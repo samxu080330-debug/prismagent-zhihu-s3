@@ -20,7 +20,9 @@ export async function chatWiring({db,session,scope,currentId,rows,memory,materia
     return (!remembered.length || memory && await validMemories(at(tx),remembered,now,selected)) &&
       (!material.length || !!materials && await materials.verify(tx,material))
   }
-  const runs = mysqlRunStore(db,session,{verifyExternal})
+  const runs = mysqlRunStore(db,session,{verifyExternal,
+    dependencies: () => [...memories,...materials?.rows ?? []].map(row=>row.evidence!),
+  })
   const read:ContextRead = {scoped(target,signal) {
     if (!sameScope(scope,target)) throw new Error('stale_authority')
     const bound = [...memories,...materials?.rows ?? []]
