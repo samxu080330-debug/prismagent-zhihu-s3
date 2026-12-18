@@ -8,7 +8,7 @@ import type { ResolvedSource } from './ports.ts'
 import { assess, statedSlots, type Gap } from './gaps.ts'
 
 export interface ChatChoice { mode: 'ask' | 'stop' | 'independent', strategy: string, target?: string, key?: string, ref?: string }
-export interface ChatPrompt { independent: boolean, direct: boolean, choice?: ChatChoice, history?: HistoryEntry[], noReads?: boolean }
+export interface ChatPrompt { taskMode?:boolean, materialCount?: number, independent: boolean, direct: boolean, choice?: ChatChoice, history?: HistoryEntry[], noReads?: boolean }
 type Correction = { subject: string, slot?: FactRow['slot'], target?: string, old: string[], new: string, pending: boolean, source: ResolvedSource, turn: number }
 export type ChatBoundaries = ReturnType<typeof chatReview>['state']
 
@@ -117,6 +117,15 @@ export function chatSystem(chat: ChatPrompt, capability: string, review: ReturnT
 
 export function chatTools(tools: readonly ToolSpec[], chat: ChatPrompt, citeRefs: readonly string[]): ToolSpec[] {
   if (chat.direct || !chat.choice) return []
-  const allowed = tools.filter(t => t.function.name === 'request_permission' || !chat.noReads && ['read_source','locate_quote'].includes(t.function.name))
-  return [...allowed, ...chatEndTools({ mode: chat.choice.mode, targetRef: chat.choice.ref, citeRefs })]
+  const allowed = tools.filter(t => t.function.name === 'request_permission' || !chat.noReads && ['read_source','locate_quote','search_materials'].includes(t.function.name))
+  if (chat.taskMode === false) {
+    const index = allowed.findIndex(t => t.function.name === 'request_permission')
+    if (index >= 0) {
+      const spec = structuredClone(allowed[index])
+      const {request} = spec.function.parameters.properties as {request:{anyOf:{properties:{purpose:{enum:string[]}}}[]}}
+      request.anyOf = request.anyOf.filter(branch => !branch.properties.purpose.enum.includes('start_task'))
+      allowed[index] = spec
+    }
+  }
+  return [...allowed, ...chatEndTools({ mode: chat.choice.mode, targetRef: chat.choice.ref, citeRefs, taskMode:chat.taskMode })]
 }

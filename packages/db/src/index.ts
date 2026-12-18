@@ -50,3 +50,5 @@ export async function checkSchema(db: Db) {
   const { rows } = await sql`select name from kysely_migration where name = ${latest}`.execute(db)
   if (rows.length !== 1) throw new Error('待执行迁移')
 }
+export { migrateDecision } from '../migrations/decision_001.ts'
+export { withDecision, purgeDecision, decisionData, type DecisionRecord, type DecisionRepository, type DecisionChecks } from './decision.ts'

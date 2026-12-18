@@ -88,6 +88,11 @@ export function uniqueKeys(raw: string) {
 }
 
 export function readIdentity(turn: BoundTurn, call: ReadCall) {
+  if (call.name === 'search_materials') {
+    const resultVersion = turn.registry.frozen.grantVersion
+    const digest = createHash('sha256').update(JSON.stringify([call.name,call.args.query.trim(),resultVersion])).digest('hex')
+    return { name:call.name, digest, resultVersion }
+  }
   const ref = turn.registry.frozen.readable.find(r => r.ref === call.args.ref)
   if (!ref || (call.name === 'read_source' && ref.kind !== 'source')) throw new Error('source_unavailable')
   const digest = createHash('sha256').update(JSON.stringify([ref.id, 'quote' in call.args ? call.args.quote : null])).digest('hex')
@@ -112,14 +117,20 @@ export async function checkActions(turn: BoundTurn, batch: { invocation: string,
   let standardQuestion = false
   for (const { call, callId } of calls) {
     if (!turn.offered(call.name)) throw new Error('action_denied')
-    if (call.name === 'read_source' || call.name === 'locate_quote') {
+    if (call.name === 'read_source' || call.name === 'locate_quote' || call.name === 'search_materials') {
       const identity = readIdentity(turn, call)
-      const violation = checkTool(profile, turn.policy(), { ...identity, grantVersion: ctx.grantVersion, ref: call.args.ref },
+      const violation = checkTool(profile, turn.policy(), { ...identity, grantVersion: ctx.grantVersion,
+        ref:'ref' in call.args ? call.args.ref : undefined },
         'dispatch', [...(options.previous ?? []), ...reads.map(r => r.identity)])
       if (violation) throw new Error(violation)
-      const row = projected.resolve(call.args.ref)
       reads.push({ callId, call, identity })
-      actions.push({ kind: 'tool', name: call.name, callId, args: { ...call.args, ref: row.id } })
+      if (call.name === 'search_materials') {
+        actions.push({kind:'tool', name:call.name, callId, args:{query:identity.digest}})
+      } else {
+        const row = projected.resolve(call.args.ref)
+        actions.push({ kind:'tool', name:call.name, callId, args:{...call.args,ref:row.id,
+          ...(row.evidence?.kind === 'temporary' && call.name === 'locate_quote' && {quote:identity.digest})} })
+      }
       continue
     }
     const { quotes } = await requireAction(call, registry)

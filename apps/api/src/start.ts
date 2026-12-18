@@ -3,9 +3,11 @@ import { once } from 'node:events'
 import { healthy } from '@prism/contracts/health'
 import { checkSchema, connect, DataError } from '@prism/db'
 import { assertFakeOnly, dbHelp } from './config.ts'
+import { routes } from './routes/http.ts'
+import type { ApiOptions } from './routes/types.ts'
 import { sessionFor } from './session/index.ts'
 
-export async function startApi(env = process.env, port = 8790) {
+export async function startApi(env = process.env, port = 8790, options:ApiOptions = {}) {
   assertFakeOnly(env)
   const db = connect(env)
   try {
@@ -14,7 +16,9 @@ export async function startApi(env = process.env, port = 8790) {
     await db.destroy()
     throw new Error(dbHelp)
   }
+  const api = routes(db,env,options)
   const server = createServer(async (req, res) => {
+    if (req.url?.startsWith('/api/p1/')) return api.handle(req,res)
     if (req.method === 'POST' && req.url === '/api/session') {
       res.setHeader('Cache-Control', 'no-store')
       if (req.headers['sec-fetch-site'] === 'cross-site') return res.writeHead(403).end()
@@ -44,18 +48,21 @@ export async function startApi(env = process.env, port = 8790) {
     }
   })
   try {
+    await api.sweep()
     server.listen(port, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
     if (!address || typeof address === 'string') throw new Error('API 端口不可用')
     return {
-      origin: `http://127.0.0.1:${address.port}`, db,
+      origin: `http://127.0.0.1:${address.port}`, db, sweep:api.sweep,
       async close() {
+        await api.close()
         await new Promise<void>((resolve) => server.close(() => resolve()))
         await db.destroy()
       },
     }
   } catch (error) {
+    await api.close()
     await db.destroy()
     throw error
   }

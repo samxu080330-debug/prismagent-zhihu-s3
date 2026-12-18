@@ -21,7 +21,7 @@ export type RunOrigin =
 export interface Scope { userId: string, matterId: string, topicRevision: number }
 // 只保留服务端的计费账号引用，不传递密钥。请求号由模型传输层提供。
 export interface BillingIdentity { provider: string, billingAccountRef: string }
-export type Receipt = ModelReceipt & BillingIdentity
+export type Receipt = ModelReceipt & BillingIdentity & { toolCostMicros?: number }
 
 // 单价单位为百分之一微元/token。跨日回执沿用开始时冻结的价表。
 export interface Quote { version: string, period: string, miss: number, hit: number, output: number }
@@ -31,6 +31,8 @@ export interface ModelCall extends BillingIdentity {
   inputLimit: number
   maxTokens: number
   quote: Quote
+  // 按次结算的外部只读工具单列。其 token 计数和单价必须全为零。
+  tool?: {name:'search' | 'read_source',maxCostMicros:number}
 }
 
 // 金额均为整数微元。一次事务只载入相关运行和某一天的额度。
@@ -70,6 +72,7 @@ export interface WriteGuard extends RunTarget {
 export interface Observation { callId: string, text: string }
 export interface Pause { action: 'ask_user' | 'request_permission', payload: unknown }
 export interface TaskVersionPin {
+  readTools?: readonly ('search' | 'read_source')[]
   v: 2, archiveFormat: 1, promptVersion: 'task-1' | 'task-2', capabilityVersion: string,
   toolsDigest: string, toolsVersion: number, modelId: string, effort: 'high', tier: 'quick' | 'standard' | 'deep',
   pricingVersion: string, approvedCostLimit: number, protocolHash: string
@@ -107,7 +110,7 @@ export type ChargeReason = 'invalid' | 'cancelled' | 'expired' | 'stale' | 'fail
 export interface ResolvedSource {
   id: string, version: number, quote: string, start: number, end: number
   objectKey?: string, revision?: number
-  kind?: 'memory' | 'source' | 'temporary', originId?: string, sourceVersion?: number, hash?: string
+  kind?: 'memory' | 'source' | 'temporary', originId?: string, sourceVersion?: number, hash?: string, local?:boolean
 }
 export interface ChatCursor { turn: number, checkedMessageIds: Record<string, number>, stopAsking: boolean }
 export interface ChatCommit {

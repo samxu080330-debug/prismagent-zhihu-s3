@@ -1,0 +1,127 @@
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import { uniqueKeys } from '@prism/agent-core'
+import { digest, identifier } from '@prism/agent-core/run-store'
+import type { Db } from '@prism/db'
+import { sessionFor } from '../session/index.ts'
+import { commands } from './commands.ts'
+import { userId } from './store.ts'
+import { fail, type ApiOptions, type Command, type Context, type Event } from './types.ts'
+
+async function body(req:IncomingMessage,turn:boolean) {
+  if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') fail(400,'invalid')
+  const parts:Buffer[] = []
+  let length = 0
+  for await (const part of req.iterator({destroyOnReturn:false})) {
+    length += part.length
+    if (length > 400_000) { req.resume(); fail(413,'too_large') }
+    parts.push(part)
+  }
+  let c:Command
+  try {
+    const raw = new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(parts))
+    uniqueKeys(raw)
+    c = JSON.parse(raw)
+  } catch { fail(400,'invalid') }
+  if (!c || typeof c !== 'object' || Array.isArray(c) || identifier(c.requestId).startsWith('__prism_')) fail(400,'invalid')
+  if (turn && c.kind === undefined) c.kind = 'chat'
+  if (turn && c.kind !== 'chat' || typeof c.kind !== 'string') fail(400,'invalid')
+  const cancel = c.kind === 'chat_cancel' || c.kind === 'task_cancel'
+  if ((!cancel || c.topic !== undefined) && (!Number.isSafeInteger(c.topic) || c.topic < 1) ||
+    !cancel && (!Number.isSafeInteger(c.expectedVersion) || c.expectedVersion < 0)) fail(400,'invalid')
+  return c
+}
+function json(res:ServerResponse,status:number,result:unknown) {
+  res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'}).end(JSON.stringify(result))
+}
+function rejected(res:ServerResponse,err:unknown) {
+  const e = err as Error & {statusCode?:number,retryAfter?:number,task?:unknown}
+  const known:Record<string,number> = {invalid:400,unauthenticated:401,permission:403,not_found:404,conflict:409,
+    expired:409,stale:409,stale_version:409,source_unavailable:409,grant_mismatch:409,stale_index:409}
+  const status = e?.statusCode ?? (e instanceof RangeError ? 400 : Object.hasOwn(known,e?.message) ? known[e.message] : 503)
+  if (status === 429) res.setHeader('Retry-After',String(Math.max(1,Math.ceil(e.retryAfter ?? 1))))
+  const error = status === 429 ? 'rate_limited' : (e.statusCode || Object.hasOwn(known,e.message)) &&
+    /^[a-z_]{1,64}$/.test(e.message) ? e.message : status === 400 ? 'invalid' : 'unavailable'
+  json(res,status,{error,...(error === 'migration_required' && {task:e.task})})
+}
+const stream = ({scope,session}:Context) => digest([scope,session.tokenHash])
+export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
+  const clients = new Map<string,Set<ServerResponse>>()
+  let seq = 0, stopped = false
+  function emit(ctx:Context,event:Event,only?:ServerResponse) {
+    const receivers = only ? [only] : clients.get(stream(ctx))
+    if (!receivers) return
+    const payload = JSON.stringify({...event,matterId:ctx.scope.matterId,seq:++seq})
+    for (const res of receivers ?? []) {
+      if (res.writableLength > 256_000) res.destroy()
+      else if (!res.destroyed) res.write('id: '+seq+'\ndata: '+payload+'\n\n')
+    }
+  }
+  function subscribe(ctx:Context,req:IncomingMessage,res:ServerResponse) {
+    const key = stream(ctx)
+    const set = clients.get(key) ?? new Set<ServerResponse>()
+    set.add(res)
+    clients.set(key,set)
+    res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','X-Accel-Buffering':'no'})
+    res.write(': connected\n\n')
+    if (req.headers['last-event-id']) emit(ctx,{type:'refresh'},res)
+    const keep = setInterval(()=>res.write(': alive\n\n'),15_000).unref()
+    res.on('close',()=>{
+      clearInterval(keep)
+      set.delete(res)
+      if (!set.size) clients.delete(key)
+    })
+  }
+  const service = commands(db,env,options,emit)
+  async function handle(req:IncomingMessage,res:ServerResponse) {
+    res.setHeader('Cache-Control','no-store')
+    res.setHeader('X-Content-Type-Options','nosniff')
+    try {
+      if (stopped) fail(503,'unavailable')
+      const site = req.headers['sec-fetch-site'], origin = req.headers.origin
+      if (site && site !== 'same-origin' && site !== 'none' || origin && origin !== (options.origin ?? 'http://'+req.headers.host)) fail(403,'permission')
+      if (req.method === 'POST' && req.url === '/api/p1/session') {
+        if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) fail(400,'invalid')
+        if (options.safety?.allow && !await options.safety.allow(req)) fail(403,'permission')
+        const {setCookie} = await sessionFor(db,req.headers.cookie,false)
+        if (setCookie) res.setHeader('Set-Cookie',setCookie)
+        res.writeHead(204).end()
+        return
+      }
+      const match = /^\/api\/p1\/matters\/([\w-]{1,64})(?:\/(commands|turns|events|task\/([\w-]{1,64})))?$/.exec(req.url ?? '')
+      if (!match) fail(404,'not_found')
+      const [,matterId,action,task] = match
+      const post = action === 'commands' || action === 'turns'
+      if (req.method !== (post ? 'POST' : 'GET')) fail(404,'not_found')
+      const {session} = await sessionFor(db,req.headers.cookie,false,false)
+      if (options.safety?.allow && !await options.safety.allow(req,session)) fail(403,'permission')
+      const owner = await userId(db,session)
+      const command = post && await body(req,action === 'turns')
+      const current = await db.selectFrom('matter').select('topic').where('owner_id','=',owner).where('matter_id','=',matterId).executeTakeFirst()
+      const scope = {userId:owner,matterId,topicRevision:current?.topic ?? 1}
+      const ctx = {db,scope,session}
+      await options.safety?.check?.(db,scope)
+      if (command && command.topic !== undefined && command.topic !== scope.topicRevision) fail(409,'conflict')
+      if (action === 'events') return subscribe(ctx,req,res)
+      const result = command ? await service.submit(ctx,req,command) : task ?
+        await service.inspect(ctx,task) : await service.snapshot(ctx)
+      json(res,200,result)
+    } catch (error) {
+      req.resume()
+      if (!res.headersSent) rejected(res,error)
+    }
+  }
+  let pending:Promise<void>|undefined
+  function sweep() {
+    return pending ??= service.sweep().finally(()=>{pending=undefined})
+  }
+  const interval = options.sweepMs === 0 ? undefined : setInterval(()=>{
+    void sweep().catch(()=>console.error('任务回收失败，下次扫描重试'))
+  },options.sweepMs ?? 60_000).unref()
+  return {handle,sweep,async close() {
+    stopped = true
+    clearInterval(interval)
+    for (const set of clients.values()) for (const res of set) res.end()
+    service.close()
+    await pending?.catch(()=>{})
+  }}
+}

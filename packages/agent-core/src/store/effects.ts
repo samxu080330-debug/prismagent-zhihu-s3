@@ -115,7 +115,8 @@ export function checkedEffects(update: StepUpdate, profile: RunProfile, messages
         if (regular.length) calls.push({ name: 'propose', args: { ops: regular } })
       } else if (action.kind === 'tool') {
         if (!only(action, 'kind', 'name', 'args', 'callId') || !action.callId.trim()
-          || (action.name !== 'read_source' && action.name !== 'locate_quote')) return null
+          || (action.name !== 'read_source' && action.name !== 'locate_quote' &&
+            !(action.name === 'search_materials' && profile.mode === 'chat'))) return null
         calls.push({ name: action.name, args: action.args })
       } else {
         if (!only(action, 'kind', 'payload') || action.kind === 'delegate') return null
