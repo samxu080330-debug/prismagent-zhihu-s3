@@ -114,13 +114,13 @@ export function RecallValue({ React, H, matter, slot, text, run, close, update }
     event.preventDefault()
     const value = draft?.trim()
     if (!value || !source || lock.current) return
-    if (value === item!.text) return cancel()
+    if (value === source.text) return cancel()
     lock.current = true
     setBusy(true)
     const before = source.text
     try {
       if (await run({ type: 'reviseAnswer', target: source.id, text: value })) {
-        recordCorrection(matter.id, { slot, messageId: source.id, before, oldValue: item!.text, newValue: value })
+        recordCorrection(matter.id, { slot, messageId: source.id, before, oldValue: item!.text })
         cancel()
       }
     } finally {
@@ -138,11 +138,12 @@ export function RecallValue({ React, H, matter, slot, text, run, close, update }
       item.status === 'pending' && H('button', { type: 'button', className: 'text-link',
         onClick: () => { recordConfirm(matter.id, slot); refresh(n => n + 1) } }, '确认'),
       revisable && draft === null && H('button', { type: 'button', className: 'text-link prism-recall-edit',
-        'aria-label': '更正「' + item.text + '」', onClick: () => setDraft(item.text) }, '更正')),
+        'aria-label': '更正「' + item.text + '」', onClick: () => setDraft(source!.text) }, '更正')),
     ...olds.map(old => H('p', { key: old.id, className: 'prism-recall-old' },
       H('s', null, old.text), H(Badge, { H, item: old }), H(Source, { H, matter, cite: old.source, close }))),
     draft !== null && H('form', { key: 'form', className: 'prism-recall-form', onSubmit: submit },
-      H('input', { 'aria-label': '把「' + item.text + '」更正为', value: draft, autoFocus: true, disabled: busy,
+      // 更正改写的是整条回答，所以预填这条回答的原话。
+      H('input', { 'aria-label': '把回答「' + source!.text + '」更正为', value: draft, autoFocus: true, disabled: busy,
         onChange: (event: { target: HTMLInputElement }) => setDraft(event.target.value),
         onKeyDown: (event: KeyboardEvent) => {
           if (event.key !== 'Escape') return

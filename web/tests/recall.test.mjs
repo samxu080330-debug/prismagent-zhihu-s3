@@ -83,7 +83,7 @@ test('更正一次就生效：旧值标为已更正并指向新值，旧回执�
   const old = receipt.segment.cites.find(c => c.messageId === 'u2')
   assert.equal(citeState(m, old).state, 'current')
   // 现有后端的 reviseAnswer 原位改写回答，清单值随之更新。
-  recordCorrection(m.id, { slot: 'limit', messageId: 'u2', before: '我手上存款大概 2 万', oldValue: '存款大概 2 万', newValue: '存款大概 5 万' })
+  recordCorrection(m.id, { slot: 'limit', messageId: 'u2', before: '我手上存款大概 2 万', oldValue: '存款大概 2 万' })
   const after = { ...m, known: { ...m.known, limit: '存款大概 5 万' }, knownNotes: {},
     messages: [...m.messages.slice(0, 2), { ...m.messages[2], text: '存款大概 5 万' }, m.messages[3],
       { id: 'a3', role: 'ai', kind: 'question', text: '还有别的条件吗？', done: true }] }
@@ -103,4 +103,15 @@ test('更正一次就生效：旧值标为已更正并指向新值，旧回执�
   assert.ok(fresh.length > 0)
   for (const cite of fresh) assert.equal(citeState(after, cite).state, 'current')
   assert.ok(fresh.some(c => c.messageId === 'u2' && c.version === version('存款大概 5 万')))
+})
+
+test('合并的背景项：只把已从现值消失的那一段列为已更正，别的回答的内容不算旧值', () => {
+  const m = matter({ known: { topic: '读研还是工作？', limit: '家里每月补贴 1 千；存款大概 5 万' } })
+  recordCorrection(m.id, { slot: 'limit', messageId: 'u2', before: '存款大概 2 万', oldValue: '家里每月补贴 1 千；存款大概 2 万' })
+  const old = memoryOf(m).filter(i => i.status === 'corrected')
+  assert.deepEqual(old.map(i => i.text), ['存款大概 2 万'])
+  assert.deepEqual([old[0].source.start, old[0].source.end], [0, '存款大概 2 万'.length])
+  // 后端保留了原值（没有真正改掉）时，不显示旧值。
+  recordCorrection(m.id, { slot: 'limit', messageId: 'u2', before: '存款大概 5 万', oldValue: '家里每月补贴 1 千；存款大概 5 万' })
+  assert.equal(memoryOf({ ...m }).filter(i => i.status === 'corrected').length, 1)
 })

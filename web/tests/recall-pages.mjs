@@ -138,7 +138,7 @@ async function run(browser, origin, width, height, mobile) {
 
   // 6. 更正一次就生效：连点保存只发一条 reviseAnswer；旧值标为已更正，新值替上。
   await limit.getByRole('button', { name: '更正「手上存款大概 2 万」' }).click()
-  const field = panel.getByRole('textbox', { name: '把「手上存款大概 2 万」更正为' })
+  const field = panel.getByRole('textbox', { name: '把回答「手上存款大概 2 万」更正为' })
   await field.fill('手上存款大概 5 万')
   const save = panel.getByRole('button', { name: '保存' })
   const revised = page.waitForResponse(response => response.url().endsWith('/commands') &&
@@ -148,11 +148,8 @@ async function run(browser, origin, width, height, mobile) {
   await field.press('Enter').catch(() => {})
   assert.ok((await revised).ok())
   await panel.locator('.prism-recall-old', { hasText: '手上存款大概 2 万' }).getByText('条件 · 已更正').waitFor()
-  const current = limit.locator('.prism-recall-value > span').first()
-  await current.filter({ hasText: '手上存款大概 5 万' }).waitFor()
-  // 已知后端缺陷（D 线）：背景项的回答被改写后，重新提问时 A1 记的条件会和旧值合并成「旧；新」。界面照实显示，不做掩盖。
-  const merged = (await current.innerText()).includes('手上存款大概 2 万')
-  if (merged) console.log(`KNOWN worker defect ${width}: 更正后现行值仍含旧值：${await current.innerText()}`)
+  // 更正一次就生效：现值只剩新值，旧值不再混在里面。
+  assert.equal(await limit.locator('.prism-recall-value > span').first().innerText(), '手上存款大概 5 万')
   await page.waitForTimeout(300)
   assert.equal(commands.filter(type => type === 'reviseAnswer').length, 1, 'a correction is sent once')
   await snap('4-corrected')
@@ -161,7 +158,7 @@ async function run(browser, origin, width, height, mobile) {
   // 7. 旧回执的引用改为「已被更正」，并指向新值；新值点开定位到改写后的原话。
   const stale = receipts.filter({ hasText: '限制「手上存款大概 2 万」' }).locator('.prism-cite[data-state="corrected"]')
   await stale.first().waitFor()
-  await page.locator('.prism-recall-stale').getByRole('button', { name: /^，现为「.*手上存款大概 5 万」$/ }).waitFor()
+  await page.locator('.prism-recall-stale').getByRole('button', { name: '，现为「手上存款大概 5 万」' }).waitFor()
   await stale.first().click()
   await page.locator('.prism-recall-whole, mark.prism-recall-mark[data-stale]').waitFor()
   await snap('5-stale')

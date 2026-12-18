@@ -41,7 +41,7 @@ export type RecallMatter = {
   profiles?: { id: string; text: string; slot?: string }[]
   routeLedger?: { id: string; label: string; status: string; lean: boolean; quote?: string; sourceMessageId?: string }[]
 }
-type Correction = { slot: string; messageId: string; before: string; oldValue: string; newValue: string }
+type Correction = { slot: string; messageId: string; before: string; oldValue: string }
 type Saved = { receipts: Record<string, Segment[]>; corrections: Correction[]; confirmed: string[] }
 
 export const slotLabels: Record<string, string> = {
@@ -68,6 +68,7 @@ function last<T>(list: T[], test: (item: T) => boolean) {
   for (let i = list.length - 1; i >= 0; i--) if (test(list[i])) return list[i]
 }
 const none: Cite = { ref: '', messageId: '', version: 0, start: 0, end: 0 }
+const parts = (text: string) => text.split('；').map(part => part.trim()).filter(Boolean)
 
 // ---------- 本机存储（模拟） ----------
 const memo = new Map<string, Saved>()
@@ -121,8 +122,11 @@ export function memoryOf(matter: RecallMatter): MemoryItem[] {
     const pending = !!note && slot !== 'topic' && !confirmed.includes(slot)
     items.push({ id: 'slot:' + slot, kind: kindOf(slot), text, status: pending ? 'pending' : 'confirmed',
       source: source ? span(source, value) : none })
-    // 同一槽位的更正链：旧值依次指向更新的值，最后指向现行条目。
+    // 同一槽位的更正链：只列出已从现值里消失的那几段（后端合并的三项背景按「；」分段，别的回答的内容仍在现值里），
+    // 旧值依次指向更新的值，最后指向现行条目。
+    const kept = new Set(parts(value))
     const chain = corrections.filter(c => c.slot === slot)
+      .map(c => ({ ...c, oldValue: parts(c.oldValue).filter(part => !kept.has(part)).join('；') })).filter(c => c.oldValue)
     chain.forEach((c, i) => {
       const at = c.before.indexOf(c.oldValue)
       items.push({ id: `old:${slot}:${i}`, kind: kindOf(slot), text: c.oldValue, status: 'corrected',
