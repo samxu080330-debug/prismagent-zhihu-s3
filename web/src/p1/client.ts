@@ -1,4 +1,4 @@
-import type { Citation, Snapshot } from './types'
+import type { Answer, Citation, Snapshot } from './types'
 import type { Progress } from './ports'
 
 const base = '/api/p1'
@@ -73,4 +73,24 @@ export function commandBody(view: Snapshot, kind: string, requestId: string, fie
     expectedVersion: prior?.expectedVersion ?? view.version })
   if (saved && saved !== body) throw new ApiError(409, 'different_retry')
   return body
+}
+
+/** 终答可能只确认已显示的部分，或来自只在本轮可用的材料。只允许挂在同一版本的最后一条原话下。 */
+export function transientAnswer(before: Snapshot, after: Snapshot, id: string, result: unknown) {
+  const item = result as Answer
+  const last = after.messages.at(-1)
+  if (item?.requestId !== id || !['program', 'model'].includes(item.source) || !item.reply ||
+    last?.id !== id || last.version !== 1 || after.version !== before.version + 1 || before.topic !== after.topic ||
+    before.matterId !== after.matterId || after.answers.some(answer => answer.requestId === id)) return
+  if (before.version && (before.consentVersion !== after.consentVersion ||
+    JSON.stringify(before.features) !== JSON.stringify(after.features))) return
+  if (!item.citations.every(c => {
+    if (!c.allowed) return false
+    if (c.kind === 'message') return !!citedMessage(after, c)
+    if (c.kind === 'memory') return after.features.memory && after.memories.some(m =>
+      'memory:' + m.id === c.ref && m.sourceId === c.messageId && m.sourceVersion === c.version)
+    return c.kind === 'source' && after.features.retrieval &&
+      (c.local === false || after.materials.some(m => m.id === c.messageId && m.version === c.version))
+  })) return
+  return item
 }

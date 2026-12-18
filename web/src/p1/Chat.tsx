@@ -13,6 +13,7 @@ export function PermissionNote({ value }: { value: Permission }) {
 
 type Focus = { cite: Citation; origin: HTMLButtonElement }
 type Props = Controls & {
+  temporary?: Answer; waiting: boolean
   draft: string; setDraft: (text: string) => void; selected: string[]; choose: (ids: string[]) => void
   excerpt: (message: Message) => void; openTask?: () => void; canDecide: boolean
 }
@@ -34,7 +35,8 @@ function Reply({ answer, controls, jump }: { answer: Answer; controls: Props; ju
   const { text, cites, next } = reply.args
   const separate = question && text.endsWith(question) ? question : ''
   return <section className="p1-reply">
-    <small>{source === 'program' ? '系统提示 · 程序生成' : '认知勘探'}</small>
+    <small>{source === 'program' ? '系统提示 · 程序生成' : '认知勘探'}
+      {controls.temporary === answer && ' · 本轮临时回复，刷新后不保留'}</small>
     <p>{separate ? text.slice(0, -separate.length).trimEnd() : text}
       {cites.map((ref, index) => {
         const cite = citations.find(c => c.ref === ref && c.allowed === true)
@@ -61,22 +63,23 @@ export function Chat(props: Props) {
   const [focus, jump] = useState<Focus>()
   const chat = pending.find(p => p.kind === 'chat')
   const event = chat && progress[chat.requestId]
+  const restore = useRef<HTMLButtonElement | null>(null)
   const mark = useRef<HTMLElement>(null)
   const end = useRef<HTMLDivElement>(null)
   const memoryIds = rights.cite ? selected.filter(id => snapshot.memories.some(m => m.id === id)) : []
   const readOnly = mode === 'readonly'
   useLayoutEffect(() => {
     if (mark.current) { mark.current.scrollIntoView({ block: 'center' }); mark.current.focus({ preventScroll: true }) }
-    else end.current?.scrollIntoView({ block: 'end' })
-  }, [focus, messages.length, answers.length, event])
-  const back = () => {
-    focus?.origin.scrollIntoView({ block: 'center' })
-    focus?.origin.focus({ preventScroll: true })
-    jump(undefined)
-  }
+    else if (restore.current?.isConnected) {
+      restore.current.scrollIntoView({ block: 'center' })
+      restore.current.focus({ preventScroll: true })
+      restore.current = null
+    } else end.current?.scrollIntoView({ block: 'end' })
+  }, [focus, messages.length, answers.length, event, props.temporary])
+  const back = () => { restore.current = focus?.origin ?? null; jump(undefined) }
   const send = () => {
     const text = draft.trim()
-    if (!text || chat || readOnly) return
+    if (!text || chat || readOnly || props.waiting) return
     jump(undefined)
     const memory = !features.memory ? {} : ignore ? { ignoreMemory: true } : memoryIds.length ? { memoryIds, expectedConsentVersion: consentVersion } : {}
     run('chat', { text, ...memory }, () => { choose([]); setDraft(''); setIgnore(false) })
@@ -92,7 +95,7 @@ export function Chat(props: Props) {
       </div>}
       {messages.map(message => {
         const { id, text, version } = message
-        const answer = answers.find(a => a.requestId === id)
+        const answer = answers.find(a => a.requestId === id) ?? (props.temporary?.requestId === id ? props.temporary : undefined)
         const cite = message === current && focus?.cite
         const editable = editing?.id === id && editing.version === version && !readOnly
         return <article key={id}>
@@ -116,18 +119,19 @@ export function Chat(props: Props) {
         </article>
       })}
       {chat && !answers.some(a => a.requestId === chat.requestId) && <div>
-        {!messages.some(m => m.id === chat.requestId) && <p className="p1-said">{'text' in chat ? String(chat.text) : draft}</p>}
+        {!messages.some(m => m.id === chat.requestId) && 'text' in chat && typeof chat.text === 'string' &&
+          <p className="p1-said">{chat.text}</p>}
         {event && ['answer_delta', 'reply'].includes(event.type) && event.text ? <p className="p1-reply" data-preview>{String(event.text)}</p> :
           <p role="status">{event?.type === 'reading_material' ? '正在读材料…' : event?.type === 'reset' ? '正在核对本轮状态…' : '正在整理…'}</p>}
       </div>}
       <div ref={end} />
     </div>
     {!readOnly && <form className="p1-composer" onSubmit={e => { e.preventDefault(); send() }}>
-      <div className="p1-input"><textarea rows={2} aria-label="你的消息" placeholder="写下此刻的问题…" disabled={!!chat}
+      <div className="p1-input"><textarea rows={2} aria-label="你的消息" placeholder="写下此刻的问题…" disabled={!!chat || props.waiting}
         value={chat ? '' : draft} onChange={e => setDraft(e.target.value)}
         onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }} />
         {chat ? <button type="button" onClick={() => run('chat_cancel', { targetRequestId: chat.requestId })}>停止</button> :
-          <button className="p1-primary" disabled={!draft.trim()}>发送<G name="up" size={17} /></button>}</div>
+          <button className="p1-primary" disabled={!draft.trim() || props.waiting}>发送<G name="up" size={17} /></button>}</div>
       {features.memory && (rights.recommend || !!memoryIds.length) && <label className="p1-check">
         <input type="checkbox" checked={ignore} onChange={e => setIgnore(e.target.checked)} />
         本次忽略记忆{memoryIds.length > 0 && !ignore ? `（已选 ${memoryIds.length} 条）` : ''}</label>}

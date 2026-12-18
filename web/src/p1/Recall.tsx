@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { Controls } from './App'
 import type { Memory, Message, Rights } from './types'
 
-type Props = Controls & { excerpt?: Message; selected: string[]; choose: (ids: string[]) => void }
+type Props = Controls & { excerpt?: string; selected: string[]; choose: (ids: string[]) => void }
 const choices = [
   ['excerpt', '本轮允许摘录我选中的原话'], ['retain', '允许保留我确认的记忆'],
   ['recommend', '允许后续对话主动使用并标出处'], ['cite', '允许本轮引用我选中的条目'],
@@ -52,7 +52,7 @@ function Excerpt({ source, old, controls, close }: { source: Message; old?: Memo
 export function Recall(p: Props) {
   const { snapshot, mode, run, selected, choose, openChat, excerpt } = p
   const { memories, messages, features, boundaries, consentVersion, rights } = snapshot
-  const [sourceId, pick] = useState(excerpt?.id)
+  const [sourceId, pick] = useState(excerpt)
   const [correction, correct] = useState<string>()
   const [remove, deleting] = useState<string>()
   const [range, scope] = useState('original')

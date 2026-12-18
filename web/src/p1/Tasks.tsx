@@ -38,19 +38,25 @@ function Plan({ controls, migrate }: { controls: Props; migrate?: Task }) {
 }
 function Resume({ controls, task }: { controls: Controls; task: Task }) {
   const [text, set] = useState('')
+  const [selected, choose] = useState<string[]>([])
   const { runId, runVersion, pause } = task
   if (!pause) return null
   const permission = pause.action === 'request_permission'
   return <div>
     {permission ? <>
       <PermissionNote value={pause.payload} />
-      <button onClick={() => controls.grant(pause.payload)}>查看授权范围</button>
-      <small>请先单独完成授权。继续执行不会代你授予权限。</small>
+      {pause.payload.purpose !== 'search' && <button onClick={() => controls.grant(pause.payload)}>查看授权范围</button>}
+      <small>继续仅允许本次暂停时列出的请求。其他权限仍需单独授予。</small>
     </> : <>
-      <label>{pause.payload.question}<input value={text} onChange={e => set(e.target.value)} /></label>
+      <label>{pause.payload.question}<input value={text} onChange={e => { choose([]); set(e.target.value) }} /></label>
       <small>{pause.payload.why}</small>
-      {pause.payload.options.map(option => <button key={option.text} onClick={() =>
-        set(value => pause.payload.multi && !option.exclusive && value ? value + '、' + option.text : option.text)}>{option.text}</button>)}
+      {pause.payload.options.map(option => <button key={option.text} aria-pressed={selected.includes(option.text)} onClick={() => {
+        const keep = pause.payload.options.filter(o => !o.exclusive && selected.includes(o.text)).map(o => o.text)
+        const next = selected.includes(option.text) ? selected.filter(v => v !== option.text)
+          : pause.payload.multi && !option.exclusive ? [...keep, option.text] : [option.text]
+        choose(next)
+        set(next.join('、'))
+      }}>{option.text}</button>)}
     </>}
     <button disabled={!!controls.pending.length || !permission && !text.trim()} onClick={() => controls.run('task_resume',
       { runId, runVersion, ...(permission ? { approved: true } : { text: text.trim() }) })}>确认继续</button>
