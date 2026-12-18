@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { createMemoryRanker } from '../../../memory/src/index.ts'
+import { createMemoryRanker, type Invalidate, type Ranker } from '../../../memory/src/index.ts'
+import { keyword } from '../../../memory/test/support.ts'
 import { onnxEncoder } from '../../../retrieval/src/index.ts'
 import { blind, HOLDOUT_V2_SHA256, load, loadHoldoutV2, splits, type Person } from './corpus.ts'
 import { run } from './replay.ts'
@@ -13,6 +15,34 @@ import { enforce, join as pair, metrics, type Sample } from './score.ts'
 export const VECTOR_ARMS = ['memory-keyword', 'memory-vector', 'memory-rrf', 'file', 'memory-bm25'] as const
 export type VectorArm = typeof VECTOR_ARMS[number]
 export type DatasetName = 'holdout-v2' | 'orig-120' | 'orig-holdout'
+const SEED = 20261218
+
+// 排序同分时会比较事实 ID。不同进程写入的 UUID 不同，仅在离线排序端口做可逆映射。
+// 顺序只取决于该人各次可见候选的首次出现次序，与分数、标签和臂名无关。
+export function stableIds(owner: string, rank: Ranker, notify?: Invalidate) {
+  const aliases = new Map<string, string>()
+  const ranker: Ranker = async (text, items) => {
+    const current = new Map<string, string>()
+    const renamed = items.map(item => {
+      if (!aliases.has(item.id)) {
+        aliases.set(item.id, createHash('sha256').update(JSON.stringify([SEED, owner, aliases.size])).digest('hex'))
+      }
+      const id = aliases.get(item.id)!
+      current.set(id, item.id)
+      return Object.freeze({ ...item, id })
+    })
+    return (await rank(text, Object.freeze(renamed))).map(id => {
+      assert.ok(current.has(id), '排序器返回了不可见 ID')
+      return current.get(id)!
+    })
+  }
+  const invalidate: Invalidate = async event => {
+    // 未进入过候选集的 ID 不可能已在缓存中。
+    const factIds = event.factIds.flatMap(id => aliases.get(id) ?? [])
+    await notify?.({ ...event, factIds })
+  }
+  return { ranker, invalidate }
+}
 
 function loadDataset(name: DatasetName): Person[] {
   if (name === 'holdout-v2') return loadHoldoutV2()
@@ -50,6 +80,20 @@ export interface WorkerPayload {
   samples: Sample[]
 }
 
+// 只输出整人重抽样的充分统计量，按冻结顺序配对，不落原话、用户或来源 ID。
+function totals(sample: Sample) {
+  const m = metrics([sample])
+  const rows = sample.observations
+  const answerable = rows.filter(r => !r.query.refuse).length
+  return {
+    answerable, recallSum: m.recall3 * answerable,
+    returned: m.returned, correct: Math.round(m.provenance * m.returned),
+    queries: m.queries, wrongTime: Math.round(m.wrongTime * m.queries),
+    refused: rows.filter(r => r.query.refuse && !r.actual.hits.length).length,
+    refusalErrors: rows.filter(r => r.query.refuse !== !r.actual.hits.length).length,
+  }
+}
+
 async function runWorker(dataset: DatasetName, arm: VectorArm, threads: number): Promise<WorkerPayload> {
   const people = loadDataset(dataset)
   const timelines = people.map(blind)
@@ -78,14 +122,11 @@ async function runWorker(dataset: DatasetName, arm: VectorArm, threads: number):
       let output
       if (arm === 'file') {
         output = await run('file', p, twin, dir, { onQueryMs: ms => latencies.push(ms) })
-      } else if (arm === 'memory-keyword') {
-        output = await run('memory', p, twin, dir, { onQueryMs: ms => latencies.push(ms) })
       } else {
         const mode = arm === 'memory-vector' ? 'vector' : arm === 'memory-rrf' ? 'rrf' : 'lexical'
-        const ranker = createMemoryRanker(handle ? handle.encoder : dummyEncoder, { mode })
+        const ranker = arm === 'memory-keyword' ? null : createMemoryRanker(handle ? handle.encoder : dummyEncoder, { mode })
         output = await run('memory', p, twin, dir, {
-          ranker: ranker.rank,
-          invalidate: ranker.invalidate,
+          ...stableIds(p.owner, ranker?.rank ?? keyword, ranker?.invalidate),
           onQueryMs: ms => latencies.push(ms),
         })
       }
@@ -122,16 +163,19 @@ async function runWorker(dataset: DatasetName, arm: VectorArm, threads: number):
 type MetricKey = 'recall3' | 'refusalF1' | 'provenance' | 'wrongTime'
 const METRIC_KEYS: readonly MetricKey[] = ['recall3', 'refusalF1', 'provenance', 'wrongTime']
 
-function pairedBootstrap(byArm: Record<VectorArm, Sample[]>, resamples = 2000, seed = 20261218) {
+function pairedBootstrap(byArm: Record<VectorArm, Sample[]>, resamples = 2000, seed = SEED) {
   const n = byArm['memory-keyword'].length
+  const users = byArm['memory-keyword'].map(s => s.observations[0].owner)
+  assert.equal(new Set(users).size, n)
+  for (const arm of VECTOR_ARMS) assert.deepEqual(byArm[arm].map(s => s.observations[0].owner), users)
   const rand = mulberry32(seed)
   const draws: number[][] = Array.from({ length: resamples }, () =>
     Array.from({ length: n }, () => Math.floor(rand() * n)),
   )
 
-  const boot: Record<VectorArm, Record<MetricKey, number[]>> = Object.fromEntries(
+  const boot: Record<string, Record<MetricKey, number[]>> = Object.fromEntries(
     VECTOR_ARMS.map(arm => [arm, { recall3: [], refusalF1: [], provenance: [], wrongTime: [] }]),
-  ) as Record<VectorArm, Record<MetricKey, number[]>>
+  )
 
   for (const idx of draws) {
     for (const arm of VECTOR_ARMS) {
@@ -182,7 +226,8 @@ if (import.meta.main) {
     process.stdout.write(JSON.stringify(payload) + '\n')
   } else {
     const outArg = process.argv.find(a => a.startsWith('--out='))?.slice('--out='.length)
-    const datasets: DatasetName[] = ['holdout-v2', 'orig-120', 'orig-holdout']
+    // 原 30 问已包含在 120 问内，不重复跑同一子集。
+    const datasets: DatasetName[] = ['holdout-v2', 'orig-120']
     const report: Record<string, unknown> = {
       holdoutV2Sha256: HOLDOUT_V2_SHA256,
       threads,
@@ -203,8 +248,9 @@ if (import.meta.main) {
         armsOut[arm] = summary
         samplesByArm[arm] = samples
       }
-      const bootstrap = pairedBootstrap(samplesByArm, 2000, 20261218)
-      datasetReports[ds] = { arms: armsOut, bootstrap }
+      const bootstrap = pairedBootstrap(samplesByArm)
+      const byUser = Object.fromEntries(VECTOR_ARMS.map(arm => [arm, samplesByArm[arm].map(totals)]))
+      datasetReports[ds] = { arms: armsOut, bootstrap, byUser }
     }
     report.datasets = datasetReports
     const text = JSON.stringify(report, null, 2) + '\n'
