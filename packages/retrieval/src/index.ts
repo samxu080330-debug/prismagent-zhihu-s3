@@ -13,3 +13,4 @@ export {
   type OnnxEncoderHandle, type OnnxEncoderOptions,
 } from './onnx.ts'
 export type { Encoder, Hit, Material, Ranked, Transient, Scope, QueryOptions, SearchResult, Reranker } from './types.ts'
+export { migrateRetrieval } from './migrate.ts'

@@ -38,3 +38,38 @@ test('MySQL 记忆仅本人可写，跨事项撤权即失效，失败补投只�
   await assert.rejects(store.claim({scope:other,runId:value.runId,expectedVersion:value.version},'worker',5000))
   await store.setGrantVersion(other,run.grantVersion + 1,run.grantVersion + 2)
 })
+
+test('本人单轮选择与推荐分权，原件被编辑或切题后共享原文也不可再用', async t => {
+  const db = connect()
+  t.after(() => db.destroy())
+  await migrateMemory(db)
+  const session = {tokenHash:createHash('sha256').update(randomUUID()).digest('hex')}
+  await createGuest(db,session)
+  const { owner_id:userId } = await db.selectFrom('guest_session').select('owner_id').where('token_hash','=',session.tokenHash).executeTakeFirstOrThrow()
+  const s = {userId,matterId:'a',topicRevision:1}
+  const text = '我喜欢清晨'
+  await changeMatter(db,session,randomUUID(),{kind:'open',matterId:'a',messageId:'m',text})
+  const remember = memoryBinding(db,session,s,'m')
+  await memoryCommand(remember,{kind:'memory_grant',expectedConsentVersion:0,rights:{...denied,excerpt:true,retain:true,cite:true}})
+  await memoryCommand(remember,{kind:'memory_save',messageId:'m',sourceVersion:1,quote:text,expectedConsentVersion:1,shared:true})
+  const selected = {memoryIds:(await remember.review()).map(f => f.id),expectedConsentVersion:1}
+  assert.equal((await recallMemory(remember,s,text)).length,0)
+  const seen = await recallMemory(remember,s,text,selected)
+  assert.equal(seen.length,1)
+  await assert.rejects(recallMemory(memoryBinding(db,session,s,'new'),s,text,selected))
+  const other = {...s,matterId:'b'}
+  await changeMatter(db,session,randomUUID(),{kind:'open',matterId:'b',messageId:'z',text:'问题'})
+  const there = memoryBinding(db,session,other,'z')
+  const rights = {...denied,excerpt:true,cite:true,retain:true,recommend:true}
+  await remember.grant(1,rights)
+  await there.grant(2,rights)
+  const shared = await recallMemory(there,other,text)
+  assert.equal(shared.length,1)
+  const switchTo = (topic:number) => db.updateTable('matter').set({topic}).where('owner_id','=',userId)
+    .where('matter_id','=','a').execute()
+  await switchTo(2)
+  assert.equal((await recallMemory(there,other,text)).length,0)
+  await switchTo(1)
+  await changeMatter(db,session,randomUUID(),{kind:'edit',matterId:'a',topic:1,expectedVersion:1,messageId:'m',sourceVersion:1,text:'已更正'})
+  assert.equal(await validMemories(there,[shared[0].evidence!],Date.now()),false)
+})
