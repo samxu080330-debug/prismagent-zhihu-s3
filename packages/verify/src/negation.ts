@@ -1,22 +1,21 @@
 import type { CheckFinding, EvidenceSpan, ResolvedEvidence, TextSpan } from './types.ts'
 import { lexicalScore, splitClauses, type SpanSegment } from './window.ts'
 
-// Mask comparators, concessives, non-negating idioms, double negations, and attributive prefixes before scanning polarity.
+// Mask comparators, concessives, non-negating idioms, and double negations before scanning polarity.
 const NON_NEG_MASK_RE = new RegExp(
   [
     '(?:不得超过|不可超过|不能超过|不得少于|不得低于|不能少于|不能低于|不超过|不少于|不低于|不多于|不高于|不小于|不大于|不足|不满|未满|不到|未达)',
     '(?:并非不|并非没|并非无|并非未|不是不|不是没|不能不|不得不|不可不|无不|无一不|没有不|不会不)',
     '(?:不仅|不只|不但|不止|不过|不限|不错|不同|不等|不定|不便|无条件|无论|无限|无缝|无上限|无门槛)',
-    '(?:非人为|非质量|非主观|非故意|未绝育|未成年|未报名)',
   ].join('|'),
   'g',
 )
 
 const NEG_TRIGGER_RE =
-  /禁止|严禁|不得|不可以|不可|不能|不允许|不准|不予|不再|不提供|不支持|不接受|不受理|不包含|不含|不计入|不算|不享受|不适用|不开放|不退还|不退|不收取|不收费|不另收|不参与|不办理|不在|无法|无权|无需|不需要|不必|不用|免收|免交|免缴|免除|没有|没能|未能|尚未|并未|并非|绝非|而非|不是|闭馆|封闭|暂停|取消|停办|停止|拒绝|作废|失效|废止|否决|不[能可会要准许得予再退含收办行用受给在属]/g
+  /禁止|严禁|不得|不可以|不可|不能|不允许|不准|不予|不再|不提供|不支持|不接受|不受理|不包含|不含|不计入|不算|不享受|不适用|不开放|不退还|不退|不收取|不收费|不另收|不参与|不办理|不在|无法|无权|无需|不需要|不必|不用|免收|免交|免缴|免除|没有|没能|未能|尚未|并未|并非|绝非|而非|不是|封闭|暂停|取消|停办|停止|拒绝|作废|失效|废止|否决|不[能可会要准许得予再退含收办行用受给在属]/g
 
-const FREE_RE = /免费|免收|免交|免缴|免押|免停|免除/
-const PAID_RE = /另付费|另计费|单独计费|按[^，。；]{0,6}价[^，。；]{0,4}(?:结算|购票|计费|收费)|须付费|需付费|另付|另收|收取[^，。；]{0,6}费/
+const FREE_RE = /免费|免收|免交|免缴|免除/
+const PAID_RE = /另付费|另计费|单独计费|按[^，。；]{0,6}价[^，。；]{0,4}(?:结算|计费|收费)|须付费|需付费|另付|另收|收取[^，。；]{0,6}费/
 
 export interface PolarityInfo {
   readonly negative: boolean

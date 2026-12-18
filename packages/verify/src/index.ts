@@ -228,3 +228,35 @@ export function verifyClaims(
 ): ClaimVerdict[] {
   return claims.map(claim => verifyClaim(claim, snapshot, options))
 }
+
+// P1.8 §4 的只读端口。上游负责权限复验、G5 和切段，只交付本段获准的原文片段。
+export type ClaimChecker = (input: {
+  segment: { text: string; cites: readonly string[] }
+  evidences: readonly (EvidenceSource & { ref: string; quote?: string })[]
+  signal: AbortSignal
+}) => Promise<{
+  verdict: Exclude<Verdict, 'non_factual'> | 'preference'
+  flaggedSpans?: readonly { start: number; end: number }[]
+}>
+
+export const claimChecker: ClaimChecker = async ({ segment, evidences, signal }) => {
+  signal.throwIfAborted()
+  const snapshot = new Map<string, EvidenceSource & { quote?: string }>()
+  for (const evidence of evidences) {
+    if (snapshot.has(evidence.ref)) return { verdict: 'insufficient' }
+    snapshot.set(evidence.ref, evidence)
+  }
+  const cites = []
+  for (const ref of segment.cites) {
+    const source = snapshot.get(ref)
+    if (!source) return { verdict: 'insufficient' }
+    cites.push({ ref, quote: source.quote ?? source.text })
+  }
+  const result = verifyClaim({ id: 'segment', text: segment.text, cites }, snapshot)
+  if (result.verdict === 'non_factual') return { verdict: 'preference' }
+  if (result.verdict === 'supported') return { verdict: result.verdict }
+  // 不回送证据原文或定位片段，只标出交付正文内的 UTF-16 区间。
+  const flaggedSpans = result.findings.flatMap(({ claimSpan }) =>
+    claimSpan ? [{ start: claimSpan.start, end: claimSpan.end }] : [])
+  return { verdict: result.verdict, flaggedSpans }
+}

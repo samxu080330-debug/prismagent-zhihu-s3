@@ -152,8 +152,8 @@ export function perturbTime(text: string): string | null {
 
   // 7. Scoped initial/relative time window
   if (/仅前\d+年内/.test(text)) return text.replace(/仅前\d+年内/, '终身全程')
-  if (/开课前\d+天内/.test(text)) return text.replace(/开课前\d+天内/, '开课后随时')
-  if (/签收后\d+小时内/.test(text)) return text.replace(/签收后\d+小时内/, '全年随时')
+  if (/前\d+天内/.test(text)) return text.replace(/前\d+天内/, '后随时')
+  if (/后\d+小时内/.test(text)) return text.replace(/[\u4e00-\u9fff]{0,2}后\d+小时内/, '全年随时')
 
   return null
 }
