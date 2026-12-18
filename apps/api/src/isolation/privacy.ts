@@ -1,18 +1,34 @@
 import { sql } from 'kysely'
-import { DataError, decisionData, type Db } from '@prism/db'
+import { DataError, type Db } from '@prism/db'
+import type { Decision } from '@prism/contracts/decision'
+import type { commands } from '../routes/commands.ts'
 import { retention, type lifecycle } from './lifecycle.ts'
 import { evaluation, type Matter } from './purge.ts'
 import { targetKey } from './journal.ts'
 
 type Lifecycle = Awaited<ReturnType<typeof lifecycle>>
+export type Snapshot = ReturnType<typeof commands>['snapshot']
+
+// A history link can be viewed read-only after consent is revoked. It must
+// not create a new exportable copy or a comparison against a hidden version.
+function activeDecision(item?: Decision) {
+  if (!item) return
+  const {config,values,corrections,draft,board,research,comparison,references} = item
+  const versions = item.versions.filter(v=>!v.readOnly)
+  const scenarios = item.scenarios.filter(s=>!s.readOnly)
+  const visible = comparison && [comparison.leftId,comparison.rightId].every(id=>versions.some(v=>v.id===id))
+  return {config,values,corrections,draft,board,research,scenarios,references,versions,comparison:visible ? comparison:undefined}
+}
 
 // Export user-authored data and approved results. Never serialize an entire
 // session, checkpoint, review sample, billing record, or model input.
 export async function privacy(
   db: Db, key: Matter, life: Lifecycle, download = false,
+  project?: (tx:Db,topic:number) => ReturnType<Snapshot>,
 ) {
   const { owner, matter } = key
-  return db.transaction().setIsolationLevel('repeatable read').execute(async tx => {
+  return db.transaction().setIsolationLevel('read committed').execute(async tx => {
+    await tx.selectFrom('principal').select('owner_id').where('owner_id','=',owner).forUpdate().executeTakeFirstOrThrow()
     await life.readable(tx,owner,matter)
     const where = sql`owner_id=${owner} and matter_id=${matter}`
     const { rows: [item] } = await sql<{version:number,topic:number,active_at:number}>`
@@ -40,35 +56,21 @@ export async function privacy(
       join retrieval_source d using(scope_id,source_id,source_version)
       where s.owner_id=${owner} and s.matter_id=${matter} and h.revoked_at is null and h.deleted_at is null
         and d.valid_from<=${Date.now()} and (d.valid_to is null or d.valid_to>${Date.now()})`.execute(tx)
-    const { rows: facts } = await sql<{payload:string}>`select payload from memory_fact where ${where}`.execute(tx)
-    const { rows: archives } = await sql<{payload:string}>`select payload from memory_decision where ${where}`.execute(tx)
-    const contents = (rows: {payload:string}[]) => rows.map(row => {
-      const { owner, ...item } = JSON.parse(row.payload)
-      return item
-    })
     const { rows: candidates } = await sql`select topic,candidate_id id,version,status,claim,quote,message_id,source_version
       from candidate where ${where}`.execute(tx)
     const { rows: ledger } = await sql`select topic,object_key,revision,part,matter_version from ledger_revision
       where ${where}`.execute(tx)
-    const { rows: steps } = await sql<{topic:number,result:string}>`select r.topic,s.result from agent_run r
-      join run_step s using(run_id) where r.owner_id=${owner} and r.matter_id=${matter}
-      and r.status='done' and s.winner is not null and s.result is not null and json_valid(s.result)
-      order by r.expected_matter_version,s.step_no`.execute(tx)
-    const answers = steps.flatMap(({ topic,result }) => {
-      const row = JSON.parse(result)
-      const actions: {kind:string,payload:unknown}[] = row?.update?.actions ?? row?.actions ?? []
-      return actions.filter(a => a.kind === 'answer' || a.kind === 'report').map(a => ({ topic,kind:a.kind,body:a.payload }))
-    })
-    const decision = await decisionData(tx,owner,matter)
-    const { rows: states } = await sql<{topic:number,payload:string}>`select topic,payload from decision_state where ${where}`.execute(tx)
-    const working = states.map(({ topic,payload }) => {
-      const { config,values,corrections,draft,board,research,scenarios,comparison } = JSON.parse(payload)
-      return { topic,config,values,corrections,draft,board,research,scenarios,comparison }
-    })
+    // Use precisely the live view for all derived content. Raw checkpoints
+    // may include revoked evidence or out-of-date interpretations.
+    const view = await project?.(tx,item.topic)
+    const decision = activeDecision(view?.extensions?.decision as Decision | undefined)
+    const tasks = view?.tasks.filter(t=>t.status==='done' || t.status==='partial')
+      .map(({status,report,plan})=>({status,report,plan}))
     checkVisible(life,key)
     return {
-      ...result, matterId: matter, topic:item.topic, messages, candidates, ledger, materials,
-      memories: contents(facts), archives: contents(archives), answers, decision: { ...decision,working },
+      ...result, matterId: matter, topic:item.topic, messages, candidates, ledger,
+      materials: view && !view.features.retrieval ? [] : materials, memories:view?.memories ?? [],
+      answers:view?.answers ?? [], tasks:tasks ?? [], decision,
     }
   })
 }

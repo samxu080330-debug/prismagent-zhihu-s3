@@ -156,6 +156,16 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
         })
         if (before) await persist(trx, key, before, state)
         if (gate) checkGate(gate,owner_id,scope.matterId,write)
+        if (before && gate?.remember) for (const event of state.erasures.slice(before.erasures.length)) {
+          for (const fact of before.facts) {
+            const kind = event.originals.includes(fact.id) ? 'fact' : event.copies.includes(fact.id) ? 'sharing' : null
+            if (kind) await gate.remember(trx,owner_id,fact.scope.matterId,fact.scope.topic,kind,fact.id)
+          }
+          for (const id of new Set(event.decisions.map(d=>d.id))) {
+            const decision = before.decisions.find(d=>d.id===id)
+            if (decision) await gate.remember(trx,owner_id,decision.scope.matterId,decision.scope.topic,'archive',id)
+          }
+        }
         return structuredClone(result)
       }
       return db.isTransaction ? apply(db) : db.transaction().setIsolationLevel('read committed').execute(apply)
@@ -198,6 +208,38 @@ export async function purgeMemory(db: Db, owner_id: string, matterId: string) {
     })
     for (const p of next.profiles) if (p.pending && local(p.pending)) p.pending = null
     await persist(db, key, old, next)
+    removed.push(...ids)
+  }
+  return removed
+}
+
+// Re-apply opaque item deletions to an older backup under its visitor lock.
+// Shared copies can be withdrawn without deleting the visitor's original fact.
+export async function replayMemoryDeletion(db:Db,owner_id:string,matterId:string,topic:number,
+  kind:'fact'|'sharing'|'archive',matches:(id:string)=>boolean) {
+  if (!db.isTransaction) throw new Error('need_owner_transaction')
+  const {rows}=await sql<Key>`select owner_id,domain_id,purpose_id from memory_head
+    where owner_id=${owner_id} order by domain_id,purpose_id for update`.execute(db)
+  const removed:string[]=[]
+  for (const key of rows) {
+    const old=await load(db,key)
+    const local=(row:{scope:{matterId:string,topic:number},id:string}) =>
+      row.scope.matterId===matterId && row.scope.topic===topic && matches(row.id)
+    const facts=kind==='archive'?[]:closure(old.facts,new Set(old.facts.filter(local).map(f=>f.rootId)))
+    const ids=new Set(facts.map(f=>f.id))
+    const linked=new Set(old.decisions.filter(d=>kind==='archive' && local(d) || d.factIds.some(id=>ids.has(id))).map(d=>d.id))
+    if (!ids.size && !linked.size) continue
+    const decisions=old.decisions.filter(d=>linked.has(d.id)).map(({id,revision})=>({id,revision}))
+    const next=structuredClone(old)
+    if (kind==='sharing') {
+      for (const f of next.facts) if (ids.has(f.id)) f.shared=false
+    } else next.facts=next.facts.filter(f=>!ids.has(f.id))
+    next.decisions=next.decisions.filter(d=>!linked.has(d.id))
+    next.version++
+    next.tick++
+    withdraw(next.profiles,{eventId:'',owner:owner_id,domain:key.domain_id,purpose:key.purpose_id,
+      scope:{matterId,topic},reason:'delete',consentVersion:next.version,targets:[],factIds:[...ids],decisions})
+    await persist(db,key,old,next)
     removed.push(...ids)
   }
   return removed

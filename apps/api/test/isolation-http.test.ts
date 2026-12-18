@@ -9,6 +9,7 @@ import type { ApiOptions } from '../src/routes/types.ts'
 import { base, command, enter, http, pathFor, stream, task } from '../testing/beta-http.ts'
 import { invite, isolated, origin } from '../testing/isolation.ts'
 import { plan } from '../testing/pressure.ts'
+import { linkedDecisions, scenes } from '../testing/linked-decisions.ts'
 
 const [first,second] = plan.erase.messages
 function latch() {
@@ -103,6 +104,12 @@ test('privacy HTTP checks the owner and version, deletes while streaming and nev
   assert.equal((await post({...del,expectedVersion:1,extra:true},'/delete')).status,400)
   assert.equal((await post('{"requestId":"a","requestId":"b","expectedVersion":1,"confirm":true}','/delete')).status,400)
   assert.equal((await http(host,root+'/delete',{...other,body:{...del,expectedVersion:1}})).status,404)
+  const page = audit.replace('/traces?', '/inspection?')
+  const inspector = await stream(host,page,owner)
+  assert.equal(inspector.statusCode,200)
+  let auditText = ''
+  for await (const chunk of inspector) auditText+=String(chunk)
+  assert.ok(auditText.includes('获准评测副本 1 条') && !auditText.includes(first))
   const events = await stream(host,root+'/events',owner)
   assert.equal(events.statusCode,200)
   const chunks: string[] = []
@@ -124,6 +131,7 @@ test('privacy HTTP checks the owner and version, deletes while streaming and nev
   assert.equal((await post(del,'/delete')).status,204)
   for (const suffix of ['','/privacy','/export','/events']) assert.equal((await get(suffix)).status,404)
   assert.equal((await http(host,audit,owner)).status,404)
+  assert.equal((await http(host,page,owner)).status,404)
   assert.equal((await post(original)).status,404)
   assert.equal((await post(command('chat',0,{text:'再次打开'}))).status,404)
   const {rows} = await sql`select 1 from matter_message where matter_id=${matter}
@@ -161,6 +169,7 @@ test('an atomic read-only switch preserves a paused task, a committed edit and a
   assert.equal((await get('/export')).body.readonly,true)
   assert.equal((await get('/task/'+waiting.runId)).body.status,'paused')
   assert.equal((await http(host,old,owner)).status,404)
+  assert.equal((await post({approved:true},'/evaluation')).status,503)
   assert.equal(calls,before)
   const {rows} = await sql`select 1 from prism_p1.matter where matter_id=${matter}`.execute(db)
   assert.equal(rows.length,0)
@@ -169,4 +178,103 @@ test('an atomic read-only switch preserves a paused task, a committed edit and a
   assert.equal((await get()).body.activeTask.runId,waiting.runId)
   assert.equal((await send(command('task_resume',2,{runId:waiting.runId,runVersion:waiting.runVersion,approved:true}))).status,'done')
   assert.ok(calls>before)
+})
+
+test('another matter cannot export a revoked history copy or recover it after source deletion',async t=>{
+  const {host,owner,db}=await fixture(t)
+  const {source,target,copyId,label}=await linkedDecisions(host,owner)
+  const get = async ()=>(await http(host,target.path,owner)).body.extensions.decision
+  const file = async ()=>(await http(host,target.path+'/export',owner)).body.decision
+  const before = await get()
+  assert.ok(before.versions.some((v:{id:string,readOnly:boolean})=>v.id===copyId && v.readOnly))
+  const visible=await file()
+  assert.equal(visible.versions.length,1)
+  assert.equal(visible.versions[0].id,target.saved)
+  assert.ok(!JSON.stringify(visible).includes(label))
+  assert.equal((await http(host,source.path+'/delete',{...owner,body:{
+    requestId:randomUUID(),expectedVersion:source.version(),confirm:true,
+  }})).status,204)
+  assert.ok(!JSON.stringify(await get()).includes(label))
+  assert.ok(!JSON.stringify(await file()).includes(label))
+  const {rows}=await sql`select 1 from decision_state where matter_id=${target.matter} and payload like ${'%'+label+'%'}
+    union all select 1 from decision_reference where source_matter_id=${source.matter}
+    union all select 1 from decision_version where version_id in (${source.saved},${copyId})`.execute(db)
+  assert.equal(rows.length,0)
+})
+
+test('revoked and expired materials disappear from the live snapshot, export, replay and internal audit',async t=>{
+  const {host,owner,send,get,post,server,db,matter}=await fixture(t)
+  const {text,config,material}=scenes[0]
+  await send(command('decision_init',0,{text,config}))
+  const upload = command('material_add',1,{text:material})
+  await send(upload)
+  const chat = command('chat',1,{text:'见习排班'})
+  const reply = await send(chat)
+  assert.ok(reply.citations.some((c:{kind:string})=>c.kind==='source'))
+  assert.ok(JSON.stringify((await get('/export')).body).includes(material))
+  await send(command('material_revoke',2,{id:upload.requestId}))
+  assert.equal((await send(chat)).source,'stale')
+  assert.ok(!JSON.stringify((await get('/export')).body).includes(material))
+  assert.ok(!JSON.stringify((await get()).body).includes(material))
+  assert.equal((await http(host,base+'/session',{...owner,method:'POST'})).status,204)
+  assert.ok(!JSON.stringify((await get('/export')).body).includes(material))
+  assert.ok(!JSON.stringify((await http(host,base+'/internal/traces?matterId='+matter,owner)).body).includes(material))
+  await send(command('material_delete',2,{id:upload.requestId}))
+  await send(command('material_add',2,{text:material}))
+  assert.ok(JSON.stringify((await get('/export')).body).includes(material))
+  await sql`update retrieval_source d join retrieval_scope s using(scope_id)
+    set d.recorded_at=${Date.now()-8*86_400_000} where s.matter_id=${matter}`.execute(db)
+  await server.sweep()
+  assert.ok(!JSON.stringify((await get('/export')).body).includes(material))
+  assert.equal((await get()).body.materials.length,0)
+  assert.equal((await post(upload)).status,200)
+  assert.equal((await get()).body.materials.length,0)
+})
+
+test('the sixth new session from one address waits, while the five existing sessions remain accessible',async t=>{
+  const {host,control}=await fixture(t)
+  const tokens = Array.from({length:20},invite)
+  control({stage:'pilot',invites:tokens.map(hash),operators:[]})
+  const address=ip()
+  const sessions=[]
+  for (const token of tokens.slice(0,5)) sessions.push(await enter(host,token,address))
+  const denied = await http(host,base+'/session',{token:tokens[5],ip:address})
+  assert.equal(denied.status,429)
+  assert.ok(Number(denied.headers['retry-after'])>0)
+  for (const visitor of sessions) assert.equal((await http(host,base+'/session',{...visitor,method:'POST'})).status,204)
+  assert.ok(await enter(host,tokens[5],ip()))
+})
+
+test('hot close settles an actual in-flight task receipt without projecting the late report',async t=>{
+  const pending = latch(), complete = latch()
+  let issued=0
+  const {control,send,post,db,matter,get}=await fixture(t,{
+    modelFor:()=>({
+      async *generate() {
+        issued++
+        pending.resolve()
+        await complete.promise
+        yield {type:'tool_call',index:0,callId:randomUUID(),name:'report',
+          argsJson:JSON.stringify({summary:'迟到的结果',findings:[],open_questions:[]})}
+        yield {type:'usage',providerRequestId:randomUUID(),usage:{inputMissTokens:41,inputHitTokens:0,outputTokens:2}}
+        yield {type:'done',stopReason:'tool_calls'}
+      },
+      discardReasoning(){},
+    }),
+  })
+  const {text,config}=scenes[0]
+  await send(command('decision_init',0,{text,config}))
+  const running=post(task())
+  await Promise.race([pending.promise,running.then(()=>assert.fail('no task dispatch'))])
+  control({enabled:false})
+  complete.resolve()
+  const final=await running
+  assert.ok(!JSON.stringify(final.body).includes('迟到的结果'))
+  assert.equal((await post(command('chat',1,{text:'关闭期间'}))).status,503)
+  assert.equal(issued,1)
+  const {rows}=await sql<{paid:number}>`select paid from attempt_receipt t join agent_run r using(run_id)
+    where r.matter_id=${matter}`.execute(db)
+  assert.equal(rows.length,1)
+  assert.equal(rows[0].paid,49)
+  assert.ok(!JSON.stringify((await get('/export')).body).includes('迟到的结果'))
 })

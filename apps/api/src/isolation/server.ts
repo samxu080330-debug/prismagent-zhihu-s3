@@ -8,13 +8,13 @@ import { access, issue, member, readControl, requireProxy, type BetaConfig, type
 import { Admission, deny, header } from './admission.ts'
 import { ratePersistence } from './journal.ts'
 import { lifecycle } from './lifecycle.ts'
-import { privacy, traces } from './privacy.ts'
+import { privacy, traces, type Snapshot } from './privacy.ts'
 
 type Observer = {scope: Scope, stop(): void}
 type Actor = Pick<Membership,'invite'|'version'|'ownerId'>
 const cancellations = new Set(['chat_cancel','task_cancel','decision_cancel'])
 const controlPath = /^\/api\/p1\/matters\/([\w-]{1,64})\/(privacy|export|delete|evaluation)$/
-const tracePath = /^\/api\/p1\/internal\/traces\?matterId=([\w-]{1,64})$/
+const tracePath = /^\/api\/p1\/internal\/(?:traces|inspection)\?matterId=([\w-]{1,64})$/
 
 async function confirmation(req: IncomingMessage) {
   if (header(req,'content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') deny(400,'invalid')
@@ -72,7 +72,7 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
   const canPublish = (scope: Scope) =>
     permitted(scope.userId,true) && !life.gate.sealed(scope.userId,scope.matterId)
 
-  async function open(req: IncomingMessage, res: ServerResponse): Promise<Session | 'handled'> {
+  async function open(req: IncomingMessage, res: ServerResponse, snapshot: Snapshot): Promise<Session | 'handled'> {
     res.setHeader('Referrer-Policy','no-referrer')
     const ip = requireProxy(req,config)
     const current = await member(db,req)
@@ -109,18 +109,25 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
       const {requestId,expectedVersion,confirm} = body
       if (Object.keys(body).length !== 3 || confirm !== true || typeof requestId !== 'string' ||
           !/^(?!__prism_)[\w-]{1,64}$/.test(requestId) || typeof expectedVersion !== 'number' ||
-          !Number.isSafeInteger(expectedVersion) || expectedVersion < 1) deny(400,'invalid')
+          !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) deny(400,'invalid')
       const done = await life.erase(key,{requestId,expectedVersion,confirm})
       res.writeHead(done ? 204 : 202).end()
       return 'handled'
     }
     if (req.method !== 'GET' || !['traces','privacy','export'].includes(action)) deny(404,'not_found')
     if (audit && !control.operators?.includes(current.invite)) deny(403,'permission')
-    const data = audit ? await traces(db,database,key,life) : await privacy(db,key,life,action === 'export')
+    const data = audit ? await traces(db,database,key,life) : await privacy(db,key,life,action === 'export',
+      (tx,topic) => snapshot({db:tx,session:current.session,scope:{userId:owner,matterId:matter,topicRevision:topic}}))
     if (!canRead(owner,matter)) throw new DataError('not_found')
     if (audit && !readControl(controlFile).operators?.includes(current.invite)) deny(403,'permission')
     if (action === 'export') res.setHeader('Content-Disposition','attachment; filename="prism-export.json"')
-    respond(res,data)
+    if (audit && path.startsWith('/api/p1/internal/inspection?') && 'traces' in data) {
+      res.setHeader('Content-Security-Policy',"default-src 'none'; frame-ancestors 'none'; base-uri 'none'")
+      res.writeHead(200,{'Content-Type':'text/html; charset=utf-8'}).end(
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>访问复核</title><main>'+
+        '<h1>本人事项访问复核</h1><p>近期调用记录 '+data.traces.length+' 条，获准评测副本 '+
+        data.reviews.length+' 条。</p></main></html>')
+    } else respond(res,data)
     return 'handled'
   }
 
