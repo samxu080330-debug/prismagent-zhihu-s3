@@ -9,7 +9,7 @@ import {
   type Source as GrantSource,
 } from '@prism/search-mcp'
 import { readMaterial } from '../adapters/materials.ts'
-import type { CommandContext, Options } from './types.ts'
+import type { TaskContext, Options } from './types.ts'
 
 const original = {start_index:0,max_length:1000}
 const sites = {'alpha.example':'alpha','beta.example':'beta'} as const
@@ -20,7 +20,7 @@ function example(provider:'alpha'|'beta') {
 }
 
 interface Input {
-  run:RunRecord, runs:RunStore, ctx:CommandContext, signal:AbortSignal, providers:Options['providers']
+  run:RunRecord, runs:RunStore, ctx:TaskContext, signal:AbortSignal, providers:Options['providers']
   current():Promise<void>
   approval:Research, keep:number
 }
