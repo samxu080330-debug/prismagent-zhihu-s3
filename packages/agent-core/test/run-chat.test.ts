@@ -251,3 +251,16 @@ test('内部编号仅剥离本轮已分配的 [mN]，两臂共用材料和非选
   assert.deepEqual(p.sent.body[0].system.split('\n').slice(0,-1),b.sent.body[0].system.split('\n').slice(0,-1))
   assert.match(p.sent.body[0].system,/不要写进给用户看的正文/)
 })
+
+test('D2 任一步授权读取后都须把关，即使旁路没有风险也不得自由直发', async () => {
+  const data = [...rows, {...row, id:'source-1', kind:'source' as const, purpose:'decision', allowed:true, text:'材料内容'}]
+  for (const read of [reads[0], tools(call('read_source', {ref:'s1'}))]) {
+    const f = await play(data, [read, answer('第一段。', '第二段。')])
+    assert.equal(f.stats?.tier, 'guarded')
+    assert.equal(f.guards.length, 2)
+    assert.equal(f.final.budget.calls, 5)
+    assert.equal(f.final.status, 'done')
+    assert.ok(f.timeline.indexOf('settled:102') < f.timeline.indexOf('answer_delta'))
+    assert.ok(f.timeline.indexOf('settled:105') < f.timeline.lastIndexOf('answer_delta'))
+  }
+})

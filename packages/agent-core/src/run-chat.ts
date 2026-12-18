@@ -76,13 +76,13 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
     await turn.verify()
     try { await runs.renew(guardFor(run), Math.max(1,left()+1000)) }
     catch { invalid('stale_authority') }
+    turn.policy()
     if (interruption()) invalid(interruption())
   }
   async function show(turn: BoundTurn, segments: Segment[]) {
-    if (!segments.length) return
-    await check(turn)
     for (const {text} of segments) {
-      if (interruption()) invalid(interruption())
+      // 发布回调可能同步撤回授权。同批后段也须先重验版本、授权和租约。
+      await check(turn)
       if (!shown) { stats.firstVisibleMs = elapsed(); trace('first_visible') }
       shown += text
       input.publish?.({type:'answer_delta',text})
@@ -151,7 +151,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       let side: Side | undefined, early: Approval | undefined, preflight = false, rejected = false, closed = false
       let batchOnly = false
       let q = '', fq = '', rewriteProof = '', permission: Extract<Reply,{name:'request_permission'}> | undefined, next: {label:string, command:'open_lab'|'open_board'|'start_task'}[] = []
-      const guarded = () => !side || b.recent || chat.direct || side.stop_asking || !!(side.corrections.length || side.refusals.length || side.reopened.length)
+      const guarded = () => reads > 0 || !side || b.recent || chat.direct || side.stop_asking || !!(side.corrections.length || side.refusals.length || side.reopened.length)
       const checked = new Set<string>(), denied = new Set<string>()
       const clean = (s: string) => {
         const parts = splitToolMarkup(s,true)
@@ -166,9 +166,18 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         if (!src || side?.corrections.some(c => c.target_id === ref || c.slot && c.slot === b.corrections.find(x => x.source.objectKey === src.objectKey)?.slot)) return false
         try { if (!ref.startsWith('v')) side?.projected.cite(ref); return true } catch { return false }
       }
+      // 归因、引文可能分属相邻两段。只按实际可见前缀判定，不把已拒收的段当上下文。
+      function usable(seg: Segment, prefix: string, report: boolean) {
+        const reason = !seg.cites.every(current) ? 'invalid_citation' :
+          prefix && hasInvalidQuote(prefix + seg.text, b.originals) ? 'invalid_quote' : undefined
+        if (!reason) return true
+        if (report) cut(reason,seg.text,reason === 'invalid_citation' ? 'citation' : 'body')
+        return false
+      }
       function compose(segments: Segment[], question = ''): Approval {
         const sources = [...new Set(segments.flatMap(s => s.cites))].map(ref => ctx.citations.get(ref)!)
         const text = segments.map(s => s.text).join('') + (question && segments.length ? '\n' : '') + question
+        if (hasInvalidQuote(text,b.originals)) invalid('invalid_quote')
         const reply: Reply = permission ?? {name:'answer',args:{text,cites:sources.map(c => c.objectKey ?? c.id),...(next.length && {next})}}
         const ops = side?.ops.filter(o => !isReopen(o) || checked.has(o.refusal_id)) ?? []
         const limit = Math.min(turn.policy().remainingActions,17-run.budget.actions)
@@ -233,7 +242,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         if (!stream) return
         preview = preview.then(async () => {
           side = await sideJob
-          if (closed || interruption() || missing || !seg.cites.every(current)) return
+          if (closed || interruption() || missing || !usable(seg,shown,false)) return
           if (!guarded()) { await show(turn,[seg]); accepted.push(seg) }
           else if (!preflight && !batchOnly && remainingCalls() >= 3 && !chat.direct) {
             early = await review(102,[seg],true)
@@ -313,8 +322,10 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
           const c = native[0]
           if (c.name === 'request_permission') {
             const end = (await checkActions(turn,{invocation:ctx.invocation,calls:native})).end
-            if (end?.name !== 'request_permission' || !clean(end.args.reason)) invalid('invalid_tool')
-            permission = end
+            if (end?.name !== 'request_permission') invalid('invalid_tool')
+            const reason = clean(end.args.reason).trim()
+            if (!reason) invalid('invalid_tool')
+            permission = { ...end, args: { ...end.args, reason } }
           } else {
             uniqueKeys(c.argsJson)
             const a = JSON.parse(c.argsJson), ask = c.name === 'ask_user'
@@ -327,6 +338,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
             else next = links(a.next)
           }
         } else if (plain) {
+          if (result?.sawTool || result?.stop !== 'stop') invalid('invalid_tool')
           const text = clean(plain)
           if (text) raw.push({text,cites:[]})
           if (!chat.direct && d.receipt && !failure) invalid('missing_end')
@@ -337,11 +349,13 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       } catch (e) {
         if (!failure) { failure = {kind:'validation'}; code = codeOf(e) }
       }
-      const segs = raw.filter(s => {
-        if (s.cites.every(current)) return true
-        cut('invalid_citation',s.text,'citation')
-        return false
-      })
+      const segs: Segment[] = []
+      let prefix = ''
+      for (const s of raw) if (usable(s,prefix,true)) { segs.push(s); prefix += s.text }
+      if (q && prefix && hasInvalidQuote(prefix + '\n' + q,b.originals)) {
+        cut('invalid_quote',q,'question')
+        q = ''
+      }
       const canAsk = !permission && !side?.stop_asking && (p ? (!side || side.projected.review().askable.includes(choice.ref!)) &&
         !side?.corrections.some(c => c.slot === choice.key) : choice.mode === 'independent')
       stats.cancelledAfterProjection = p && !canAsk
@@ -349,9 +363,10 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       if (p && canAsk) fq = clean(choice.target!)
       const light = !!((q || fq) && (p || stats.hasOlderRefusal)), risk = guarded()
       stats.tier = risk ? 'guarded' : 'free'
-      const plainOK = !risk && !light && !missing && !failure
-      const free = plainOK ? compose(segs,light ? '' : q) : undefined
-      await close(d,failure || interruption() ? 'invalid' : 'body_ready',free ? digest(free.commit) : undefined)
+      const empty = !permission && !segs.length && !q && !fq
+      const plainOK = !risk && !light && !missing && !failure && !empty
+      const free = plainOK ? compose(segs,q) : undefined
+      await close(d,failure || interruption() || empty ? 'invalid' : 'body_ready',free ? digest(free.commit) : undefined)
       if (interruption()) invalid(interruption())
       if (missing) {
         if (!d.receipt && code === 'missing_receipt' && !risk && !light && segs.length && !shown) await show(turn,segs)
@@ -371,6 +386,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         attempt = 2
         continue
       }
+      if (empty) invalid('missing_end')
       let final: Approval | undefined
       if (!risk) {
         await show(turn,segs.slice(accepted.length))

@@ -201,3 +201,73 @@ test('把关首段拒绝只改违规段一次，联合复验后才能发布全�
   assert.ok(f.timeline.indexOf('settled:104')<f.timeline.indexOf('answer_delta'))
   assert.deepEqual(f.stats?.replacedSegments,[{index:0,reason:'stale_value'}])
 })
+
+test('逐段复验权限，在同批前段显示后立刻撤权时不泄露后段', async () => {
+  for (const guarded of [false, true]) {
+    const f = await play(rows, [answer('前文。', '中段。', '尾段。')], {
+      side: guarded ? block() : side(),
+      setup(h) {
+        h.publish = e => {
+          if (e.type === 'answer_delta' && e.text === (guarded ? '中段。' : '前文。')) Object.assign(h.access, {grantVersion: 2})
+        }
+      },
+    })
+    assert.equal(f.displayed, guarded ? '前文。中段。' : '前文。')
+    assert.equal(f.out.source, 'stale')
+    assert.deepEqual(f.events.at(-1), { type: 'reset', reason: 'security_abort' })
+    assert.equal(f.final.budget.money.reserved, 0)
+    assert.equal(f.final.budget.actions, 0)
+  }
+})
+
+test('G5 归因和引文跨段，先验拼接后的实际展示内容，拒绝伪引并保留真引', async () => {
+  for (const guarded of [false, true]) for (const streaming of [false, true]) {
+    const segments = [seg('你说：'), seg('“并不存在”。'), seg('“请比较”。')]
+    const script = streaming ? chunks(JSON.stringify({segments, next: []})) : answer(...segments)
+    const f = await play(rows, [script], { setup: delay, side: guarded ? block() : side() })
+    intact(f, ['你说：', '“请比较”。'])
+    assert.equal(f.final.status, 'done')
+    assert.deepEqual(f.stats?.reasons, ['invalid_quote'])
+  }
+  const q = await play(rows, [ask('“未说过”吗？', undefined, '你说：')])
+  assert.equal(q.body, '你说：')
+  assert.deepEqual(q.stats?.reasons, ['invalid_quote'])
+})
+
+test('许可理由仅展示、审核和持久化净化后的同一份文字', async () => {
+  for (const guarded of [false, true]) {
+    const request = {purpose: 'search', reason: '[m1] 需要<tool_call>内部</tool_call>核对',
+      search: { queries: ['来源'], platforms: ['web'] }}
+    const f = await play(rows, [tools(call('request_permission', {request}))], {side: guarded ? block() : side()})
+    assert.ok(f.out.source === 'model' && f.out.reply.name === 'request_permission')
+    assert.equal(f.out.reply.args.reason, '需要核对')
+    assert.equal(f.final.status, 'done')
+    assert.doesNotMatch(JSON.stringify([f.guards, f.events, [...f.database.steps.values()]]), /内部|tool_call|\[m1\]/)
+    if (guarded) assert.equal(f.guards[0].segments[0].text, '需要核对')
+  }
+})
+
+test('所有结构化引文失效仅发程序提示，不记空答、不写旁路提案', async () => {
+  const f = await play(rows, [answer(seg('不应发送。','m9'))], {side:side({},[note])})
+  assert.equal(f.out.source, 'program')
+  assert.equal(f.displayed, '')
+  assert.equal(f.final.status, 'failed')
+  assert.equal(f.database.operations.size, 0)
+  assert.equal(f.sent.body.length, 1)
+  assert.ok(![...f.database.attempts.values()].some(a => a.decision === 'body_ready'))
+})
+
+test('D4 主路漏票仅保留正常结束的免审正文，不展示半截工具前的进度或残缺包装', async () => {
+  for (const stopReason of ['stop', 'tool_calls'] as const) {
+    const f = await play(rows, [{events:[
+      {type:'text_delta', text:'先查一下。'},
+      ...(stopReason === 'stop' ? [delta('{"segments":[')] : []),
+      {type:'done',stopReason},
+    ]}], {side:side({},[note])})
+    assert.equal(f.out.source,'program')
+    assert.equal(f.displayed,'')
+    assert.equal(f.final.status,'failed')
+    assert.equal(f.final.budget.money.pending,32000)
+    assert.equal(f.database.operations.size,0)
+  }
+})
