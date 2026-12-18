@@ -306,3 +306,30 @@ test('deleted MCP searches keep only anonymous meters, including claims delivere
     union all select 1 from run_attempt where run_id=${run.runId}`.execute(db)
   assert.equal(active.length,0)
 })
+
+test('old receipts expire even if the visitor is still editing the matter; approved revisions survive',async t=>{
+  const {db,database,dir}=await isolated(t)
+  const life=await lifecycle(db,database,dir,free)
+  const {owner,session,open}=await visitor(db)
+  const {scope,key}=await open(randomUUID(),firstMessage.text)
+  const store=mysqlRunStore(db,session,{teamId:owner})
+  const run=await start(store,scope)
+  const attempt=begin(run)
+  assert.equal((await store.beginAttempt(attempt)).kind,'started')
+  const paid=commit(attempt,bill(randomUUID()),report)
+  assert.equal((await store.finishAttempt(paid)).advanced,true)
+  const old=Date.now()-91*day
+  await sql`update isolation_result set finished_at=${old} where run_id=${run.runId}`.execute(db)
+  await sql`update run_attempt set started_at=${old} where run_id=${run.runId}`.execute(db)
+  await sql`update isolation_invoice set at_ms=${old} where anonymous_id=${digest([run.runId,1,1])}`.execute(db)
+  await life.sweep()
+  assert.equal((await store.get(scope,run.runId)).status,'done')
+  assert.ok(await readMatter(db,session,key.matter))
+  const {rows}=await sql`select 1 from run_attempt where run_id=${run.runId}
+    union all select 1 from budget_event where run_id=${run.runId}
+    union all select 1 from attempt_receipt where run_id=${run.runId}
+    union all select 1 from isolation_invoice where anonymous_id=${digest([run.runId,1,1])}`.execute(db)
+  assert.equal(rows.length,0)
+  assert.equal((await sql`select 1 from ledger_revision where run_id=${run.runId}`.execute(db)).rows.length,1)
+  await assert.rejects(store.finishAttempt(paid),{code:'not_found'})
+})

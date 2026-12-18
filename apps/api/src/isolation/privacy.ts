@@ -84,6 +84,9 @@ function checkVisible(life: Lifecycle, { owner,matter }: Matter) {
 
 export async function traces(db: Db, database: string, key: Matter, life: Lifecycle) {
   await life.readable(db,key.owner,key.matter)
+  const found = await db.selectFrom('matter').select('version').where('owner_id','=',key.owner)
+    .where('matter_id','=',key.matter).executeTakeFirst()
+  if (!found) throw new DataError('not_found')
   const { rows } = await sql`select mode,step,attempt,at_ms from isolation_trace
     where owner_id=${key.owner} and matter_id=${key.matter} order by at_ms desc limit 100`.execute(db)
   const { rows: reviews } = await sql`select at_ms,outcome,call_count from ${evaluation(database)}

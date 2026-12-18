@@ -99,8 +99,8 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
           if (!rows.length) return
         }
         const entry = { target, requestHash, createdAt: now() }
-        journal.append(entry)
         blocked.set(target,owner)
+        journal.append(entry)
         options.afterIntent?.()
         await sql`insert into isolation_tombstone(target,request_hash,created_at)
           values(${target},${requestHash},${entry.createdAt})`.execute(tx)
@@ -114,7 +114,10 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
         await clean(key,result.entry)
       }
     } catch (error) {
-      if (journal.get(target)?.requestHash !== requestHash) throw error
+      if (journal.get(target)?.requestHash !== requestHash) {
+        if (!journal.get(target)) blocked.delete(target)
+        throw error
+      }
       if (!committed) options.invalidate(owner,matter,[],[])
       // The external intent is durable. A fresh boot or the next sweep
       // resumes the exact operation. Never disclose the failing SQL.
@@ -202,6 +205,31 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
     })
   }
 
+  // A visitor can keep a matter active for more than 90 days. Expiry of the
+  // original receipt and its holds must not depend on eventual matter erasure.
+  async function expireBills(before:number) {
+    const {rows}=await sql<Matter & {id:string}>`select r.owner_id owner,r.matter_id matter,r.run_id id
+      from agent_run r join run_attempt a using(run_id)
+      where r.status in ('done','cancelled','failed')
+      group by r.owner_id,r.matter_id,r.run_id having max(a.started_at)<=${before}`.execute(db)
+    for (const row of rows) await transaction(async tx=>{
+      if (!await lock(tx,row)) return
+      const key=sql`run_id=${row.id}`
+      const {rows:[run]}=await sql<{step_no:number}>`select step_no from agent_run where ${key}
+        and status in ('done','cancelled','failed') for update`.execute(tx)
+      if (!run) return
+      for (const table of ['budget_event','attempt_hold','attempt_conflict','attempt_receipt','run_attempt']) {
+        await sql`delete from ${sql.table(table)} where ${key}`.execute(tx)
+      }
+      // Archived answers and approved ledger revisions are user data.
+      // Drop only the terminal attempt's uncommitted placeholder.
+      await sql`delete from run_step where ${key} and step_no=${run.step_no} and winner is null
+        and not exists(select 1 from matter_op where ${key} and step_no=${run.step_no})`.execute(tx)
+      await sql`update budget_bucket set settled=0,reserved=0,pending=0,frozen=0,version=version+1
+        where layer='run' and subject_key=${row.id}`.execute(tx)
+    })
+  }
+
   async function sweep() {
     await recover()
     const cutoff = now() - day * retention.matterDays
@@ -220,6 +248,7 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
     await sql`delete from isolation_trace where at_ms<=${now() - day * retention.traceDays}`.execute(db)
     await sql`delete from ${evaluation(database)} where at_ms<=${now() - day * retention.evaluationDays}`.execute(db)
     const billing = now() - day * retention.billingDays
+    await expireBills(billing)
     await sql`delete from isolation_bill where priced_at<=${billing}`.execute(db)
     await sql`delete from isolation_invoice where at_ms<=${billing}`.execute(db)
     await sql`delete b from budget_bucket b left join attempt_hold h
