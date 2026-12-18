@@ -37,6 +37,7 @@
     "@prism/contracts": "file:packages/contracts",
     "@prism/db": "file:packages/db",
     "@prism/model": "file:packages/model",
+    "@prism/search-mcp": "file:packages/search-mcp",
     "@prism/tools": "file:packages/tools",
     "@prism/web": "file:apps/web",
     "@types/node": "24.19.4",
