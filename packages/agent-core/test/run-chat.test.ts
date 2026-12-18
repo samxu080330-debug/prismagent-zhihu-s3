@@ -27,6 +27,7 @@ test('D2 四步授权读取逐步提交，真实终答为第五步，旁路提�
   assert.equal(f.final.budget.actions,6)
   assert.equal(f.final.status,'done')
   assert.equal(f.final.step,6)
+  assert.equal(f.stats?.readSteps,4)
   assert.equal(f.database.operations.size,1)
   assert.deepEqual([...f.database.steps.values()].filter(s=>s.winner).map(s=>s.step).sort((a,b)=>a-b),[1,2,3,4,5,101,102])
 })
@@ -38,6 +39,7 @@ test('D2 三步读后整段改写复验，正文步与旁路代次绑定，合�
   assert.equal(f.body,'已改。保留。')
   assert.equal(f.final.budget.calls,8)
   assert.equal(f.final.step,5)
+  assert.equal(f.stats?.readSteps,3)
   assert.deepEqual([...f.database.steps.values()].filter(s=>s.winner).map(s=>s.step).sort((a,b)=>a-b),[1,2,3,4,101,103,104])
 })
 test('D2 每次最多四项，四次读取加提案及最终答复不能超过十七动作',async()=>{
@@ -73,6 +75,7 @@ test('减少工具步数时补调禁用工具，仍交工具不再尝试',async(
   assert.equal(f.sent.body.length,2)
   assert.deepEqual(f.sent.body[1].tools,[])
   assert.equal(f.final.budget.calls,3)
+  assert.equal(f.stats?.readSteps,1)
 })
 test('P 只暴露单一 target，不合格问句同审换标准问法，错误代号不得外发，B1 自主选问',async()=>{
   for(const text of ['做访谈还是发问卷，我倾向访谈','读研还是就业，我没有倾向']){
@@ -257,6 +260,7 @@ test('D2 任一步授权读取后都须把关，即使旁路没有风险也不�
   for (const read of [reads[0], tools(call('read_source', {ref:'s1'}))]) {
     const f = await play(data, [read, answer('第一段。', '第二段。')])
     assert.equal(f.stats?.tier, 'guarded')
+    assert.equal(f.stats?.readSteps, 1)
     assert.equal(f.guards.length, 2)
     assert.equal(f.final.budget.calls, 5)
     assert.equal(f.final.status, 'done')

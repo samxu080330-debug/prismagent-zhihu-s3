@@ -27,6 +27,7 @@ export interface DeliveryStats {
   firstKind?: ContentKind
   firstVisibleMs?: number | null
   direct: boolean
+  readSteps?: number // 只计已提交的读步，同步多工具仍为一步
   disposition: 'whole' | 'partial' | 'clean'
   reasons: Removal[]
   tier?: 'free' | 'guarded' | 'guarded_batch_fallback'

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { hasInvalidQuote } from '../src/delivery.ts'
-import { type Hooks, answer, ask, bill, block, chunks, delta, done, from, json, pass, plain, play, refused, seg, side, stale, tools, verdict } from './chat-fixture.ts'
+import { type Hooks, type Payload, answer, ask, bill, block, chunks, delta, done, from, json, pass, plain, play, refused, seg, side, stale, tools, verdict } from './chat-fixture.ts'
 import { call, message, row } from './turn-fixture.ts'
 
 const rows = [message('请比较')]
@@ -270,4 +270,25 @@ test('D4 主路漏票仅保留正常结束的免审正文，不展示半截工�
     assert.equal(f.final.budget.money.pending,32000)
     assert.equal(f.database.operations.size,0)
   }
+})
+
+test('自由档无论成败都只补审一次实际显示的正文，安全中止不向评测端发送', async () => {
+  const duplicate = chunks(prefix, '],"next":[],"segments":[]}')
+  const noReceipt = {events:plain('保留本段。').events.filter(e=>e.type!=='usage')}
+  for (const script of [duplicate, noReceipt, stream]) {
+    const audits: Payload[] = []
+    const f = await play(rows,[script],{setup:delay, input:{audit(p){audits.push(p as Payload)}}})
+    assert.equal(f.out.source,'model')
+    assert.equal(f.final.status,script === stream ? 'done' : 'failed')
+    assert.equal(f.stats?.tier,'free')
+    assert.equal(f.stats?.readSteps,0)
+    assert.equal(audits.length,1)
+    assert.deepEqual(audits[0].segments.map(s=>s.text),f.deltas)
+  }
+  let count = 0
+  const f = await play(rows,[answer('甲。','乙。')],{setup(h) {
+    h.publish = () => Object.assign(h.access,{grantVersion:2})
+  },input:{audit(){count++}}})
+  assert.equal(f.out.source,'stale')
+  assert.equal(count,0)
 })

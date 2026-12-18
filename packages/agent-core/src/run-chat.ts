@@ -41,6 +41,9 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
   const model = (lane: Lane) => ports.modelFor?.(lane) ?? ports.model.fork?.(lane === 'body' ? undefined : false) ?? invalid('model_factory_required')
   const body = model('body'), chat: ChatPrompt = { independent:!!input.independent, direct:false }
   const stats: DeliveryStats = { firstMs:null, firstVisibleMs:null, direct:false, reasons:[], disposition:'clean', retracted:0, replacedSegments:[], guardMs:0 }
+  stats.readSteps = initial.step - 1
+  const visible: Segment[] = []
+  let auditVisible: ((segments: Segment[], question: string) => unknown) | undefined
   const tail: ModelMessage[] = [], tailSources: ContextRow[] = [], previous: ToolIdentity[] = []
   let run = initial, calls = run.budget.calls, extra = false, shown = '', missing = false, fatal = ''
   let sideJob: Promise<Side | undefined> | undefined, preview = Promise.resolve(), openBody: Started | undefined
@@ -68,6 +71,9 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
     if (source === 'program') stats.disposition = 'whole'
     else stats.firstVisibleMs ??= elapsed()
     stats.choice = chat.choice
+    if (source === 'model' && stats.tier === 'free' && input.audit && auditVisible && reply?.name === 'answer') {
+      try { input.audit(auditVisible(visible,stats.question ?? '')) } catch { trace('audit_failed') }
+    }
     input.publish?.({type:'reply',source,reply:structuredClone(reply!)})
     return {source,reply:reply!,delivery:stats}
   }
@@ -80,11 +86,13 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
     if (interruption()) invalid(interruption())
   }
   async function show(turn: BoundTurn, segments: Segment[]) {
-    for (const {text} of segments) {
+    for (const segment of segments) {
+      const { text } = segment
       // 发布回调可能同步撤回授权。同批后段也须先重验版本、授权和租约。
       await check(turn)
       if (!shown) { stats.firstVisibleMs = elapsed(); trace('first_visible') }
       shown += text
+      visible.push(segment)
       input.publish?.({type:'answer_delta',text})
     }
   }
@@ -194,6 +202,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         refusals:[...b.refusals,...side?.refusals ?? []], reopens:side?.reopens ?? [], stop_asking:side?.stop_asking,
         user_turn:b.unchecked.map(m => m.text), ...(early && {prefix:early.segments}),
       })
+      auditVisible = (segs,question) => auditInput(segs,question,'')
       async function review(step:number, segs:Segment[], firstOnly = false, light = false) {
         if (left() < 1500 && limits.totalMs >= 1500) return
         const payload = auditInput(segs,firstOnly ? '' : q,firstOnly ? '' : fq,light)
@@ -243,7 +252,8 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         preview = preview.then(async () => {
           side = await sideJob
           if (closed || interruption() || missing || !usable(seg,shown,false)) return
-          if (!guarded()) { await show(turn,[seg]); accepted.push(seg) }
+          stats.tier = guarded() ? 'guarded' : 'free'
+          if (stats.tier === 'free') { await show(turn,[seg]); accepted.push(seg) }
           else if (!preflight && !batchOnly && remainingCalls() >= 3 && !chat.direct) {
             early = await review(102,[seg],true)
             batchOnly = !preflight
@@ -292,6 +302,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
           d.trace(saved.charge.state)
           if (!saved.advanced || !saved.run) invalid('stale_authority')
           run = saved.run
+          stats.readSteps = run.step - 1
           const results = []
           for (const read of checked.reads) {
             const verify = async (phase:'dispatch'|'use') => {
@@ -392,7 +403,6 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         await show(turn,segs.slice(accepted.length))
         accepted.splice(0,accepted.length,...segs)
         final = light ? await review(102,[],false,true) : free
-        input.audit?.(auditInput(segs,final?.q ?? '', ''))
       } else {
         const all = permission ? [{text:permission.args.reason,cites:[]}] : segs
         if (!preflight && !batchOnly && all.length > 1 && !chat.direct && remainingCalls() >= 2) {
@@ -422,8 +432,8 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         stats.followed = !!q && final.q === q
         stats.afterFallback = !!final.q
       }
-      if (final.q) stats.question = final.q
       run = await runs.finish(guardFor(run),'done',{callId:'delivery',text:'done'},final.commit)
+      if (final.q) stats.question = final.q
       return finish('model',final.reply)
     }
   } catch (e) {
