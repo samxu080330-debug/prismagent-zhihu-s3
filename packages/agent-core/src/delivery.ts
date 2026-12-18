@@ -71,7 +71,7 @@ function attributed(before: string, after: string) {
     /^(?:这句(?:话)?|这段(?:话)?)?[，,。.!！?？]?\s*(?:这|那)?(?:就|正)?是(?:你|您|用户|本人).{0,8}(?:原话|原文|说过|写的|说的|提到的)/.test(right)
 }
 
-export function quotations(text: string, onQuote?: (from:number, end:number) => void) {
+export function quotations(text: string, onQuote?: (from:number, end:number, linked:boolean) => void) {
   const values: string[] = [], stack: { close: string, from: number }[] = []
   let broken = false, last = -1
   for (let i = 0; i < text.length; i++) {
@@ -80,9 +80,10 @@ export function quotations(text: string, onQuote?: (from:number, end:number) => 
     if (c === stack.at(-1)?.close) {
       const q = stack.pop()!
       if (!stack.length) {
-        onQuote?.(q.from - 1, i + 1)
         const before = text.slice(0, q.from - 1)
-        if (attributed(before, text.slice(i + 1)) || last >= 0 && /^(?:[、，, \t]|和|及|还有|以及|并且|或)*$/.test(before.slice(last))) {
+        const linked = last >= 0 && /^(?:[、，, \t]|和|及|还有|以及|并且|或)*$/.test(before.slice(last))
+        onQuote?.(q.from - 1, i + 1, linked)
+        if (attributed(before, text.slice(i + 1)) || linked) {
           values.push(text.slice(q.from, i))
           last = i + 1
         }
@@ -106,8 +107,14 @@ export function quotedSourcesMatch(segments: readonly Segment[], sources: Readon
   const text = segments.map(s => s.text).join('')
   const parts = segments.flatMap(s => quoteParts.get(s) ?? [s])
   if (parts.map(p => p.text).join('') !== text) return false
-  const quotes: {from:number, end:number, value:string, cited:boolean, matched:boolean}[] = []
-  quotations(text,(from,end) => quotes.push({from,end,value:text.slice(from+1,end-1),cited:false,matched:false}))
+  type Group = {from:number, end:number, evidence:Set<string>}
+  const quotes: {from:number, end:number, value:string, group:Group, cited:boolean, matched:boolean}[] = []
+  let group: Group
+  quotations(text,(from,end,linked) => {
+    if (!linked) group = {from,end,evidence:new Set()}
+    group.end = end
+    quotes.push({from,end,group,value:text.slice(from+1,end-1),cited:false,matched:false})
+  })
   if (!quotes.length) return true
   let end = 0
   for (const part of parts) {
@@ -116,20 +123,23 @@ export function quotedSourcesMatch(segments: readonly Segment[], sources: Readon
     if (!part.cites.length) continue
     const local = quotes.filter(q => {
       // “你说：”或“这是你的原话”也可独占一段。仅在该段参与归因时检查它的署名。
-      if (q.from >= end) return attributed(text.slice(0,q.from),'') && !attributed(text.slice(end,q.from),'')
-      if (q.end <= start) return attributed('',text.slice(q.end)) && !attributed('',text.slice(q.end,start))
-      return true
+      if (q.group.from >= end) return attributed(text.slice(0,q.group.from),'') && !attributed(text.slice(end,q.group.from),'')
+      if (q.group.end <= start) return attributed('',text.slice(q.group.end)) && !attributed('',text.slice(q.group.end,start))
+      return q.from < end && q.end > start
     })
     if (!local.length) continue
     for (const q of local) q.cited = true
     for (const ref of part.cites) {
       const source = sources.get(ref)
-      const hits = source && local.filter(q => q.value.trim() && source.quote.includes(q.value))
-      if (!hits?.length) return false
-      for (const q of hits) q.matched = true
+      if (!source) return false
+      const hits = local.filter(q => q.value.trim() && source.quote.includes(q.value))
+      if (!hits.length) return false
+      for (const q of hits) { q.matched = true; q.group.evidence.add(source.quote) }
     }
   }
-  return quotes.every(q => !q.cited || q.matched)
+  // 同一归因下的并列引文可分段列出处，未单列的引文仍受该组约束，已单列的不能借用同组其他段。
+  return quotes.every(q => q.cited ? q.matched :
+    !q.group.evidence.size || !!q.value.trim() && [...q.group.evidence].some(source => source.includes(q.value)))
 }
 
 // 只有可以补上外层 ]} 得到唯一合法根对象的前缀才闭段。字符串中的 } 和嵌套对象不能伪造段尾。

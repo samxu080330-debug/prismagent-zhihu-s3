@@ -93,6 +93,19 @@ test('G5 署名在归因段时前后都核验，独立转述不替相邻引文�
   assert.deepEqual(q.stats?.reasons,['invalid_citation'])
 })
 
+test('G5 并列引文分段时，后引不能逃过归因段署名，也不能借用错位的来源', async () => {
+  const intro=seg('你说：','m1'), both=seg('“白色帐篷”和“绿色保温杯”。')
+  const f=await play(rows,[stream(intro,both)],{setup:delay})
+  delivered(f,[intro.text],['first'])
+  const a=seg('你说“白色帐篷”和','m1'), b=seg('“绿色保温杯”。')
+  const g=await play(rows,[stream(a,b)],{setup:delay})
+  delivered(g,[a.text],['first'])
+  const h=await play(rows,[stream(a,seg(b.text,'m2'))],{setup:delay})
+  delivered(h,[a.text,b.text],['first','original'])
+  const j=await play(rows,[stream(seg(intro.text,'m1','m2'),both)],{setup:delay})
+  delivered(j,[intro.text,both.text],['first','original'])
+})
+
 test('G5 改写后重新按所指片段验引文，审核通过不能放行错引', async () => {
   for (const ref of ['m1','m2']) {
     const text = '你说“绿色保温杯”。'
