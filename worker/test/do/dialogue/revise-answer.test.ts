@@ -242,17 +242,19 @@ it('AT-REVISE-NOTE 跳过最后一条后，来源和可改答入口指回仍在�
   expect(await revise(f, '有一周空档', '跳过', true)).toBeUndefined()
 }, 30_000)
 
-it('AT-REVISE-NOTE 历史已清时保留来源不确定的段落，不凭文字相似误删其他回答', async () => {
+it('AT-REVISE-NOTE 旧库无事件时不沿用无法核实的段落，并明确提醒本人复核', async () => {
   const f = await openMatter(scenes[0])
   noteEveryAnswer()
   await answer(f, '前期要加班')
   await answer(f, '前期要加班两个月')
   await runInDurableObject(f.stub, (_, ctx) => {
     const sql = ctx.storage.sql
+    sql.exec('UPDATE checklist_item SET background_sources_json=NULL')
     sql.exec('DELETE FROM event_log')
     sql.exec('UPDATE matter_state SET event_floor_seq=seq_high+1')
   })
-  expect(await revise(f, '前期要加班', '跳过', true)).toContain('前期要加班两个月')
+  expect(await revise(f, '前期要加班', '跳过', true)).toBe('前期要加班两个月')
+  expect((await f.snapshot()).messages.some(m => m.kind === 'note' && m.text.includes('复核'))).toBe(true)
 }, 30_000)
 
 it('AT-REVISE-NOTE 合并截短的首段仍属于之前的回答，撤掉末段不连带删除', async () => {
@@ -277,15 +279,47 @@ it('AT-REVISE-NOTE 改题后仍带有旧题背景，更正新题的相似回答�
   expect((await f.snapshot()).knownNotes?.limit).toMatchObject({ source: original, carriedFromTopicRevision: 1 })
 }, 30_000)
 
-it('AT-REVISE-NOTE 日志重置后从快照还原末段来源，多段来源不明时保留其余段落', async () => {
+it('AT-REVISE-NOTE 日志重置后从快照还原末段来源，无法核实的段落留在对话供复核', async () => {
   const f = await openMatter(scenes[0])
   noteEveryAnswer()
   await answer(f, 'A；B')
   await answer(f, 'C')
   await runInDurableObject(f.stub, (_, ctx) => {
     const sql = ctx.storage.sql
+    sql.exec('UPDATE checklist_item SET background_sources_json=NULL')
     resetMatterEvents(sql, f.id, projectMatter(sql, f.id, 0))
   })
   await answer(f, 'D')
-  expect(await revise(f, 'C', '跳过', true)).toBe('A；B；D')
+  expect(await revise(f, 'C', '跳过', true)).toBe('D')
+  expect((await f.snapshot()).messages.some(m => m.role === 'user' && m.text === 'A；B')).toBe(true)
+}, 30_000)
+
+it('AT-REVISE-NOTE 清理全部事件后，仍能撤回改写过的多段旧值，保留相邻回答', async () => {
+  const f = await openMatter(scenes[0])
+  noteEveryAnswer({ '下周只能抽空': '下周不在；仅晚上' })
+  await answer(f, '下周只能抽空')
+  await answer(f, '周末有事')
+  const ids = (await f.snapshot()).messages.filter(m => m.role === 'user').slice(-2).map(m => m.id)
+  await runInDurableObject(f.stub, (_, ctx) => {
+    const sql = ctx.storage.sql
+    expect(sql.exec("SELECT background_sources_json FROM checklist_item WHERE slot='limit'").one().background_sources_json)
+      .toBe(JSON.stringify([[ids[0]], [ids[0]], [ids[1]]]))
+    sql.exec('DELETE FROM event_log')
+    sql.exec('UPDATE matter_state SET event_floor_seq=seq_high+1')
+  })
+  expect(await revise(f, '下周只能抽空', '下周有空')).toBe('周末有事；下周有空')
+  expect((await f.snapshot()).messages.some(m => m.kind === 'note' && m.text.includes('复核'))).toBe(false)
+}, 30_000)
+
+it('AT-REVISE-NOTE 同文两处来源不互相覆盖，撤回最近一次回答只移除它贡献的部分', async () => {
+  const f = await openMatter(scenes[1])
+  noteEveryAnswer()
+  await answer(f, '白天要上课')
+  const first = (await f.snapshot()).knownNotes?.limit?.source
+  await answer(f, '白天要上课；周末兼职')
+  expect((await f.snapshot()).known.limit).toBe('白天要上课；周末兼职')
+  await accepted(await f.post({ type: 'undoAnswer' }))
+  const kept = await f.snapshot()
+  expect(kept.known.limit).toBe('白天要上课')
+  expect(kept.knownNotes?.limit?.source).toBe(first)
 }, 30_000)
