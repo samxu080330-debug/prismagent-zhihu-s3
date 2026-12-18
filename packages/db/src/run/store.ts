@@ -1,4 +1,7 @@
 import { sql } from 'kysely'
+import { isolation, checkGate } from '../isolation/runtime.ts'
+import { finishErased } from '../isolation/billing.ts'
+import { beforeDecision, beforeCommit } from '../isolation/transaction.ts'
 import { beijingDay, limitsFor } from '@prism/agent-core'
 import type { AttemptCharge, ResolvedSource, Scope } from '@prism/agent-core/ports'
 import {
@@ -67,6 +70,7 @@ function restore(
 
 // 会话及主体锁由调用方取得。先无锁定位不可变的范围、资金来源、预留日，按序加锁后再做比对。
 interface MysqlOptions extends StoreOptions {
+  dependencies?(): ResolvedSource[]
   verifyExternal?(tx: Db, scope: Scope, rows: ResolvedSource[], nowMs: number): Promise<boolean>
 }
 async function lock(tx: RunTx, user: string, options: MysqlOptions, keys: LockRequest, base: Db) {
@@ -259,6 +263,7 @@ export function transactionRuns(tx: import('kysely').Transaction<import('../sche
 
 export function mysqlRunStore(db: Db, session: Session, input: MysqlOptions = {}) {
   const binding = { tokenHash: session.tokenHash }
+  const gate = isolation(db)
   const options = { ...input, teamId: identifier(input.teamId ?? 'team') }
   function transaction<T>(fn: (tx: RunTx, user: string, base: Db) => Promise<T>) {
     const apply = async (trx: Db) => {
@@ -271,6 +276,7 @@ export function mysqlRunStore(db: Db, session: Session, input: MysqlOptions = {}
     return transaction(async (tx, user) => {
       const current = await lockMatter(tx, user, scope)
       if (!sameScope(scopeOf(current), scope)) reject('not_found')
+      if (gate) checkGate(gate,user,scope.matterId,false)
       return fn(tx, matterKey(scope))
     })
   }
@@ -280,11 +286,13 @@ export function mysqlRunStore(db: Db, session: Session, input: MysqlOptions = {}
         try {
           return await transaction(async (tx, user, base) => {
             const { state, dailyKeys } = await lock(tx, user, options, keys, base)
+            if (gate) await beforeDecision(gate, base, state, keys)
             const changes: ChangeSet = {}
             const value = decide(state, changes)
             // 未获准的尝试连首次分配的空日账都回滚。
             if (!changes.save && keys.accounting?.stage === 'begin') throw new NoWrite(value)
             await save(tx, options, state, dailyKeys, changes)
+            if (gate) await beforeCommit(gate, base, state, keys, changes, options.dependencies)
             return value
           })
         } catch (error) {
@@ -331,5 +339,17 @@ export function mysqlRunStore(db: Db, session: Session, input: MysqlOptions = {}
       })
     },
   }
-  return storeFor(driver)
+  const store = storeFor(driver)
+  if (gate) {
+    const finish = store.finishAttempt
+    store.finishAttempt = async request => {
+      const input = structuredClone(request)
+      try { return await finish(input) }
+      catch (error) {
+        if ((error as { code?: string }).code !== 'not_found') throw error
+        return transaction((_, user, base) => finishErased(base, user, options.teamId, input))
+      }
+    }
+  }
+  return store
 }

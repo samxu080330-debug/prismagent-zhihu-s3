@@ -1,0 +1,246 @@
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import test from 'node:test'
+import { sql } from 'kysely'
+import {
+  changeMatter, createGuest, mysqlRunStore, readMatter, type Db,
+} from '@prism/db'
+import { digest } from '@prism/agent-core/run-store'
+import { denied } from '@prism/memory'
+import { mysqlMemory } from '@prism/memory/mysql'
+import { materialCommand, readMaterial } from '../src/adapters/materials.ts'
+import { lifecycle } from '../src/isolation/lifecycle.ts'
+import { privacy, traces } from '../src/isolation/privacy.ts'
+import { hash } from '../src/isolation/access.ts'
+import { targetKey } from '../src/isolation/journal.ts'
+import { begin, bill, commit, firstMessage, guard, input, only, report, start, target } from '../testing/store-contract.ts'
+import { plan } from '../testing/pressure.ts'
+import { isolated } from '../testing/isolation.ts'
+
+const erase = (expectedVersion = 1) => ({ requestId: randomUUID(), expectedVersion, confirm: true as const })
+const free = { writable: () => true, invalidate: () => {} }
+const day = 86_400_000
+async function visitor(db: Db) {
+  const session = { tokenHash: hash(randomUUID()) }
+  await createGuest(db,session)
+  const { owner_id: owner } = await db.selectFrom('guest_session').select('owner_id')
+    .where('token_hash','=',session.tokenHash).executeTakeFirstOrThrow()
+  async function open(matter = randomUUID() as string, text = plan.erase.messages[0]) {
+    await changeMatter(db,session,randomUUID(),{ kind:'open',matterId:matter,messageId:firstMessage.id,text })
+    return { key:{owner,matter}, scope:{ userId:owner,matterId:matter,topicRevision:1 } }
+  }
+  return { session,owner,open }
+}
+
+test('MySQL deletion seals across readers, retries after crash, clears derived copies, settles late bills once', async t => {
+  const { db, peer, database, dir } = await isolated(t)
+  const evicted: string[] = []
+  const life = await lifecycle(db,database,dir,{
+    ...free, invalidate: (_owner,matter,linked,facts) => evicted.push(matter,...linked,...facts),
+    afterSeal() { throw new Error('simulated interruption') },
+  })
+  const { session, owner,open } = await visitor(db)
+  const other = await visitor(db)
+  const { key,scope } = await open()
+  const { matter } = key
+  const control = await open(randomUUID(),'独立记录')
+  await other.open(matter,'另一位访客的原话')
+  const memory = (matterId: string) => mysqlMemory(db,session,{
+    scope:{matterId,domain:'personal',purpose:'decision',topic:1},turn:firstMessage.id,
+  })
+  const here = memory(matter), there = memory(control.key.matter)
+  const rights = { ...denied, retain:true, excerpt:true, recommend:true, cite:true }
+  await here.grant(0,rights)
+  const added = await here.add(await here.select([firstMessage.id]), {
+    ref:'m1',quote:plan.erase.messages[0],shared:true,
+    label:{subject:'本人',slot:'展览',value:'玻璃徽章',polarity:'positive'},
+  })
+  assert.equal(added.action,'ADD')
+  await there.grant(1,rights)
+  assert.equal((await there.visible({use:'recommend',validAt:Date.now()})).length,1)
+  const shared = await there.record(2,{
+    options:['a','b'],conditions:[],questions:[],choice:null,confirmedReasons:[plan.erase.messages[0]],
+    followUp:{dueAt:null,visitedAt:null,outcome:null},factIds:[added.ids[0]],ledger:[],shared:false,
+  })
+  assert.ok(await there.replay(shared))
+  await materialCommand(db,scope,{kind:'material_add',requestId:'manifest',text:plan.erase.material},async () => {})
+  const runs = mysqlRunStore(db,session,{teamId:owner})
+  const run = await start(runs,scope)
+  const pending = begin(run)
+  assert.equal((await runs.beginAttempt(pending)).kind,'started')
+  const linked = mysqlRunStore(db,session,{teamId:owner,dependencies:() => [{
+    kind:'memory',id:'memory:'+added.ids[0],version:1,quote:'',start:0,end:0,
+  }]})
+  const copy = await start(linked,control.scope,'copied')
+  const attempt = begin(copy)
+  await linked.beginAttempt(attempt)
+  await linked.finishAttempt(commit(attempt,bill(randomUUID()),{
+    actions:[{kind:'report',payload:{summary:plan.erase.messages[0],findings:[],open_questions:[]}}],
+    notes:[{callId:'a',text:plan.erase.messages[0]}],next:{status:'done'},
+  }))
+  await assert.rejects(life.recordReview(key,false))
+  await life.recordReview(key,true)
+  const audit = await traces(db,database,key,life)
+  assert.equal(audit.traces.length,1)
+  assert.equal(audit.reviews.length,1)
+  const download = JSON.stringify(await privacy(db,key,life,true))
+  assert.ok(download.includes(plan.erase.material) && download.includes(plan.erase.messages[0]))
+  assert.ok(!download.includes(session.tokenHash) && !download.includes(owner))
+  await assert.rejects(life.erase(key,erase(0)), { code:'conflict' })
+  assert.ok(await readMatter(db,session,matter))
+  const command = erase()
+  assert.equal(await life.erase(key,command),false)
+  assert.ok(evicted.includes(matter) && evicted.includes(added.ids[0]) && evicted.includes(control.key.matter))
+  await assert.rejects(readMatter(db,session,matter),{code:'not_found'})
+  await assert.rejects(here.review(),{code:'not_found'})
+  await assert.rejects(traces(db,database,key,life),{code:'not_found'})
+  await assert.rejects(open(matter),{code:'not_found'})
+  await assert.rejects(runs.get(scope,run.runId),{code:'not_found'})
+  assert.equal(await there.replay(shared),null)
+  assert.equal((await there.visible({use:'recommend',validAt:Date.now()})).length,0)
+  assert.equal((await readMatter(db,session,control.key.matter)).messages[0].text,'独立记录')
+  assert.equal((await readMatter(db,other.session,matter)).messages[0].text,'另一位访客的原话')
+  const restarted = await lifecycle(peer,database,dir,free)
+  assert.equal(await restarted.erase(key,command),true)
+  await assert.rejects(restarted.erase(key,erase()),{code:'not_found'})
+  await assert.rejects(readMatter(peer,session,matter),{code:'not_found'})
+  await assert.rejects(changeMatter(peer,session,'reopen',{kind:'open',matterId:matter,messageId:'m',text:'bad'}))
+  assert.equal(await readMaterial(peer,scope,'manifest',1),null)
+  const {rows} = await sql`select 1 from agent_run where run_id=${run.runId}
+    union all select 1 from run_step where run_id=${copy.runId} and result is not null
+    union all select 1 from agent_run where run_id=${copy.runId} and notes like ${'%'+plan.erase.messages[0]+'%'}
+    union all select 1 from isolation_trace where owner_id=${owner} and matter_id=${matter}
+    union all select 1 from prism_p1_beta_ci_evaluation.approved_sample where target=${targetKey(owner,matter)}
+    union all select 1 from retrieval_scope where owner_id=${owner} and matter_id=${matter}
+    union all select 1 from memory_fact where owner_id=${owner}
+    union all select 1 from memory_decision where owner_id=${owner}
+    union all select 1 from memory_effect_dependency where owner_id=${owner}
+    union all select 1 from request_receipt where owner_id=${owner} and matter_id=${matter}`.execute(db)
+  assert.equal(rows.length,0)
+  const log = readFileSync(join(dir,'deletions.log'),'utf8')
+  for (const forbidden of [owner,matter,plan.erase.messages[0],command.requestId]) assert.ok(!log.includes(forbidden))
+  const proof = async () => (await sql<{state:string, paid:number}>`select * from isolation_bill
+    where anonymous_id=${digest([run.runId,1,1])}`.execute(db)).rows[0]
+  const snapshot = await proof()
+  assert.equal(snapshot.state,'pending')
+  for (const forbidden of [owner,matter,run.runId,plan.erase.messages[0]]) assert.ok(!JSON.stringify(snapshot).includes(forbidden))
+  const late = commit(pending,bill(randomUUID()))
+  await assert.rejects(mysqlRunStore(peer,other.session,{teamId:owner}).finishAttempt(late),{code:'not_found'})
+  const results = await Promise.all([runs.finishAttempt(late),mysqlRunStore(peer,session,{teamId:owner}).finishAttempt(late)])
+  assert.ok(results.every(r => !r.advanced && r.charge.state === 'settled'))
+  assert.equal((await proof()).paid,26400)
+  const {rows:[account]} = await sql<{pending:number,reserved:number,settled:number}>`select pending,reserved,settled
+    from budget_bucket where layer='user' and subject_key=${owner}`.execute(db)
+  assert.deepEqual(account,{pending:0,reserved:0,settled:52800})
+  const conflicting = await runs.finishAttempt(only(pending,bill(randomUUID())))
+  assert.equal(conflicting.charge.state,'frozen')
+  assert.equal((await proof()).paid,26400)
+})
+
+test('MySQL retention expires task outputs, materials, traces, reviews, matters and anonymous bills at their boundaries', async t => {
+  const { db, database,dir } = await isolated(t)
+  let now = Date.now()
+  const life = await lifecycle(db,database,dir,{...free,now:() => now})
+  const {owner,session,open} = await visitor(db)
+  const {key,scope} = await open(randomUUID(),firstMessage.text)
+  const store = mysqlRunStore(db,session,{teamId:owner})
+  const run = await start(store,scope), attempt = begin(run)
+  assert.equal((await store.beginAttempt(attempt)).kind,"started")
+  assert.equal((await store.finishAttempt(commit(attempt,bill(randomUUID()),report))).advanced,true)
+  await life.recordReview(key,true)
+  await materialCommand(db,scope,{kind:'material_add',requestId:'mat',text:plan.erase.material},async () => {})
+  const counts = async () => (await sql<{results:number,traces:number,reviews:number,bills:number}>`select
+    (select count(*) from isolation_trace where owner_id=${owner}) traces,
+    (select count(*) from prism_p1_beta_ci_evaluation.approved_sample where target=${targetKey(owner,key.matter)}) reviews,
+    (select count(*) from run_step where run_id=${run.runId} and result is not null) results,
+    (select count(*) from isolation_bill where anonymous_id=${digest([run.runId,1,1])}) bills`.execute(db)).rows[0]
+  now = Date.now() + 6 * day
+  await life.sweep()
+  assert.deepEqual(await counts(),{traces:1,reviews:1,results:1,bills:0})
+  now += day + 1000
+  await life.sweep()
+  assert.deepEqual(await counts(),{traces:0,reviews:1,results:0,bills:0})
+  assert.equal(await readMaterial(db,scope,'mat',1),null)
+  assert.equal((await readMatter(db,session,key.matter)).messages[0].text,firstMessage.text)
+  const {expiresAt} = await privacy(db,key,life)
+  now = expiresAt
+  await assert.rejects(life.readable(db,owner,key.matter),{code:'not_found'})
+  await life.sweep()
+  assert.deepEqual(await counts(),{traces:0,reviews:0,results:0,bills:1})
+  await assert.rejects(readMatter(db,session,key.matter))
+  now += 61 * day
+  await life.sweep()
+  assert.equal((await counts()).bills,0)
+})
+
+test('MySQL close during an attempt accepts only the meter and rejects further operations', async t => {
+  const { db, database,dir } = await isolated(t)
+  let enabled = true
+  await lifecycle(db,database,dir,{...free,writable:() => enabled})
+  const {session,owner,open} = await visitor(db)
+  const { key,scope } = await open(randomUUID(),firstMessage.text)
+  const runs = mysqlRunStore(db,session,{teamId:owner}), run = await start(runs,scope)
+  const b = begin(run)
+  assert.equal((await runs.beginAttempt(b)).kind,"started")
+  enabled = false
+  const result = await runs.finishAttempt(commit(b,bill(randomUUID()),report))
+  assert.equal(result.advanced,false)
+  assert.equal(result.charge.state,'settled')
+  await assert.rejects(runs.create({...input(scope,'again'),profile:{mode:'chat',funding:'team'}}),{statusCode:503})
+  await assert.rejects(changeMatter(db,session,'edit',{
+    kind:'edit',matterId:key.matter,topic:1,expectedVersion:1,sourceVersion:1,messageId:firstMessage.id,text:'bad',
+  }),{statusCode:503})
+  assert.equal((await readMatter(db,session,key.matter)).version,1)
+  await runs.cancel(target(run))
+  enabled = true
+  await changeMatter(db,session,'edit',{
+    kind:'edit',matterId:key.matter,topic:1,expectedVersion:1,sourceVersion:1,messageId:firstMessage.id,text:'ok',
+  })
+  assert.equal((await readMatter(db,session,key.matter)).version,2)
+})
+
+test('an independently restored evaluation store cannot revive deleted samples', async t => {
+  const { db, peer, database,dir } = await isolated(t)
+  const life = await lifecycle(db,database,dir,free)
+  const {owner,open,session} = await visitor(db)
+  const {key,scope} = await open()
+  const store = mysqlRunStore(db,session,{teamId:owner})
+  const attempt = begin(await start(store,scope))
+  assert.equal((await store.beginAttempt(attempt)).kind,'started')
+  await life.recordReview(key,true)
+  const target = targetKey(owner,key.matter)
+  const samples = () => sql`select * from prism_p1_beta_ci_evaluation.approved_sample where target=${target}`.execute(db)
+  const {rows:[copy]} = await samples()
+  assert.ok(copy)
+  assert.equal(await life.erase(key,erase()),true)
+  assert.equal((await samples()).rows.length,0)
+  const restore = () => sql`insert into prism_p1_beta_ci_evaluation.approved_sample
+    values(${sql.join(Object.values(copy))})`.execute(db)
+  await restore()
+  assert.equal((await samples()).rows.length,1)
+  await life.sweep()
+  assert.equal((await samples()).rows.length,0)
+  await restore()
+  await lifecycle(peer,database,dir,free)
+  assert.equal((await samples()).rows.length,0)
+})
+
+test('an interrupted seal holds all related copies until its own recovery completes', async t => {
+  const {db,database,dir} = await isolated(t)
+  let first = true
+  const life = await lifecycle(db,database,dir,{ ...free,afterIntent() {
+    if (first) { first=false; throw new Error('simulated failure after log flush') }
+  } })
+  const {open,session} = await visitor(db)
+  const a = await open(), b = await open(), safe = await open()
+  const command = erase()
+  assert.equal(await life.erase(a.key,command),false)
+  await assert.rejects(readMatter(db,session,safe.key.matter),{code:'not_found'})
+  assert.equal(await life.erase(b.key,erase()),true)
+  await assert.rejects(readMatter(db,session,safe.key.matter),{code:'not_found'})
+  await life.sweep()
+  assert.equal(await life.erase(a.key,command),true)
+  assert.equal((await readMatter(db,session,safe.key.matter)).version,1)
+})

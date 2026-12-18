@@ -3,23 +3,33 @@ import { once } from 'node:events'
 import { healthy } from '@prism/contracts/health'
 import { checkSchema, connect, DataError } from '@prism/db'
 import { assertFakeOnly, dbHelp } from './config.ts'
+import { betaConfig } from './isolation/access.ts'
+import { isolate, type Boundary } from './isolation/server.ts'
 import { routes } from './routes/http.ts'
 import type { ApiOptions } from './routes/types.ts'
 import { sessionFor } from './session/index.ts'
 
 export async function startApi(env = process.env, port = 8790, options:ApiOptions = {}) {
   assertFakeOnly(env)
-  const db = connect(env)
+  const config = betaConfig(env)
+  const db = connect(env,options.metrics?.acquire)
+  let boundary: Boundary | undefined
   try {
     await checkSchema(db)
   } catch {
     await db.destroy()
     throw new Error(dbHelp)
   }
-  const api = routes(db,env,options)
+  try {
+    if (config) boundary = await isolate(db,env,config,options)
+  } catch (error) {
+    await db.destroy()
+    throw error
+  }
+  const api = routes(db,env,boundary?.options ?? options,boundary)
   const server = createServer(async (req, res) => {
     if (req.url?.startsWith('/api/p1/')) return api.handle(req,res)
-    if (req.method === 'POST' && req.url === '/api/session') {
+    if (!boundary && req.method === 'POST' && req.url === '/api/session') {
       res.setHeader('Cache-Control', 'no-store')
       if (req.headers['sec-fetch-site'] === 'cross-site') return res.writeHead(403).end()
       if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) {
