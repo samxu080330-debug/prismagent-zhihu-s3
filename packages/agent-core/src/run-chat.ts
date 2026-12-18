@@ -161,7 +161,9 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       let side: Side | undefined, early: Approval | undefined, preflight = false, rejected = false, closed = false
       let batchOnly = false
       let q = '', fq = '', rewriteProof = '', permission: Extract<Reply,{name:'request_permission'}> | undefined, next: {label:string, command:'open_lab'|'open_board'|'start_task'}[] = []
-      const guarded = () => reads > 0 || !side || b.recent || chat.direct || side.stop_asking || !!(side.corrections.length || side.refusals.length || side.reopened.length)
+      const external = [...new Map(ctx.dependencies.flatMap(r => r.evidence?.kind ? [[r.id, r.evidence] as const] : [])).values()]
+      const uncertain = ctx.refs.filter(x => x.row.kind === 'memory' && (x.row.field?.conflicts || x.row.memoryValidity === 'uncertain'))
+      const guarded = () => reads > 0 || !!uncertain.length || !side || b.recent || chat.direct || side.stop_asking || !!(side.corrections.length || side.refusals.length || side.reopened.length)
       const checked = new Set<string>(), denied = new Set<string>()
       const clean = (s: string) => {
         const parts = splitToolMarkup(s,true)
@@ -174,6 +176,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       const current = (ref:string) => {
         const src = ctx.citations.get(ref)
         if (!src || side?.superseded.has(src.id)) return false
+        if (src.kind === 'memory' && side?.corrections.some(c => src.quote.includes(c.old))) return false
         try { if (!ref.startsWith('v')) side?.projected.cite(ref); return true } catch { return false }
       }
       // 归因、引文可能分属相邻两段。只按实际可见前缀判定，不把已拒收的段当上下文。
@@ -191,7 +194,8 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         const reply: Reply = permission ?? {name:'answer',args:{text,cites:sources.map(c => c.objectKey ?? c.id),...(next.length && {next})}}
         const ops = side?.ops.filter(o => !isReopen(o) || checked.has(o.refusal_id)) ?? []
         const limit = Math.min(turn.policy().remainingActions,17-run.budget.actions)
-        const commit: ChatCommit = { bodyAttempt:key, resolvedSources:sources,
+        const commit: ChatCommit = { bodyAttempt:key, resolvedSources:sources, ...(external.length && {external}),
+          ...(question && {question, askedKey:choice.key}),
           update:{actions:[...(ops.length && limit > 1 ? [{kind:'propose' as const,ops:ops.slice(0,8)}] : []),
             {kind:reply.name,payload:reply.args}], notes:[],next:{status:'done'}} }
         if (side) commit.cursor = { turn:b.turn, stopAsking:side.stop_asking,
@@ -203,6 +207,8 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         corrections:light ? [] : [...b.corrections.map(({subject,old,new:n,pending}) => ({subject,old,new:n,pending})),...side?.corrections ?? []],
         refusals:[...b.refusals,...side?.refusals ?? []], reopens:side?.reopens ?? [], stop_asking:side?.stop_asking,
         user_turn:b.unchecked.map(m => m.text), ...(early && {prefix:early.segments}),
+        ...(external.length && {evidence:ctx.refs.flatMap(({ref,row}) => row.evidence?.kind ?
+          [{ ref, quote:row.evidence.quote, pending:uncertain.some(x => x.ref === ref) }] : [])}),
       })
       auditVisible = (segs,question) => auditInput(segs,question,'')
       async function review(step:number, segs:Segment[], firstOnly = false, light = false) {
@@ -216,7 +222,8 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
             else checked.add(r.id)
           }
           const bad = g.s.flatMap((x,i) => {
-            const reason: Removal | undefined = x.st ? 'stale_value' : x.rf ? 'refused_topic' : x.hq ? 'hidden_question'
+            const pending = segs[i].cites.length && segs[i].cites.every(ref => uncertain.some(e => e.ref === ref))
+            const reason: Removal | undefined = x.f && pending ? 'invalid_citation' : x.st ? 'stale_value' : x.rf ? 'refused_topic' : x.hq ? 'hidden_question'
               : x.f && !segs[i].cites.length && !chat.direct ? 'invalid_citation' : undefined
             if (!reason) return []
             cut(reason,segs[i].text); stats.replacedSegments!.push({index:i+Number(!!early),reason})
