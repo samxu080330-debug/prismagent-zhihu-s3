@@ -58,7 +58,7 @@ export async function fixture(t:TestContext,overrides:Options={},extra:ApiOption
     const send=async(cmd:object):Promise<DecisionReceipt>=>{
       const r=await post(cmd), receipt=await r.json()
       assert.equal(r.status,200,JSON.stringify(receipt))
-      version=Math.max(version,receipt.version ?? 0)
+      if (!('kind' in cmd && cmd.kind==='material_add')) version=Math.max(version,receipt.version ?? 0)
       return receipt
     }
     return {id,get,post,send,snapshot,version:()=>version,
