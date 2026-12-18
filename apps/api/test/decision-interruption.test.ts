@@ -58,6 +58,13 @@ for (const x of scenarios) {
     const board=(await m.view()).board!
     await m.send({kind:'edit',messageId:basis.messageId,sourceVersion:1,text:x.revision})
     const changed=await m.view()
+    // 已脱敏的决策任务也不能退回通用任务入口。
+    assert.deepEqual((await m.snapshot()).tasks,[])
+    const path='/task/'+board.runId
+    assert.equal((await m.get(path)).status,404)
+    const outsider=f.matter(m.id,await f.session())
+    assert.equal((await outsider.get(path)).status,404)
+    assert.equal((await outsider.get()).status,404)
     assert.equal(changed.gate.stale,true)
     assert.equal(changed.gate.ready,false)
     assert.equal(changed.board,undefined)

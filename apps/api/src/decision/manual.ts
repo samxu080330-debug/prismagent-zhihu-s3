@@ -102,7 +102,9 @@ export async function manual(repo:DecisionRepository,s:DecisionRecord,c:Manual,s
       break
     case 'decision_history_use': {
       const {condition,value}=await repo.use(c.referenceId)
-      requireState(config.conditions.length<8 && !config.conditions.some(x=>x.label.trim()===condition.label.trim()))
+      requireState(![...config.routes,...config.conditions,...config.reasons].some(x=>x.id===c.referenceId))
+      const normalized=(label:string)=>label.normalize('NFKC').trim()
+      requireState(config.conditions.length<8 && !config.conditions.some(x=>normalized(x.label)===normalized(condition.label)))
       requireState(config.weekLimit===undefined || condition.weeks)
       config.conditions.push({id:c.referenceId,label:condition.label,options:condition.options,reasonIds:[],
         ...(config.weekLimit!==undefined && {weeks:condition.weeks})})

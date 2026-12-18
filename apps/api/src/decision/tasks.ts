@@ -32,10 +32,10 @@ const pinOf = (run:RunRecord):TaskVersionPin|undefined=>{
   if (raw) return JSON.parse(raw.text)
 }
 export function ownsTask(run:RunRecord) {
-  return pinOf(run)?.capabilityVersion===version
+  return run.extension===true || pinOf(run)?.capabilityVersion===version
 }
 function pin(roles:Role[],tier:Plan['tier'],approvedCostLimit:number):TaskVersionPin {
-  const base:Omit<TaskVersionPin,'protocolHash'> = {v:2,archiveFormat:1,promptVersion:'task-2',capabilityVersion:version,tier,approvedCostLimit,
+  const base:Omit<TaskVersionPin,'protocolHash'> = {v:2,extension:true,archiveFormat:1,promptVersion:'task-2',capabilityVersion:version,tier,approvedCostLimit,
     toolsDigest:expertProtocol,toolsVersion:1,modelId,effort:'high',pricingVersion:price.version,
     readTools:roles.includes('research')?['search','read_source']:[]} as const
   return {...base,protocolHash:digest([base,roles,roles.map(r=>labels[r])])}
@@ -180,7 +180,22 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
   async function execute(ctx:CommandContext,work:Work,out:DecisionReceipt) {
     const {scope,db,session}=ctx, {approval,roles}=work, {requestId}=out
     const controller=new AbortController(), signal=AbortSignal.any([ctx.signal,controller.signal])
-    let run=work.run, sources:Source[]|undefined
+    let run=work.run, sources:Source[]|undefined, blocked:unknown
+    const reserve:CommandContext['reserve']=async input=>{
+      try { return await ctx.reserve(input) }
+      catch (error) {
+        const status=(error as {statusCode?:number})?.statusCode
+        if (status===429 || status===503) blocked=error
+        throw error
+      }
+    }
+    const expiry=new Map<string,number>()
+    function available() {
+      return sources?.map((x):Source=>{
+        if (x.provider==='personal' || x.status!=='original' || (expiry.get(x.id) ?? 0)>Date.now()) return x
+        return {id:x.id,provider:x.provider,version:x.version,runId:x.runId,status:'expired',reason:'网页授权已过期'}
+      })
+    }
     const {runId}=run
     const runs=mysqlRunStore(db,session)
     function check() {
@@ -196,7 +211,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       const role=roles[run.step-1]
       requireState(role===expert.role)
       check()
-      const release=await ctx.reserve({scope,runId,profile:run.budget.profile,signal,step:run.step,attempt:1})
+      const release=await reserve({scope,runId,profile:run.budget.profile,signal,step:run.step,attempt:1})
       try {
         const result=await delegateReadOnly({
           run,expert,model:offlineModel(role,options),signal,billing,modelId,pauseBeforeNext:role==='profile' && work.pause,
@@ -231,11 +246,15 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
         switch (role) {
           case 'research': {
             const approved=requireState(approval)
-            await withResearch({ctx,signal,run,runs,current,providers:options.providers,approval:approved,keep:worst*roles.length},
-              (read,verify)=>delegate(research(approved.query,read),verify))
+            await withResearch({ctx:{...ctx,reserve},signal,run,runs,current,providers:options.providers,approval:approved,keep:worst*roles.length},
+              (read,verify)=>{
+                if (blocked && !read.some(x=>x.original)) throw blocked
+                for (const x of read) if (x.expiresAt) expiry.set(x.source.id,x.expiresAt)
+                return delegate(research(approved.query,read),verify)
+              })
             break
           }
-          case 'profile': await delegate(profile(requireState(s.config),runId,requireState(claim),sources ?? [])); break
+          case 'profile': await delegate(profile(requireState(s.config),runId,requireState(claim),available() ?? [])); break
           case 'review': await delegate(review(requireState(s.config),requireState(s.board))); break
           case 'experiment': await delegate(experiment(requireState(s.scenarios.find(x=>x.id===s.job?.targetId)))); break
           case 'changes': await delegate(changes(requireState(s.comparison).diffs)); break
@@ -244,7 +263,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       }
     } catch (e) { failure=e instanceof Error?e.message:'failed' }
     finally { active.delete(runId) }
-    const receipt=await withDecision(db,session,scope,options,async repo=>{
+    const {receipt,empty}=await withDecision(db,session,scope,options,async repo=>{
       const current=await repo.runs.get(scope,runId)
       const s=repo.state
       const attached=s?.job?.runId===runId && current.matterVersion===repo.version && current.grantVersion===repo.grantVersion
@@ -260,10 +279,11 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       const status=final.status==='cancelled'?'cancelled':attached?jobView(final,s.job!).status:'stale'
       const receipt:DecisionReceipt={...out,status}
       await repo.resolve(receipt)
-      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') receipt.sources=sources
-      return receipt
+      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') receipt.sources=available()
+      return {receipt,empty:!final.budget.calls && !final.budget.actions}
     })
     ctx.publish({type:'decision_result',runId,requestId,status:receipt.status})
+    if (empty && blocked) throw blocked
     return receipt
   }
   return {execute,stop,abort}

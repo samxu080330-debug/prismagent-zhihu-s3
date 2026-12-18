@@ -1,0 +1,127 @@
+import { randomUUID } from 'node:crypto'
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { sql } from 'kysely'
+import { accounts, blocker, fixture, provider, quick, scenarios } from '../testing/decisions.ts'
+
+const x=scenarios[0]
+const approval={query:x.query,sites:['alpha.example'],materials:[],approved:true}
+
+test('未获准的查询、越权材料、未知平台不外发；摘要只作缺口，另一份原文可核对',async t=>{
+  let search=0,reads=0
+  const alpha=provider('alpha','')
+  const f=await fixture(t,{providers:{
+    alpha:{records:[{...alpha.records[0],snippet:x.web[0],summary:true}],respond:q=>{
+      if ('query' in q.args) search++
+      else reads++
+      return 'ok'
+    }},
+    beta:provider('beta',x.web[1],q=>{
+      if ('query' in q.args) search++
+      else reads++
+      return 'ok'
+    }),
+  }})
+  const m=f.matter()
+  await m.init(x)
+  const query={...quick,purpose:'research'}
+  for (const change of [{approved:false},{query:x.query+'\n'},{sites:['other.example']},{token:'client'},{sites:[],materials:[]}]) {
+    assert.equal((await m.post({...query,research:{...approval,...change}})).status,400)
+  }
+  const foreign=f.matter(randomUUID(),await f.session())
+  await foreign.init(x)
+  const unauthorized=await foreign.send({kind:'material_add',text:x.material})
+  assert.equal((await m.post({...query,research:{...approval,materials:[unauthorized]}})).status,403)
+  assert.equal(search+reads,0)
+  const command={...query,requestId:randomUUID(),research:{...approval,sites:['alpha.example','beta.example']}}
+  const result=await m.send(command)
+  assert.equal(result.status,'partial')
+  assert.deepEqual([search,reads],[2,1])
+  const [summary,valid]=result.sources!
+  assert.equal(summary.status,'summary_only')
+  assert.equal(summary.quote,undefined)
+  assert.equal(summary.relation,undefined)
+  assert.equal(valid.status,'original')
+  assert.equal(valid.quote,x.web[1])
+  const job=(await m.view()).task!
+  assert.equal((await accounts(f.db(),job)).calls,1)
+  assert.ok(job.budget.settled>15000 && job.budget.settled<20000)
+  assert.equal((await m.post({...command,research:{...command.research,query:x.alternative}})).status,409)
+  assert.equal((await m.send(command)).sources,undefined)
+  assert.deepEqual([search,reads],[2,1])
+})
+
+for (const search of [false,true]) {
+  test((search?'MCP':'模型')+' 首次槽位拒绝保留重试提示与零费用终态，不留活动槽',async t=>{
+    let dispatch=0,reservations=0
+    const status=search?503:429
+    const f=await fixture(t,{providers:{alpha:provider('alpha',x.web[0],()=>{dispatch++;return 'ok'})},
+      async beforeExpert(){dispatch++}},
+    {safety:{async reserve() {
+      reservations++
+      throw Object.assign(new Error(status===429?'rate_limited':'read_only'),{statusCode:status,retryAfter:7})
+    }}})
+    const m=f.matter()
+    await m.init(x)
+    const cmd={...quick,requestId:randomUUID(),...search?{purpose:'research',research:approval}:{purpose:'profile'}}
+    const denied=await m.post(cmd)
+    assert.equal(denied.status,status)
+    if (status===429) assert.equal(denied.headers.get('retry-after'),'7')
+    const job=(await m.view()).task!
+    assert.equal(job.status,'partial')
+    assert.deepEqual(job.budget,{limit:300000,settled:0,pending:0,reserved:0})
+    assert.equal((await m.send(cmd)).status,'partial')
+    assert.deepEqual([dispatch,reservations],[0,1])
+    const {rows}=await sql`select run_id from active_task where run_id=${job.runId}`.execute(f.db())
+    assert.equal(rows.length,0)
+  })
+
+  test((search?'MCP':'模型')+' 预留后撤销写权，派发前重验而且无在途费用',async t=>{
+    let dispatch=0,armed=true
+    const f=await fixture(t,{providers:{alpha:provider('alpha',x.web[0],()=>{dispatch++;return 'ok'})},
+      async beforeExpert(){dispatch++},
+      async assertWritable(tx,owner,matter) {
+        if (!armed) return
+        const {rows}=await sql`select 1 from agent_run r join run_attempt a using(run_id)
+          where r.owner_id=${owner} and r.matter_id=${matter} and a.settlement='started'`.execute(tx)
+        if (rows.length) throw Object.assign(new Error('read_only'),{statusCode:503})
+      }})
+    const m=f.matter()
+    await m.init(x)
+    const cmd=search?{...quick,purpose:'research',research:approval}:{...quick,purpose:'profile'}
+    const result=await m.send(cmd)
+    armed=false
+    assert.equal(result.status,'partial')
+    assert.equal(dispatch,0)
+    const view=await m.view()
+    assert.equal(view.board,undefined)
+    assert.equal(view.research,undefined)
+    assert.equal(view.task!.budget.settled,0)
+    assert.equal(view.task!.budget.pending,0)
+    await accounts(f.db(),view.task!)
+  })
+}
+
+test('热关闭阻止新专家和迟到剖面，旧试算与账目可读',async t=>{
+  const pause=blocker()
+  let attempts=0
+  const f=await fixture(t,{async beforeExpert(){attempts++;await pause.hold()}})
+  const m=f.matter()
+  await m.init(x)
+  await m.send({kind:'decision_freeze'})
+  const plan={...quick,purpose:'profile'}
+  const running=m.send(plan)
+  await pause.started
+  f.env.FEATURE_TASK_MODE='false'
+  pause.open()
+  assert.equal((await running).status,'partial')
+  assert.equal((await m.post(plan)).status,503)
+  f.env.FEATURE_DECISIONS='false'
+  assert.equal((await m.post({kind:'decision_reset'})).status,503)
+  const view=await m.view()
+  assert.equal(view.enabled,false)
+  assert.equal(view.board,undefined)
+  assert.equal(view.scenarios.length,1)
+  assert.equal((await accounts(f.db(),view.task!)).calls,1)
+  assert.equal(attempts,1)
+})
