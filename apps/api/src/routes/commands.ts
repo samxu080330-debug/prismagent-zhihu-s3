@@ -64,7 +64,7 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
   }
   async function snapshot(ctx:Context) {
     const {session,scope} = ctx, flags = features(env)
-    return transaction(db).execute(async tx => {
+    const apply = async (tx:Db) => {
       await userId(tx,session,true)
       const local = {...ctx,db:tx}
       const matter = await read(local)
@@ -88,7 +88,8 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
         extensions:await options.snapshot?.(local),boundaries:await boundaries(local,matter),features:flags,memories,rights,consentVersion,
         materials:flags.retrieval ? await listMaterials(tx,scope) : [],tasks,
         activeTask:tasks.find(t=>['running','paused','migration_required'].includes(t.status)) ?? null}
-    })
+    }
+    return ctx.db.isTransaction ? apply(ctx.db) : transaction(ctx.db).execute(apply)
   }
 
   async function cancel(ctx:CommandContext) {

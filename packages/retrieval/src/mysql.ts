@@ -173,17 +173,21 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
     },
   }
 
-  async function create(scope: Scope) {
+  async function create(scope: Scope, authorize?: (tx:Db) => Promise<void>) {
     const s = bind(scope)
-    await sql`insert into retrieval_scope (scope_id, owner_id, matter_id, topic, purpose, grant_version,
-      index_id, chunk_version, vector_version, revision)
-      values (${space(s)}, ${s.owner}, ${s.matter}, ${s.topic}, ${s.purpose}, ${s.grant}, ${randomUUID()},
-        ${CHUNK_VERSION}, ${field(encoder.version)}, 1)
-      on duplicate key update scope_id = scope_id`.execute(db)
-    const snap = await snapshot(db, s)
-    if (!snap) throw new Error('grant_mismatch')
-    assertEncoder(snap, encoder)
-    return snap
+    async function apply(tx:Db) {
+      await authorize?.(tx)
+      await sql`insert into retrieval_scope (scope_id, owner_id, matter_id, topic, purpose, grant_version,
+        index_id, chunk_version, vector_version, revision)
+        values (${space(s)}, ${s.owner}, ${s.matter}, ${s.topic}, ${s.purpose}, ${s.grant}, ${randomUUID()},
+          ${CHUNK_VERSION}, ${field(encoder.version)}, 1)
+        on duplicate key update scope_id = scope_id`.execute(tx)
+      const snap = await snapshot(tx, s)
+      if (!snap) throw new Error('grant_mismatch')
+      assertEncoder(snap, encoder)
+      return snap
+    }
+    return authorize ? db.transaction().execute(apply) : apply(db)
   }
 
   async function put(scope: Scope, input: Material, authorize?: (tx:Db) => Promise<void>) {

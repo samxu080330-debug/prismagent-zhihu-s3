@@ -36,8 +36,10 @@ export async function materialCommand(db:Db,scope:Scope,c:MaterialCommand,author
   if (c.kind === 'material_add') {
     if (typeof c.text !== 'string' || !c.text.trim() || c.text.length > 100_000) throw new DataError('invalid')
     const gate = isolation(db)
-    if (gate) checkGate(gate,scope.userId,scope.matterId,true)
-    await retrieval.create(s)
+    await retrieval.create(s,gate ? async tx=>{
+      await tx.selectFrom('principal').select('owner_id').where('owner_id','=',scope.userId).forUpdate().executeTakeFirstOrThrow()
+      checkGate(gate,scope.userId,scope.matterId,true)
+    } : undefined)
     const recordedAt = Date.now()
     const validTo = gate ? recordedAt + 7 * 86_400_000 : null
     await retrieval.put(s,{kind:'material',id:c.requestId,version:1,text:c.text,validFrom:0,validTo,recordedAt},authorize)
