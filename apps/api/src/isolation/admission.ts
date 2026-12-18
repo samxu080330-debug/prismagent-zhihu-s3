@@ -47,6 +47,7 @@ export type AdmissionOptions = {
   check?: (request: Reservation) => void
   sample?: (sample: SlotSample) => void
   now?: () => number
+  persistence?: { key: Buffer, load: () => string, save: (data: string) => void }
 }
 
 // One Node process per beta database. A rate window counts arrivals, whereas
@@ -55,7 +56,8 @@ export class Admission {
   #now: () => number
   #check?: AdmissionOptions['check']
   #sample?: AdmissionOptions['sample']
-  #key = randomBytes(32)
+  #key: Buffer
+  #save?: (data: string) => void
   #windows = new Map<string, Window>()
   #visitors = new Set<string>()
   #active = 0
@@ -67,23 +69,39 @@ export class Admission {
     this.#now = options.now ?? Date.now
     this.#check = options.check
     this.#sample = options.sample
+    this.#key = options.persistence?.key ?? randomBytes(32)
+    this.#save = options.persistence?.save
+    if (options.persistence) {
+      this.#windows = new Map(JSON.parse(options.persistence.load()))
+      for (const [key, item] of this.#windows) {
+        if (!/^[0-9a-f]{64}$/.test(key) || ![minute, hour].includes(item.interval) ||
+            !Array.isArray(item.stamps) || item.stamps.some(n => !Number.isSafeInteger(n))) {
+          throw new Error('invalid_rate_snapshot')
+        }
+      }
+      this.sweep()
+    }
   }
 
-  #ip(address: string) {
-    return createHmac('sha256', this.#key).update(canonicalIp(address)).digest('hex')
+  #digest(value: string) {
+    return createHmac('sha256', this.#key).update(value).digest('hex')
   }
 
   sweep() {
     const now = this.#now()
+    let changed = false
     for (const [key, window] of this.#windows) {
+      if (window.stamps[0] <= now - window.interval) changed = true
       while (window.stamps.length && window.stamps[0] <= now - window.interval) window.stamps.shift()
       if (!window.stamps.length) this.#windows.delete(key)
     }
+    if (changed) this.#save?.(JSON.stringify([...this.#windows]))
     this.#drain()
   }
 
   #admit(...rules: Rule[]) {
     const now = this.#now()
+    for (const rule of rules) rule[0] = this.#digest(rule[0])
     let retryMs = 0
     for (const [key, count, interval] of rules) {
       const stamps = this.#windows.get(key)?.stamps
@@ -97,20 +115,23 @@ export class Admission {
       window.stamps.push(now)
       this.#windows.set(key, window)
     }
+    this.#save?.(JSON.stringify([...this.#windows]))
   }
 
   session(ip: string) {
-    this.#admit(['session:' + this.#ip(ip), 5, minute])
+    if (this.#closed) deny(503, 'read_only')
+    this.#admit(['session:' + canonicalIp(ip), 5, minute])
   }
 
   // Called only for a verified visitor and a previously unseen request.
   command(owner: string, ip: string, kind: string): Release | undefined {
+    if (this.#closed) deny(503, 'read_only')
     if (kind === 'task_start' || kind === 'task_migrate' || kind === 'decision_run') {
       this.#admit(['task:' + owner, 2, hour])
     }
     if (kind !== 'chat') return
     if (this.#visitors.has(owner)) deny(429, 'rate_limited', 1)
-    this.#admit(['visitor:' + owner, 6, minute], ['chat:' + this.#ip(ip), 30, minute])
+    this.#admit(['visitor:' + owner, 6, minute], ['chat:' + canonicalIp(ip), 30, minute])
     this.#visitors.add(owner)
     return once(() => this.#visitors.delete(owner))
   }
