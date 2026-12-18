@@ -41,3 +41,33 @@ for (const name of ['return_verify','write','delegate']) test('只有受限结�
   assert.equal(saved.status,status.ok?'paused':'running')
   assert.equal(JSON.stringify(saved.notes).includes('source'),false)
 })
+
+for (const testCase of ['duplicate','escape','abort_before_dispatch']) {
+  test('无效专家尝试仅结账 · '+testCase,async()=>{
+    const database = memoryRunDatabase()
+    database.seed(scope,1)
+    const runs = memoryRunStore(scope.userId,{database})
+    const run = await runs.claim(target(await runs.create({...input(scope),plan:['核对'],taskPin})),'holder',15000)
+    const argsJson = testCase==='duplicate'?'{"x":1,"x":2}':String.raw`{"x":[{"key":1,"ke\u0079":2}]}`
+    const controller = new AbortController()
+    const model = fakeModel([{events:[
+      {type:'tool_call',index:0,callId:'one',name:'return_verify',argsJson},
+      {type:'usage',usage},{type:'done',stopReason:'tool_calls'},
+    ]}])
+    let gate = 0, dispatch = 0, verified = 0, commit = 0
+    const abort = testCase==='abort_before_dispatch'
+    const result = await delegateReadOnly({
+      run,expert:{...expert,verify(){verified++;return 'ok'}},model,modelId:'m',
+      ports:{clock,trace:{emit(event){if(event.type==='dispatch')dispatch++}},pricing,runs,circuit:modelCircuit(clock)},
+      billing:{provider:'p',billingAccountRef:'a'},signal:controller.signal,
+      current:async()=>{if (++gate===2 && abort) controller.abort()},
+      commit:async(proof)=>{commit++;return runs.finishAttempt(proof)},
+    })
+    const saved = await runs.get(scope,run.runId)
+    assert.equal(result.ok,false)
+    if (!abort) assert.deepEqual(result,{ok:false,code:'invalid_result'})
+    assert.deepEqual([dispatch,verified,commit],[abort?0:1,0,0])
+    assert.deepEqual(saved.budget.money,{limit:300000,settled:abort?0:560,reserved:0,pending:0})
+    assert.equal(saved.step,1)
+  })
+}

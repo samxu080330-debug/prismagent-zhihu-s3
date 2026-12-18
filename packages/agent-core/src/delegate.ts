@@ -1,4 +1,5 @@
 import type { BillingIdentity, FinishAttempt, FinishResult, Model, ModelRequest, RunRecord, StepUpdate, TaskVersionPin, ToolSpec } from './ports.ts'
+import { uniqueKeys } from './check-actions.ts'
 import { digest } from './store/driver.ts'
 import { dispatchAttempt, guardFor } from './step.ts'
 
@@ -78,8 +79,11 @@ export async function delegateReadOnly<T>(input:ExpertAttempt<T>) {
       if (result.stop !== 'tool_calls' || result.calls.length !== 1 || result.text.trim() ||
         result.calls[0].name !== request.tools[0].function.name) return denied('invalid_result')
       let value:T
-      try { value=expert.verify(JSON.parse(result.calls[0].argsJson)) }
-      catch { return denied('invalid_result') }
+      try {
+        const raw = result.calls[0].argsJson
+        uniqueKeys(raw)
+        value=expert.verify(JSON.parse(raw))
+      } catch { return denied('invalid_result') }
       await input.current()
       signal.throwIfAborted()
       const update = checkpoint(run,pin,expert.role,!!input.pauseBeforeNext)
