@@ -336,3 +336,28 @@ test('duplicate and cancellation can pass an occupied visitor slot, then task st
     assert.equal((await http(restarted.origin,root,owner)).body.messages[0].text,'仍然可以手动修订')
   } finally { await restarted.close() }
 })
+
+test('a second upload at matter version zero requires reconfirmation and replay never increments the scope',async t=>{
+  const {send,post,get,control}=await fixture(t)
+  const first=command('material_add',0,{text:plan.erase.material})
+  await send(first)
+  const old=(await get('/privacy')).body
+  assert.equal(old.version,0)
+  assert.equal(old.counts.materials,1)
+  assert.ok(old.scopeRevision>=1)
+  await send(first)
+  assert.equal((await get('/privacy')).body.scopeRevision,old.scopeRevision)
+  await send(command('material_add',0,{text:scenes[0].material}))
+  const unsafe={requestId:randomUUID(),expectedVersion:0,confirm:true}
+  assert.equal((await post(unsafe,'/delete')).status,400)
+  assert.equal((await post({...unsafe,expectedScopeRevision:old.scopeRevision},'/delete')).status,409)
+  const current=(await get('/privacy')).body
+  assert.equal(current.version,0)
+  assert.ok(current.scopeRevision>old.scopeRevision)
+  assert.equal(current.counts.materials,2)
+  control({enabled:false})
+  const confirmed={...unsafe,expectedScopeRevision:current.scopeRevision}
+  assert.equal((await post(confirmed,'/delete')).status,204)
+  assert.equal((await post(confirmed,'/delete')).status,204)
+  assert.equal((await get('/privacy')).status,404)
+})
