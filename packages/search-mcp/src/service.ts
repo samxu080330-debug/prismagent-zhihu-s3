@@ -14,6 +14,8 @@ interface Options {
   limits: Limits
   current(scope:Readonly<Scope>):boolean
   now?: () => number
+  // 只通知宿主复查已登记的请求。晚到的正文或其他业务结果不能交给订阅者。
+  lateSettlement?(requestId:string):void | Promise<void>
 }
 
 export function createOfflineSearch(options: Options) {
@@ -94,7 +96,12 @@ export function createOfflineSearch(options: Options) {
       const result = await Promise.race([stopped,task])
       if (!result) {
         settle()
-        void task.then(r => { if (r.usage) settle(r.usage) }).catch(() => { /* 冲突票已冻结 */ })
+        void task.then(r => {
+          if (r.usage) {
+            settle(r.usage)
+            return options.lateSettlement?.(c.meta.request_id)
+          }
+        }).catch(() => { /* 冲突票已冻结，宿主无法入账时仍按待核处理 */ })
         outage = !signal.aborted && !session.abort.signal.aborted
         c.verify()
         deny('DEADLINE')
