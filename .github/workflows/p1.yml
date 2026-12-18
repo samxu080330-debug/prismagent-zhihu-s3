@@ -45,6 +45,7 @@ jobs:
           npm --prefix packages/eval run replay -- --ci
       - run: npm run build:p1
       - run: npm run test:core
+      - run: sha256sum -c eval/fixtures/phase2/decisions.sha256 && npm run test:decision
       - run: npm run db:p1
       - run: npm run migrate:p1
       - run: npm run test:p1

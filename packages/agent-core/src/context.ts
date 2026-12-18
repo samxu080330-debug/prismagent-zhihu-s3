@@ -32,7 +32,9 @@ export type ContextRow = FactRow | GapRecord | RowBase & (
   | { kind: 'assumption' | 'note' }
   | { kind: 'candidate', slot: string }
   | { kind: 'experiment', routeId: string, view: string }
-  | { kind: 'memory' | 'source', purpose: string, allowed: boolean }
+  | { kind: 'source', purpose: string, allowed: boolean, fromSearch?:boolean }
+  | { kind: 'memory', purpose: string, allowed: boolean, memoryValidity?: 'bounded'|'open'|'uncertain',
+      field?: { slot: string, value:string, validFrom:number|null, conflicts:boolean } }
 )
 interface Access { purpose: string, grantVersion: number, nowMs: number }
 interface SnapshotReader extends ScopedReader {
@@ -96,7 +98,7 @@ function live(rows: readonly ContextRow[], scope: Scope, filter: Access, onDupli
     && (r.expiresAtMs === undefined || r.expiresAtMs > filter.nowMs)
     && (r.grantVersion === undefined || r.grantVersion === filter.grantVersion)
     && (r.kind !== 'memory' && r.kind !== 'source' || (r.allowed && r.purpose === filter.purpose
-      && (r.kind !== 'memory' || r.expiresAtMs !== undefined))))
+      && (r.kind !== 'memory' || r.expiresAtMs !== undefined || r.memoryValidity === 'open' || r.memoryValidity === 'uncertain'))))
 }
 
 // P1 使用有界关键词匹配。过滤在限量和排序之前。
@@ -234,6 +236,7 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
       if (r.kind === 'message' && r.role === 'user' && !r.material)
         citations.set(ref,{ id:r.id, version:r.version, quote:r.text, start:0, end:r.text.length })
       else if (r.evidence?.objectKey) citations.set(ref,r.evidence)
+      else if (r.evidence?.kind && (r.kind === 'memory' || r.kind === 'source')) citations.set(ref,r.evidence)
     }
     const tools = input.catalog?.(askable, review, [...citations.keys()]) ?? input.tools
     const summary = [...fixed, ...notes].filter(r => !obsolete.has(r.id)).map(r => {
@@ -255,10 +258,14 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
       本轮提问事项: input.chat?.choice?.target,
     } : checklist
     const tag = chat ? 'turn_state' : 'ledger'
-    const header: ModelMessage = { role: 'user', content: '<' + tag + '>' + escape(JSON.stringify(display)) + '</' + tag + '>' }
     const material = (r: ContextRow) => '<source id="' + refOf(r.id) + '" kind="' + r.kind +
-      '" trust="external">材料：' + escape(r.text) + '</source>'
-    const extra = [...memories, ...sources].map(material).join('\n')
+      '" trust="external">材料：' + (r.kind === 'memory' && r.field ?
+        escape(JSON.stringify([r.field.slot,r.field.value,r.field.validFrom,r.expiresAtMs ?? r.memoryValidity,
+          r.field.conflicts ? '冲突待核，勿作唯一事实' : ''])) : '') + escape(r.text) + '</source>'
+    const block = chat && memories.length ? '<memory_block>' + memories.map(material).join('\n') + '</memory_block>' : ''
+    const directory = input.chat?.materialCount ? '<source_dir>可查本地授权材料 ' + input.chat.materialCount + ' 份</source_dir>' : ''
+    const header: ModelMessage = { role: 'user', content: '<' + tag + '>' + escape(JSON.stringify(display)) + directory + block + '</' + tag + '>' }
+    const extra = (chat ? sources.filter(r => r.kind !== 'source' || !r.fromSearch) : [...memories,...sources]).map(material).join('\n')
     const dialogue = [...recent, current!].map((r): ModelMessage => {
       if (r.kind !== 'message') throw new Error('invalid_reference')
       // 助手历史不能作为原话引用来源，不再加 [mN] 前缀，避免模型照抄内部代号到可见正文。
@@ -271,11 +278,12 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
     const messages = chat ? [...dialogue, ...materialMessages, header, ...tail] : [header, ...materialMessages, ...dialogue, ...tail]
     const inputTokens = Math.max(countInput({ countTokens: input.countTokens, tools }, system, messages),
       input.measure?.(system,messages,tools) ?? 0)
-    return { refs, citations, tools, messages, inputTokens, extra, dialogue, header }
+    return { refs, citations, tools, messages, inputTokens, extra, dialogue, header, block }
   }
   for (;;) {
-    const { refs, citations, tools, messages, inputTokens, extra, dialogue, header } = assemble()
-    const heavyMaterials = extra && input.countTokens(extra) > 1_600
+    const { refs, citations, tools, messages, inputTokens, extra, dialogue, header, block } = assemble()
+    if (block && input.countTokens(block) > 400) { memories.pop(); continue }
+    const heavyMaterials = extra && input.countTokens(extra + block) > 1_600
     const heavyLedger = input.countTokens(header.content) > 1_600
     const longDialogue = input.countTokens(JSON.stringify(dialogue)) > 2_400
     const canTrim = (m: typeof recent[number]) => !m.correction && !m.negation
@@ -296,8 +304,13 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
     })
     // 续传中可能携带上一步原文。即使本次因长度或排序未再次分配代号，也要独立核权。
     const dependencies = [...refs.map(x => x.row), ...(input.tailSources ?? [])]
+    // 读取结果仍在工具续传中。被裁掉的来源也须保留授权依赖，临时原文不得随终答入库。
+    for (const source of data) if (source.kind === 'source' && source.fromSearch && !dependencies.some(r => r.id === source.id)) {
+      dependencies.push(source)
+    }
     // 历史即使因长度裁掉，仍是原话核验和拒答/更正判定的依赖。
     if (chat) dependencies.push(...history.filter(r => !r.material && !refs.some(b => b.row.id === r.id)))
+    if (chat) chat.state.originals.push(...[...citations.values()].flatMap(x => x.kind ? [x.quote] : []))
     return { system, messages, inputTokens, reader, refs, citations, sources: readable, dependencies, gaps, askable, review, tools,
       boundaries: chat?.state,
       reviewOptions: { ...reviewOptions, counters: undefined },
@@ -314,6 +327,8 @@ export async function recheckContext(ctx: Context, nowMs: number) {
   for (const row of ctx.dependencies) {
     const r = current.get(row.id)
     if (!sameScope(row.scope, ctx.scope) || !r || r.kind !== row.kind || r.text !== row.text || r.version !== row.version ||
+      row.evidence?.kind && !isDeepStrictEqual(r.evidence,row.evidence) ||
+      row.kind === 'memory' && r.kind === 'memory' && !isDeepStrictEqual(r.field,row.field) ||
       r.kind === 'message' && row.kind === 'message' && (r.role !== row.role || !!r.material !== !!row.material)) {
       throw new Error('stale_reference')
     }

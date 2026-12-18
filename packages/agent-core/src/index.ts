@@ -11,7 +11,7 @@ export * from './run-chat.ts'
 export * from './guard-client.ts'
 export {
   hasInvalidQuote, nativeBody, quotations, reasonFor, stripMessageRefs,
-  type DeliveryCut, type DeliveryStats, type Removal, type TextViolation,
+  type ClaimChecker, type DeliveryCut, type DeliveryStats, type Removal, type TextViolation,
 } from './delivery.ts'
 export type { ChatBoundaries, ChatChoice, ChatPrompt } from './chat-context.ts'
 export { splitToolMarkup } from './tool-markup.ts'

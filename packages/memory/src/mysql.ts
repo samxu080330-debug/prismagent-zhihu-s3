@@ -119,7 +119,7 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
   const { scope } = config
   return {
     transaction<T>(write: boolean, work: (tx: Tx) => T | Promise<T>) {
-      return db.transaction().setIsolationLevel('read committed').execute(async trx => {
+      const apply = async (trx: Db) => {
         if (!/^[a-f0-9]{64}$/.test(tokenHash)) throw new DataError('unauthenticated')
         const owner = await trx.selectFrom('guest_session as s').innerJoin('principal as p', 'p.owner_id', 's.owner_id')
           .select('p.owner_id').where('s.token_hash', '=', tokenHash).forUpdate().executeTakeFirst()
@@ -152,7 +152,8 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
         })
         if (before) await persist(trx, key, before, state)
         return structuredClone(result)
-      })
+      }
+      return db.isTransaction ? apply(db) : db.transaction().setIsolationLevel('read committed').execute(apply)
     },
   }
 }
