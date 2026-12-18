@@ -1,4 +1,4 @@
-import type { BillingIdentity, FinishAttempt, FinishResult, Model, ModelRequest, RunRecord, StepUpdate, TaskVersionPin, ToolSpec } from './ports.ts'
+import type { BillingIdentity, FinishAttempt, FinishResult, Model, ModelRequest, RunRecord, StepUpdate, TaskVersionPin, ToolSpec, WriteGuard } from './ports.ts'
 import { uniqueKeys } from './check-actions.ts'
 import { digest } from './store/driver.ts'
 import { dispatchAttempt, guardFor } from './step.ts'
@@ -20,7 +20,8 @@ export interface ExpertAttempt<T> {
   billing:BillingIdentity
   signal:AbortSignal
   pauseBeforeNext?:boolean
-  current():Promise<void>
+  // 已获预留的最后一次派发检查同时带上持有者和代次。
+  current(beforeDispatch?:WriteGuard):Promise<void>
   commit(proof:Commit,value:T):Promise<FinishResult>
 }
 
