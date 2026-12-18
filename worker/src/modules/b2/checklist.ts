@@ -52,6 +52,64 @@ function mergeBackground(sql: SqlExecutor, matterId: string, note: A1Chat['notes
   return { value: merged || value, carriedFrom: hasCarried ? Number(prior.carried_from_topic_revision) : null }
 }
 
+/**
+ * 清单只存合并后的值与末段来源。按现有清单变更还原每次新增的段落，免得
+ * A1 改写措辞后认不出旧段，或凭相似字句删掉另一条回答。只读当前题的变更。
+ * 事件有保留期限。若首帧已是合并值，只认末段，不猜前面各段属于谁。
+ */
+function backgroundSources(sql: SqlExecutor, matterId: string, slot: string) {
+  const updates = sql.exec(`SELECT
+      json_extract(payload_json, CASE event_type WHEN 'snapshot' THEN '$.matter.known.' ELSE '$.set.known.' END || ?) AS value,
+      json_extract(payload_json, CASE event_type WHEN 'snapshot' THEN '$.matter.knownNotes.' ELSE '$.set.knownNotes.' END || ? || '.source') AS source
+    FROM event_log WHERE scope_id=? AND (event_type='snapshot' OR (event_type='patch' AND json_type(payload_json,'$.set.known')='object'))
+    AND seq>=COALESCE((SELECT MAX(seq) FROM event_log WHERE scope_id=? AND event_type='patch'
+      AND json_extract(payload_json,'$.set.topicBasis.revision')=${CURRENT_TOPIC}
+      AND json_extract(payload_json,'$.set.topicBasis.needsReframe')=1),0)
+    ORDER BY seq`, slot, slot, matterId, matterId).toArray()
+  let previous: Map<string, string | null> | undefined
+  for (const update of updates) {
+    const value = String(update.value ?? '')
+    const parts = noteParts(value)
+    const source = update.source ? String(update.source) : null
+    const next = new Map<string, string | null>()
+    for (const part of parts) {
+      const added = previous && !previous.has(part)
+      // 合并达到字数上限时，首段可能是此前一段的尾部，不能把它错算到新回答。
+      if (previous && added && part === parts[0] && parts.length > 1 && [...value].length === A1_NOTE_VALUE_MAX) {
+        const prior = [...previous].filter(([text]) => text.endsWith(part))
+        if (prior.length) {
+          next.set(part, prior.length === 1 ? prior[0][1] : null)
+          continue
+        }
+      }
+      next.set(part, source && (added || part === parts.at(-1)) ? source : previous?.get(part) ?? null)
+    }
+    previous = next
+  }
+  return previous ?? new Map<string, string | null>()
+}
+
+export function dropAnswerFromBackground(sql: SqlExecutor, matterId: string, messageId: string, now: number) {
+  const rows = sql.exec(`SELECT slot,value_text,source_message_id,note_status,origin FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC}
+    AND slot IN ('limit','deadline','experience') AND status='confirmed' AND origin IN ('answer','note')`, matterId).toArray()
+  const where = `WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND slot=?`
+  for (const row of rows) {
+    const parts = noteParts(String(row.value_text))
+    // 原话直记、单段与整项标记都有明确的唯一来源。
+    if (row.origin === 'answer' || (row.note_status ?? 'answered') !== 'answered' || parts.length < 2) {
+      if (row.source_message_id === messageId) sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
+      continue
+    }
+    const sources = backgroundSources(sql, matterId, String(row.slot))
+    sources.set(parts.at(-1)!, row.source_message_id ? String(row.source_message_id) : null)
+    const keep = parts.filter(part => sources.get(part) !== messageId)
+    if (keep.length === parts.length) continue
+    if (keep.length) sql.exec(`UPDATE checklist_item SET value_text=?,source_message_id=?,updated_at=? ${where}`,
+      keep.join('；'), sources.get(keep.at(-1)!) ?? null, now, matterId, row.slot)
+    else sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
+  }
+}
+
 /** 仅累积 A1 补充的三项背景；明确标记没有或不确定时仍整体更新。 */
 export function saveNote(sql: SqlExecutor, matterId: string, note: A1Chat['notes'][number], now: number) {
   const value = note.value || (note.status === 'none' ? '没有' : '还不确定')
