@@ -6,7 +6,7 @@ import { blank, calculate, gate, parseDecision, requireState } from '@prism/deci
 import { claimChecker } from '@prism/verify'
 import { readMaterial } from '../adapters/materials.ts'
 import { manual } from './manual.ts'
-import { enabled, jobView, ownsTask, start, tasks, type Work } from './tasks.ts'
+import { enabled, jobView, ownsTask, preflight, start, tasks, type Work } from './tasks.ts'
 import type { CommandContext, Context, Options } from './types.ts'
 
 function parse(ctx:CommandContext) {
@@ -27,7 +27,9 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
   const s:DecisionRecord=r.state ?? blank()
   const {config,values,corrections,scenarios,draft,comparison,job}=s
   const readiness=gate(ctx.scope,config,r.latest)
-  const stale=readiness.stale || s.researchGrant!==undefined && s.researchGrant!==r.grantVersion
+  const staleResearch=readiness.stale || s.researchGrant!==undefined && s.researchGrant!==r.grantVersion
+  const staleBoard=readiness.stale || s.boardGrant!==undefined && (s.boardGrant!==r.grantVersion ||
+    !s.research?.some(x=>x.runId===s.board?.runId))
   async function evidence(x:Source):Promise<Source> {
     if (x.provider!=='personal' || x.status!=='original') return x
     if (x.version && x.start!==undefined && x.end!==undefined && env.FEATURE_RETRIEVAL_CHAT==='true') {
@@ -36,14 +38,14 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
     }
     return {...x,status:'expired',reason:'未能重新确认原文或授权',relation:undefined}
   }
-  const research=!stale && s.research ? await Promise.all(s.research.map(evidence)):undefined
+  const research=!staleResearch && s.research ? await Promise.all(s.research.map(evidence)):undefined
   const run=job && await r.runs.get(ctx.scope,job.runId)
   const task=run && job ? jobView(run,job):undefined
   if (run && task && ['running','paused'].includes(task.status) && (run.matterVersion!==r.version || run.grantVersion!==r.grantVersion))
     task.status='stale'
   return {
     enabled:enabled(env),config,gate:readiness,values,corrections,scenarios,draft,comparison,research,task,
-    board:stale?undefined:s.board,result:config && !readiness.stale?calculate(config,values):[],
+    board:staleBoard?undefined:s.board,result:config && !readiness.stale?calculate(config,values):[],
     references:await r.references(),versions:await r.versions(),history:await r.history(),
   }
 }
@@ -123,7 +125,11 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
   }
   return {
     command,ownsTask,sweep,abort:worker.abort,
-    replay:(ctx:CommandContext)=>access(ctx,r=>previous(r,parse(ctx),ctx)),
+    replay:(ctx:CommandContext)=>access(ctx,async r=>{
+      const c=parse(ctx), old=await previous(r,c,ctx)
+      if (!old && c.kind==='decision_run') preflight(env,ctx.scope,r,c)
+      return old
+    }),
     snapshot:(ctx:Context)=>access(ctx,async r=>({decision:await snapshot(env,ctx,r)})),
     claimChecker:env.FEATURE_CLAIM_CHECK==='true'?claimChecker:undefined,
   }
