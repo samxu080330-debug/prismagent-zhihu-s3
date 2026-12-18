@@ -1,9 +1,12 @@
 /* 沿用桌面与手机定稿的丹青字体、纸色和山水。面板和弹窗保留各自的排版。 */
+html:has(.p1-app), body:has(.p1-app) { overflow: hidden; scrollbar-gutter: auto }
 .p1-app {
   --paper: #fffaf1;
   position: fixed; inset: 0; display: flex; flex-direction: column;
   color: var(--ink, #1f2722); font: 17px/1.75 var(--danqing-dialogue-face, "Prism Danqing Dialogue", serif);
-  background: var(--bg, #faf2e5) var(--archive-scene, var(--pdf-paper-image, none)) center bottom/cover no-repeat;
+  background-color: var(--bg, #faf2e5);
+  background-image: linear-gradient(#fcf7f0da, #faf4e8b8 60%, #faf4e891), var(--archive-scene, var(--pdf-paper-image, none));
+  background-position: center bottom; background-size: cover; background-repeat: no-repeat;
   overflow-wrap: anywhere; padding-bottom: env(safe-area-inset-bottom);
 }
 .p1-app [hidden] { display: none }
@@ -33,6 +36,10 @@
 .p1-app :where(button:hover:not(:disabled,.prism-cite)), .p1-layout > nav button[aria-current] {
   background-color: var(--primary-soft); color: var(--primary-deep); border-color: #ccd9c7;
 }
+.p1-layout > nav button:not([aria-current]):not(:hover) {
+  background: linear-gradient(95deg, #fffaf1cc, #fffaf19c 76%, transparent);
+}
+.p1-layout > nav button[aria-current] { background: #e6ebdc; border-color: #bacab3 }
 .p1-app .p1-primary { background-color: var(--primary); color: white; border-color: var(--primary) }
 .p1-app .p1-primary:hover:not(:disabled) { background-color: var(--primary-hover) }
 .p1-app :disabled { cursor: default; opacity: .53 }
@@ -77,14 +84,17 @@
   .p1-app > header { padding: 10px 14px; font-size: 13px }
   .p1-app > header strong { font-size: 19px }
   .p1-app > header > div { gap: 8px }
-  .p1-app > header span { padding-left: 8px }
+  .p1-app > header span { padding-left: 8px; font-size: 12px }
   .p1-layout { grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr); gap: 0; padding-inline: 10px }
   .p1-layout > nav { flex-direction: row; padding: 9px 0; gap: 4px; flex-wrap: wrap }
-  .p1-layout > nav button { padding: 3px 8px; font-size: 15px; gap: 5px }
+  .p1-layout > nav button { padding: 3px 8px; min-height: 44px; font-size: 15px; gap: 5px }
+  .p1-layout > nav button:not([aria-current]):not(:hover) { background: #fffaf1bd }
   .p1-layout > nav .glyph { width: 17px }
   .p1-panel { padding: 18px 2px 48px }
   .p1-box, .p1-line { padding: 12px }
   .p1-chat { padding: 0 1px 10px }
+  .p1-tools button { min-height: 44px; min-width: 44px; padding-inline: 2px }
+  .p1-reply .prism-cite::after { display: none }
   .p1-thread { padding: 14px 5px }
   .p1-input { padding: 6px; gap: 4px }
   .p1-said, .p1-reply { font-size: 17px; padding: 12px; margin-bottom: 15px; max-width: 94% }
