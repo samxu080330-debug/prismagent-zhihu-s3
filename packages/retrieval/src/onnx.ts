@@ -93,8 +93,15 @@ export async function onnxEncoder(options: OnnxEncoderOptions = {}): Promise<Onn
   const inputNames = new Set(session.inputNames)
   const outputName = session.outputNames[0]
   let closed = false
+  let queue: Promise<unknown> = Promise.resolve()
 
-  async function infer(texts: readonly string[]): Promise<Float32Array[]> {
+  function infer(texts: readonly string[]): Promise<Float32Array[]> {
+    const run = queue.then(() => inferSerial(texts))
+    queue = run.then(() => {}, () => {})
+    return run
+  }
+
+  async function inferSerial(texts: readonly string[]): Promise<Float32Array[]> {
     if (closed) throw new Error('encoder_closed')
     if (!texts.length) return []
     const batch = tokenizer.encodeBatch(texts)
@@ -149,6 +156,7 @@ export async function onnxEncoder(options: OnnxEncoderOptions = {}): Promise<Onn
     async close() {
       if (closed) return
       closed = true
+      await queue
       await session.release()
     },
   }
