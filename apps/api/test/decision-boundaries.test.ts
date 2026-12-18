@@ -169,3 +169,39 @@ test('从首传材料的 v0 事项开始比较，保留材料授权或撤回状�
     assert.equal(after.extensions.decision.gate.ready,true)
   }
 })
+
+for (const phase of ['review','paused','done']) {
+  test('材料自然到期不依赖撤权版本，'+phase+' 时阻止迟到、续审和手工选用',async t=>{
+    const pause=blocker()
+    const f=await fixture(t,{async beforeExpert(role){if (phase==='review' && role==='review') await pause.hold()}})
+    const m=f.matter()
+    await m.init(x)
+    const material=await m.send({kind:'material_add',text:x.material})
+    const research={...approval,sites:[],materials:[material]}
+    const running=m.send({...quick,purpose:'profile',research,pauseBeforeReview:phase==='paused'})
+    if (phase==='review') await pause.started
+    else await running
+    const {board,task}=await m.view()
+    assert.ok(board && task)
+    const node=board.layers.find(l=>l.kind==='variable')!.nodes[0]
+    assert.equal(node.selectable,phase==='done')
+    await sql`update retrieval_source set valid_to=${Date.now()-1} where source_id=${material.id!}`.execute(f.db())
+    pause.open()
+    const result=await running
+    if (phase==='review') {
+      assert.equal(result.status,'partial')
+      assert.equal(result.sources,undefined)
+    }
+    const after=await m.view()
+    assert.equal(after.board,undefined)
+    assert.equal(after.research![0].status,'expired')
+    assert.equal(after.research![0].quote,undefined)
+    assert.equal((await m.post({kind:'decision_node',boardId:board.id,nodeId:node.id,action:'select'})).status,409)
+    if (phase==='paused') {
+      assert.equal(after.task!.status,'stale')
+      assert.equal((await m.post({kind:'decision_resume',runId:task.runId,runVersion:task.runVersion,approved:true})).status,409)
+    }
+    assert.equal((await m.send({...quick,purpose:'profile'})).status,'done')
+    assert.ok((await m.view()).board)
+  })
+}

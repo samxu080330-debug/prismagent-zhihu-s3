@@ -11,9 +11,8 @@ import {
   changes, experiment, expertProtocol, gate, profile, requireState, research, review, version,
   type Output, type Role,
 } from '@prism/decision'
-import { readMaterial } from '../adapters/materials.ts'
 import { offlineModel } from './model.ts'
-import { temporarySources, withResearch } from './research.ts'
+import { materialsCurrent, temporarySources, withResearch } from './research.ts'
 import type { TaskContext, Options } from './types.ts'
 
 const clock = {now:Date.now,sleep:(ms:number,signal:AbortSignal)=>delay(ms,undefined,{signal})}
@@ -106,14 +105,12 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
     if (!job.pause || job.purpose!=='profile' || s.board?.runId!==c.runId || !status.ready ||
       run.status!=='paused' || run.step!==roles.length || run.version!==c.runVersion ||
       run.pause?.runVersion!==run.version || run.pause.protocolHash!==pinOf(run)?.protocolHash ||
-      !compatible(run,job,roles)) throw new Error('conflict')
+      !compatible(run,job,roles) || !await materialsCurrent(repo,scope,c.runId)) throw new Error('conflict')
     job.requestId=c.requestId
     return {run:await repo.runs.resume(target(run),c.requestId,randomUUID(),lease),roles}
   }
   const approval=preflight(env,scope,repo,c)
-  if (approval) for (const {id,version} of approval.materials) {
-    if (!await repo.read(tx=>readMaterial(tx,scope,id,version))) throw new Error('permission')
-  }
+  if (approval && !await materialsCurrent(repo,scope,approval)) throw new Error('permission')
   const roles = rolesFor(c.purpose,!!approval)
   const profile={mode:'task',tier:c.tier,funding:c.funding} as RunProfile
   const targetId=c.purpose==='changes'?c.comparisonId:c.purpose==='experiment'?c.scenarioId:undefined
@@ -131,12 +128,13 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
   return {run,roles,approval,pause}
 }
 
-async function accepted(repo:DecisionRepository,run:RunRecord) {
+async function accepted(repo:DecisionRepository,run:RunRecord,approval?:Research) {
   await repo.writable()
   const s = requireState(repo.state)
   const current = await repo.runs.get(run.scope,run.runId)
   if (s.job?.runId!==run.runId || current.status!=='running' || run.version!==current.version ||
-      run.matterVersion!==repo.version || run.grantVersion!==repo.grantVersion || !ownsTask(current))
+      run.matterVersion!==repo.version || run.grantVersion!==repo.grantVersion || !ownsTask(current) ||
+      !await materialsCurrent(repo,run.scope,approval ?? run.runId))
     throw new Error('stale_authority')
   return s
 }
@@ -216,7 +214,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
     }
     async function current() {
       check()
-      await withDecision(db,session,scope,options,r=>accepted(r,run))
+      await withDecision(db,session,scope,options,r=>accepted(r,run,approval))
       check()
     }
     async function delegate(expert:Expert<Output>,verify?:()=>void) {
@@ -230,7 +228,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
           ports:{runs,pricing:{quote:()=>price},clock,circuit,trace:{emit(){}}},
           async current(){await current();verify?.()},
           commit:(proof,value)=>withDecision(db,session,scope,options,async repo=>{
-            const s=await accepted(repo,run)
+            const s=await accepted(repo,run,approval)
             check()
             verify?.()
             const done=await repo.runs.finishAttempt(proof)
@@ -253,7 +251,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
     try {
       while (run.status==='running') {
         const role=roles[run.step-1]
-        const {s,claim}=await withDecision(db,session,scope,options,async repo=>({s:await accepted(repo,run),claim:repo.latest?.text}))
+        const {s,claim}=await withDecision(db,session,scope,options,async repo=>({s:await accepted(repo,run,approval),claim:repo.latest?.text}))
         check()
         ctx.publish({type:'decision_progress',runId,requestId,step:run.step,stage:labels[role]})
         switch (role) {
@@ -295,7 +293,8 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       const status=final.status==='cancelled'?'cancelled':attached?jobView(final,s.job!).status:'stale'
       const receipt:DecisionReceipt={...out,status}
       await repo.resolve(receipt)
-      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') Object.assign(receipt,temporarySources(sources,expiry))
+      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true' &&
+          await materialsCurrent(repo,scope,approval ?? runId)) Object.assign(receipt,temporarySources(sources,expiry))
       return {receipt,empty:!final.budget.calls && !final.budget.actions}
     })
     if (receipt.status!=='stale') ctx.publish({type:'decision_result',runId,requestId,status:receipt.status})
@@ -327,7 +326,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
         run.matterVersion===repo.version && run.grantVersion===repo.grantVersion &&
         !run.budget.frozen && !pending.length && !run.latest && !run.budget.money.pending && !run.budget.money.reserved &&
         (role==='profile' && roles.length===2 && gate(scope,s.config,repo.latest).ready ||
-         role==='review' && s.board?.runId===runId && gate(scope,s.config,repo.latest).ready ||
+         role==='review' && s.board?.runId===runId && gate(scope,s.config,repo.latest).ready && await materialsCurrent(repo,scope,runId) ||
          role==='experiment' && s.scenarios.some(x=>x.id===job.targetId && !x.readOnly) ||
          role==='changes' && s.comparison?.runId===runId && s.comparison.authorized && s.comparison.id===job.targetId)
       if (!permitted || run.origin.kind!=='user') {

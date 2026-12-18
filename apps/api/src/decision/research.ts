@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { taskGuard, type RunRecord, type RunStore } from '@prism/agent-core'
+import { taskGuard, type RunRecord, type RunStore, type Scope } from '@prism/agent-core'
 import { digest } from '@prism/agent-core/run-store'
 import type { Research, Source } from '@prism/contracts/decision'
+import type { DecisionRepository } from '@prism/db'
 import { requireState, type Reading } from '@prism/decision'
 import { fakeEncoder, withTemporaryIndex } from '@prism/retrieval'
 import {
@@ -25,6 +26,17 @@ export function temporarySources(sources:Source[],expiry:ReadonlyMap<string,numb
     return x
   })
   return {sources:safe,...(Number.isFinite(remaining) && {sourceTtlMs:remaining})}
+}
+
+// 自然到期或正文损坏不一定推进 grantVersion。仅重验本次批准或本张剖面实际依赖的原文。
+export async function materialsCurrent(repo:DecisionRepository,scope:Scope,source:string|Research) {
+  const linked=typeof source==='string'
+    ? repo.state?.research?.filter(s=>s.runId===source && s.provider==='personal' && s.status==='original')
+    : source.materials
+  for (const {id,version} of linked ?? []) {
+    if (!version || !await repo.read(tx=>readMaterial(tx,scope,id,version))) return false
+  }
+  return true
 }
 
 const sites = {'alpha.example':'alpha','beta.example':'beta'} as const
