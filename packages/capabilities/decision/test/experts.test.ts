@@ -95,3 +95,26 @@ test('冻结试算不接受重算或代确认，变化解释不能偷换端点�
   assert.throws(()=>explain.verify({items:[{...suggestion,choice:'other'}]}))
   assert.throws(()=>changes([]))
 })
+
+test('同名原话、理由、材料各有归属，A4 不能用另一条理由中的同句放行',()=>{
+  const same='assumption', shared='可以安排'
+  const c=structuredClone(config)
+  c.basis!.messageId=same
+  c.conditions[0].reasonIds=[same,'another']
+  c.reasons=[{...c.reasons[0],id:same,text:'这周'+shared},{...c.reasons[0],id:'another',text:'下周'+shared}]
+  const runId='new_run'
+  const result=profile(c,runId,'个人主张',[{...source,runId,id:same}]).verify({
+    items:[{ref:'c0',reason:'r0',quote:shared,risk:'premise'}],
+  })
+  assert.ok(result.kind==='profile')
+  const [claim,premise,proof,blind,variable]=result.board.layers
+  const roots=[claim.nodes[0],premise.nodes[0],...proof.nodes]
+  assert.ok(roots.every(n=>n.basis[0]===same))
+  assert.deepEqual(roots.map(n=>n.basisKind),['message','assumption','reason','source'])
+  assert.ok([blind,variable].every(l=>l.nodes[0].basisKind==='node'))
+  assert.ok(blind.nodes[0].basis.includes(claim.nodes[0].id))
+  const check=review(c,result.board)
+  const items=['n0','n1'].map(ref=>({ref,reason:'r0',quote:shared,counter:1,verdict:'pass'}))
+  assert.throws(()=>check.verify({items:items.map(i=>({...i,reason:'r1'}))}))
+  assert.equal(check.verify({items}).kind,'review')
+})

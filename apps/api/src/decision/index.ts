@@ -1,7 +1,7 @@
 import type { RunRecord } from '@prism/agent-core'
 import type { Decision, DecisionCommand, DecisionReceipt, Source } from '@prism/contracts/decision'
 import { withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
-import { blank, calculate, canExplain, gate, parseDecision, requireState } from '@prism/decision'
+import { blank, boardView, calculate, canExplain, gate, parseDecision, requireState, typedBoard } from '@prism/decision'
 import { claimChecker } from '@prism/verify'
 import { readMaterial } from '../adapters/materials.ts'
 import { manual } from './manual.ts'
@@ -40,15 +40,16 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
   const staleBoard=readiness.stale || s.boardGrant!==undefined && (s.boardGrant!==r.grantVersion ||
     !research?.some(x=>x.runId===s.board?.runId) ||
     research.some(x=>x.runId===s.board?.runId && x.provider==='personal' && x.status==='expired'))
+  const board=!staleBoard && s.board?boardView(s.board):undefined
   const run=job && await r.runs.get(ctx.scope,job.runId)
   const task=run && job ? jobView(run,job):undefined
   if (run && task && ['running','paused'].includes(task.status) && (run.matterVersion!==r.version ||
-    run.grantVersion!==r.grantVersion || staleBoard && s.board?.runId===run.runId))
+    run.grantVersion!==r.grantVersion || (staleBoard || board?.readOnly) && s.board?.runId===run.runId))
     task.status='stale'
   return {
     enabled:enabled(env),config,gate:readiness,values,corrections,draft,comparison,research,task,
     scenarios:scenarios.map(x=>canExplain(x)?x:{...x,readOnly:true,explanation:undefined}),
-    board:staleBoard?undefined:s.board,result:config && !readiness.stale?calculate(config,values):[],
+    board,result:config && !readiness.stale?calculate(config,values):[],
     references:await r.references(),versions:await r.versions(),history:await r.history(),
   }
 }
@@ -81,6 +82,7 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
       if (c.kind==='decision_run' || c.kind==='decision_resume') {
         if (c.kind==='decision_run' && active &&
             (active.matterVersion!==r.version || active.grantVersion!==r.grantVersion ||
+            s.board?.runId===active.runId && !typedBoard(s.board) ||
             !await materialsCurrent(r,ctx.scope,active.runId))) await cancelRun(active)
         work=await start(env,ctx.scope,r,s,c)
         out.runId=work.run.runId
@@ -100,9 +102,12 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
         if (s.comparison?.rightId==='current' && ['decision_configure','decision_draft','decision_decline',
           'decision_save','decision_value','decision_correct','decision_undo','decision_reset','decision_history_use',
           'decision_history_revoke','decision_revoke'].includes(c.kind)) delete s.comparison
-        if (active) await cancelRun(active)
-        out.version++
-        await r.save(s,true)
+        const seen=c.kind==='decision_node' && c.action==='seen'
+        if (!seen) {
+          if (active) await cancelRun(active)
+          out.version++
+        }
+        await r.save(s,!seen)
       }
       await r.record(c,out)
       return out

@@ -130,3 +130,44 @@ test('撤回材料后另批独立核查不能复活旧剖面，纯问答剖面�
   await m.send({kind:'decision_node',boardId:pure.id,nodeId:variable.id,action:'select'})
   assert.ok((await m.view()).board!.layers[4].nodes[0].selected)
 })
+
+test('暂停与反方审查中可标已阅，驳回主张后级联撤下选用，旧依据不猜归属',async t=>{
+  const hold=blocker()
+  const f=await fixture(t,{async beforeExpert(role){if (role==='review') await hold.hold()}})
+  const m=f.matter()
+  await m.init(scenarios[0])
+  await m.send({...quick,purpose:'profile',pauseBeforeReview:true})
+  const {board,task}=await m.view()
+  assert.ok(board && task)
+  const [claim,premise,,,variables]=board.layers
+  const node=(nodeId:string,action:string)=>({kind:'decision_node',action,nodeId,boardId:board.id})
+  const before=m.version()
+  await m.send(node(claim.nodes[0].id,'seen'))
+  assert.equal(m.version(),before)
+  assert.equal((await m.view()).task?.status,'paused')
+  const resumed=m.send({kind:'decision_resume',runId:task.runId,runVersion:task.runVersion,approved:true})
+  try {
+    await hold.started
+    await m.send(node(premise.nodes[0].id,'seen'))
+    assert.equal(m.version(),before)
+  } finally {hold.open()}
+  assert.equal((await resumed).status,'done')
+  const reviewed=(await m.view()).board!
+  assert.ok(reviewed.layers.slice(0,2).every(l=>l.nodes[0].seen))
+  const pick=node(variables.nodes[0].id,'select')
+  await m.send(pick)
+  const {rows:[stored]}=await sql<{payload:string}>`select payload from decision_state where matter_id=${m.id}`.execute(f.db())
+  await m.send(node(claim.nodes[0].id,'reject'))
+  const after=(await m.view()).board!
+  assert.ok(after.layers[4].nodes.every(n=>!n.selected && !n.selectable))
+  assert.equal((await m.post(pick)).status,409)
+
+  // 老格式的同名 key 无法证明指向的是哪一种依据。
+  const legacy=JSON.parse(stored.payload)
+  for (const layer of legacy.board.layers) for (const item of layer.nodes) delete item.basisKind
+  await sql`update decision_state set payload=${JSON.stringify(legacy)} where matter_id=${m.id}`.execute(f.db())
+  const historical=(await m.view()).board!
+  assert.equal(historical.readOnly,true)
+  assert.ok(historical.layers[4].nodes.every(n=>!n.selected && !n.selectable))
+  assert.equal((await m.post(node(premise.nodes[0].id,'accept'))).status,409)
+})

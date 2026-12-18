@@ -8,7 +8,7 @@ import { digest } from '@prism/agent-core/run-store'
 import type { DecisionCommand, DecisionReceipt, Job, Plan, Research, Source } from '@prism/contracts/decision'
 import { mysqlRunStore, withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
 import {
-  canExplain, changes, experiment, expertProtocol, gate, profile, requireState, research, review, version,
+  canExplain, changes, experiment, expertProtocol, gate, profile, requireState, research, review, typedBoard, version,
   type Output, type Role,
 } from '@prism/decision'
 import { offlineModel } from './model.ts'
@@ -102,7 +102,7 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
     const run=await repo.runs.get(scope,c.runId)
     const roles=rolesFor(job.purpose,run.plan.length===3)
     requireFeature(env,roles.includes('research'))
-    if (!job.pause || job.purpose!=='profile' || s.board?.runId!==c.runId || !status.ready ||
+    if (!job.pause || job.purpose!=='profile' || s.board?.runId!==c.runId || !typedBoard(s.board) || !status.ready ||
       run.status!=='paused' || run.step!==roles.length || run.version!==c.runVersion ||
       run.pause?.runVersion!==run.version || run.pause.protocolHash!==pinOf(run)?.protocolHash ||
       !compatible(run,job,roles) || !await materialsCurrent(repo,scope,c.runId)) throw new Error('conflict')
@@ -156,12 +156,18 @@ function apply(s:DecisionRecord,run:RunRecord,value:Output) {
       break
     case 'profile':
     case 'review':
-      s.board=value.board
-      if (value.kind==='profile') {
+      if (value.kind==='review') {
+        // 已阅只更新显示状态。反方在途时发生的已阅标记按同一剖面与节点合回。
+        const prior=requireState(s.board)
+        requireState(prior.id===value.board.id)
+        const seen=new Set(prior.layers.flatMap(l=>l.nodes).filter(n=>n.seen).map(n=>n.id))
+        for (const n of value.board.layers.flatMap(l=>l.nodes)) if (seen.has(n.id)) n.seen=true
+        job.missing.push(...value.board.missing)
+      } else {
         if (s.research?.some(x=>x.runId===run.runId && (x.status==='original' || x.status==='expired'))) s.boardGrant=run.grantVersion
         else delete s.boardGrant
       }
-      if (value.kind==='review') job.missing.push(...value.board.missing)
+      s.board=value.board
       break
     case 'experiment': {
       const scenario=requireState(s.scenarios.find(f=>f.id===job.targetId && !f.readOnly))
@@ -326,7 +332,8 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
         run.matterVersion===repo.version && run.grantVersion===repo.grantVersion &&
         !run.budget.frozen && !pending.length && !run.latest && !run.budget.money.pending && !run.budget.money.reserved &&
         (role==='profile' && roles.length===2 && gate(scope,s.config,repo.latest).ready ||
-         role==='review' && s.board?.runId===runId && gate(scope,s.config,repo.latest).ready && await materialsCurrent(repo,scope,runId) ||
+         role==='review' && s.board?.runId===runId && typedBoard(s.board) && gate(scope,s.config,repo.latest).ready &&
+          await materialsCurrent(repo,scope,runId) ||
          role==='experiment' && s.scenarios.some(x=>x.id===job.targetId && canExplain(x)) ||
          role==='changes' && s.comparison?.runId===runId && s.comparison.authorized && s.comparison.id===job.targetId)
       if (!permitted || run.origin.kind!=='user') {

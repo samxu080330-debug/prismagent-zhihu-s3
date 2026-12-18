@@ -7,7 +7,7 @@ export interface ExpertOptions {
   beforeExpert?(name:Role,signal:AbortSignal):Promise<void>
   expertModel?(name:Role):Model
 }
-type Target = {ref:string,condition:string,support:string}
+type Target = {ref:string,condition:string,support:string,supportRef:string}
 type Reading = {ref:string,text:string}
 type Trial = {ref:string,option:string|null,effect:string|null,basis:string}
 type Change = {ref:string,field:string,before:string|null,after:string|null}
@@ -32,10 +32,10 @@ function respond(role:Role,req:ModelRequest) {
     }
     case 'review': {
       const {claim,conditions,reasons}:ProfileInput & {claim:string} = data[0]
-      return (data[1].targets as Target[]).map(({ref,condition,support})=>{
+      return (data[1].targets as Target[]).map(({ref,condition,support,supportRef})=>{
         const c = conditions.find(c=>c.ref===condition)!
         const linked = reasons.filter(r=>c.reasons.includes(r.ref))
-        const r = linked.find(r=>r.text.includes(support))
+        const r = linked.find(r=>r.ref===supportRef && r.text.includes(support))
         const counter = claim.includes(c.options[1]) ? 0:1
         const verdict = !r ? 'return' : !claim.trim() || support.trim().length < 2 ? 'uncertain':'pass'
         return {ref,counter,reason:(r ?? linked[0]).ref,quote:r ? support : linked[0].text,verdict}
