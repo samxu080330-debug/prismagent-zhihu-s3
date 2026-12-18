@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
 import { readFile, mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import subsetFont from 'subset-font'
 import { build } from 'vite'
 import { updateDesktopReview } from './desktop-review-updates.mjs'
 
@@ -832,7 +833,7 @@ export async function buildCompetitionPages(root, output) {
   const embeddedRiver = desktopArtwork.match(/^const painting=.*;$/m)?.[0]
   if (!embeddedRiver) throw Error('Missing embedded river artwork')
   const riverLiteral = JSON.stringify(river).replaceAll('<', '\\u003c')
-  const desktop = compileArtwork(replaceOnce(desktopArtwork, embeddedRiver, 'const painting='+riverLiteral+';'), put)
+  const desktopSource = replaceOnce(desktopArtwork, embeddedRiver, 'const painting='+riverLiteral+';')
   const mobileDir = join(root, 'web/artwork/mobile')
   let mobileSource = await readFile(join(mobileDir, 'index.html'), 'utf8')
   for (const [id, file] of [['prism-danqing-dialogue', 'dialogue.css'], ['prism-danqing-type', 'typography.css']]) {
@@ -840,7 +841,9 @@ export async function buildCompetitionPages(root, output) {
     mobileSource = replaceOnce(mobileSource, '<link id="'+id+'" rel="stylesheet" href="./'+file+'">',
       '<style id="'+id+'">'+css+'</style>')
   }
-  const mobile = compileArtwork(mobileSource, put)
+  const points = uiChars(desktopSource + mobileSource + chunks.map(chunk => chunk.code ?? '').join(''))
+  const desktop = compileArtwork(await withUiFontSubsets(desktopSource, points), put)
+  const mobile = compileArtwork(await withUiFontSubsets(mobileSource, points), put)
   const loader = put(await readFile(join(root, 'scripts/competition-home.js')), 'js')
   const comparisonCss = put(await readFile(join(root, 'web/src/ui/evidenceComparison.css')), 'css')
   const labSummaryCss = put(await readFile(join(root, 'web/src/ui/labSummary.css')), 'css')
@@ -923,6 +926,38 @@ ${template('mobile', mobile)}
 }
 
 const moduleTag = name => '<script type="module" src="./v21/'+name+'"></script>'
+
+// 丹青两套整字库（TTF，gzip 后共 9.6 MB）原本每次首屏都要下载。构建时另做一份只含界面文案用字的 WOFF2 子集，
+// 用 unicode-range 声明在整套之后：界面上的字只取子集；出现子集外的字（用户输入、AI 提问）时浏览器才去取整套。
+// 字形来自同一字库，显示不变。
+const fontSubsets = new Map()
+/** 界面文案用到的字：ASCII，加上文案里出现过的拉丁补充、通用标点与符号、中文标点、汉字和全角符号。 */
+export function uiChars(text) {
+  const points = new Set(Array.from({ length: 95 }, (_, i) => 32 + i))
+  for (const [c] of text.matchAll(/[\u00a0-\u00ff\u2000-\u27bf\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]/gu)) points.add(c.codePointAt(0))
+  return [...points].sort((a, b) => a - b)
+}
+
+export async function withUiFontSubsets(html, points) {
+  const ranges = []
+  for (const point of points) {
+    const last = ranges.at(-1)
+    if (last && point === last[1] + 1) last[1] = point
+    else ranges.push([point, point])
+  }
+  const hex = n => n.toString(16).toUpperCase()
+  const range = ranges.map(([a, b]) => 'U+' + hex(a) + (a === b ? '' : '-' + hex(b))).join(',')
+  const chars = String.fromCodePoint(...points)
+  const face = /@font-face\s*\{([^{}]*?)src:url\("?data:font\/ttf;base64,([A-Za-z0-9+/=]+)"?\)\s*format\("truetype"\);?([^{}]*)\}/g
+  for (const [rule, before, encoded, after] of [...html.matchAll(face)]) {
+    const id = digest(encoded) + digest(chars)
+    if (!fontSubsets.has(id)) fontSubsets.set(id, subsetFont(Buffer.from(encoded, 'base64'), chars, { targetFormat: 'woff2' }))
+    const subset = (await fontSubsets.get(id)).toString('base64')
+    html = replaceOnce(html, rule, rule + '\n@font-face {' + before + 'src:url(data:font/woff2;base64,' + subset + ') format("woff2");' +
+      after.trim().replace(/;?$/, ';') + 'unicode-range:' + range + '}')
+  }
+  return html
+}
 
 function compileArtwork(html, put) {
   const module = /<script type="module">([\s\S]*?)<\/script>/
