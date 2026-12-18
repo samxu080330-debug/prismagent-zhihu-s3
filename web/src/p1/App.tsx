@@ -10,7 +10,7 @@ import type { Permission } from './types'
 
 type Panel = 'chat' | 'recall' | 'materials' | 'task' | 'decision' | 'privacy'
 export type Controls = DecisionProps & {
-  run: (kind: string, fields?: Record<string, unknown>, done?: () => void) => void
+  run: (kind: string, fields?: Record<string, unknown>, done?: (value: unknown) => void) => void
   grant: (permission: Permission) => void
 }
 function readRoute() {
@@ -52,16 +52,21 @@ function Workspace({ Decision, Privacy, id, page, mode, isolated, features, rech
   reset: DecisionProps['deleted']
   navigate: (route: ReturnType<typeof readRoute>) => void
 }) {
-  const { snapshot, command, run, retry, temporary, progress, pending, refresh, ready, deleted, problem, setProblem } = useMatter(id, mode, reset, recheckAccess)
+  const { snapshot: view, persisted, command, run, retry, temporary, progress, pending, refresh, ready, deleted, problem, setProblem } = useMatter(id, mode, reset, recheckAccess)
   const [draft, setDraft] = useState('')
+  const [material, setMaterial] = useState('')
+  const [ignore, setIgnore] = useState(false)
+  const snapshot = view.messages.length ? view : {
+    ...view, features: { memory: false, taskMode: false, retrieval: features?.retrieval ?? view.features.retrieval },
+  }
   const [excerpt, setExcerpt] = useState<string>()
   const [selected, choose] = useState<string[]>([])
   const [request, setRequest] = useState<Permission>()
   const { memory, retrieval, taskMode } = snapshot.features
   const links: [Panel, GlyphName, string][] = [['chat', 'pen', '对话'], ['recall', 'book', '我记住了什么']]
-  if (retrieval || snapshot.materials.length) links.push(['materials', 'clip', '材料'])
+  if (retrieval || snapshot.materials.length || snapshot.revokedMaterials?.length) links.push(['materials', 'clip', '材料'])
   if (taskMode || snapshot.tasks.length) links.push(['task', 'stack', '任务'])
-  const canDecide = !!Decision && !!(snapshot.version ? snapshot.extensions?.decision : features?.decisions)
+  const canDecide = !!Decision && !!(persisted ? snapshot.extensions?.decision : features?.decisions)
   if (canDecide) links.push(['decision', 'fork', '比较与决策'])
   if (Privacy && isolated) links.push(['privacy', 'sliders', '数据管理'])
   const panel = links.find(([name]) => name === page)?.[0] ?? 'chat'
@@ -72,7 +77,7 @@ function Workspace({ Decision, Privacy, id, page, mode, isolated, features, rech
   useEffect(() => { choose([]) }, [snapshot.consentVersion, snapshot.topic, snapshot.messages.at(-1)?.id])
   useEffect(() => { if (!ready) { setRequest(undefined); choose([]) } }, [ready])
   const controls: Controls = {
-    snapshot, command, pending, progress, refresh, mode, isolated, recheckAccess, deleted,
+    snapshot, persisted, command, pending, progress, refresh, mode, isolated, recheckAccess, deleted,
     openChat: text => { if (text !== undefined) setDraft(text); go('chat') },
     openMaterial: () => go('materials'), openDecision: () => go('decision'), openPrivacy: () => go('privacy'),
     run,
@@ -94,11 +99,11 @@ function Workspace({ Decision, Privacy, id, page, mode, isolated, features, rech
       <nav aria-label="事项导航">{links.map(([name, icon, label]) => <button type="button" key={name}
         aria-current={name === panel ? 'page' : undefined} onClick={() => go(name)}><G name={icon} />{label}</button>)}</nav>
       <main key={panel}>
-        {panel === 'chat' && <Chat {...controls} temporary={temporary} waiting={retry?.kind === 'chat'} draft={draft} setDraft={setDraft} selected={selected} choose={choose}
-          canDecide={canDecide} openTask={taskMode ? () => go('task') : undefined}
+        {panel === 'chat' && <Chat {...controls} ignore={ignore} setIgnore={setIgnore} temporary={temporary} waiting={retry?.kind === 'chat'} draft={draft} setDraft={setDraft} selected={selected} choose={choose}
+          paste={value => { setMaterial(value); go('materials') }} canDecide={canDecide} openTask={taskMode ? () => go('task') : undefined}
           excerpt={message => { setExcerpt(message.id); go('recall') }} />}
         {panel === 'recall' && <Recall {...controls} excerpt={memory ? excerpt : undefined} selected={selected} choose={choose} />}
-        {panel === 'materials' && <Materials {...controls} />}
+        {panel === 'materials' && <Materials {...controls} text={material} set={setMaterial} />}
         {panel === 'task' && <Tasks {...controls} request={request?.purpose === 'start_task' ? request : undefined} />}
         {panel === 'decision' && Decision && <Decision {...controls} />}
         {panel === 'privacy' && Privacy && <Privacy {...controls} />}

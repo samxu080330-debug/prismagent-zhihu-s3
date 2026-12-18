@@ -5,7 +5,7 @@ import type { Answer, Citation, Message, Permission } from './types'
 import { G } from '../ui/glyphs'
 
 export function PermissionNote({ value }: { value: Permission }) {
-  const details = value.purpose === 'search' ? [...value.search.queries, ...value.search.platforms] :
+  const details = value.purpose === 'search' ? [...value.search.queries, ...value.search.platforms.map(name => name === 'web' ? '网页' : name === 'zhihu' ? '知乎' : name)] :
     value.purpose === 'start_task' ? [value.task.goal, ...value.task.plan] :
       value.purpose === 'use_memory' ? value.memory.items : value.history.versions
   return <><strong>需要你确认</strong><p>{value.reason}</p><ul>{details.map((line, i) => <li key={i}>{line}</li>)}</ul></>
@@ -13,7 +13,8 @@ export function PermissionNote({ value }: { value: Permission }) {
 
 type Focus = { cite: Citation; origin: HTMLButtonElement }
 type Props = Controls & {
-  temporary?: Answer; waiting: boolean
+  temporary?: Answer; waiting: boolean; paste: (text: string) => void
+  ignore: boolean; setIgnore: (value: boolean) => void
   draft: string; setDraft: (text: string) => void; selected: string[]; choose: (ids: string[]) => void
   excerpt: (message: Message) => void; openTask?: () => void; canDecide: boolean
 }
@@ -28,7 +29,7 @@ function Reply({ answer, controls, jump }: { answer: Answer; controls: Props; ju
     return <section className="p1-reply"><PermissionNote value={reply.args} />
       {action === 'search' && available && snapshot.messages.at(-1)?.id === answer.requestId && controls.mode === 'normal'
         ? <button disabled={!!controls.pending.length} onClick={() => controls.run('chat',
-          { text: '允许按上述范围检索一次。', searchApproval: answer.runId })}>允许按上述范围检索一次</button>
+          { text: '允许按上述范围检索一次。', searchApproval: answer.runId, ignoreMemory: true })}>允许按上述范围检索一次</button>
         : available ? <button onClick={() => grant(reply.args)}>查看范围与权限</button>
           : <small>此功能暂未开启</small>}</section>
   }
@@ -41,8 +42,9 @@ function Reply({ answer, controls, jump }: { answer: Answer; controls: Props; ju
       {cites.map((ref, index) => {
         const cite = citations.find(c => c.ref === ref && c.allowed === true)
         if (cite && citedMessage(snapshot, cite)) return <button key={ref} className="prism-cite" data-quote={cite.quote}
-          aria-label={`引用 ${index + 1}，定位到原话「${cite.quote}」`}
-          onClick={event => jump({ cite, origin: event.currentTarget })}>{index + 1}</button>
+          aria-label={`引用 ${index + 1}，定位到原话「${cite.quote}」${cite.kind === 'memory' ? '（授权记忆）' : ''}`}
+          onClick={event => jump({ cite, origin: event.currentTarget })}>
+            {cite.kind === 'memory' && '授权记忆 · '}{index + 1}</button>
         if (cite && (cite.kind === 'source' || cite.kind === 'memory' && !cite.local))
           return <span className="p1-quote" key={ref}>{cite.kind === 'source' ? '材料' : '授权记忆'}「{cite.quote}」</span>
         return <small key={ref}>〔依据已变化〕</small>
@@ -59,7 +61,8 @@ export function Chat(props: Props) {
   const { snapshot, run, pending, progress, draft, setDraft, mode, excerpt, selected, choose } = props
   const { messages, answers, features, rights, consentVersion } = snapshot
   const [editing, edit] = useState<Message>()
-  const [ignore, setIgnore] = useState(false)
+  const [pasteError, warn] = useState('')
+  const { ignore, setIgnore } = props
   const [focus, jump] = useState<Focus>()
   const chat = pending.find(p => p.kind === 'chat')
   const event = chat && progress[chat.requestId]
@@ -104,7 +107,7 @@ export function Chat(props: Props) {
               e.preventDefault()
               run('edit', { messageId: id, sourceVersion: version, text: editing.text.trim() }, () => { edit(undefined); jump(undefined) })
             }}>
-              <label>更正原话<textarea value={editing.text} autoFocus onChange={e => edit({ ...message, text: e.target.value })} /></label>
+              <label>更正原话<textarea maxLength={4000} value={editing.text} autoFocus onChange={e => edit({ ...message, text: e.target.value })} /></label>
               <button disabled={!editing.text.trim() || editing.text.trim() === text || !!pending.length}>保存更正</button>
               <button type="button" onClick={() => edit(undefined)}>取消</button>
             </form> : <>
@@ -127,14 +130,23 @@ export function Chat(props: Props) {
       <div ref={end} />
     </div>
     {!readOnly && <form className="p1-composer" onSubmit={e => { e.preventDefault(); send() }}>
-      <div className="p1-input"><textarea rows={2} aria-label="你的消息" placeholder="写下此刻的问题…" disabled={!!chat || props.waiting}
-        value={chat ? '' : draft} onChange={e => setDraft(e.target.value)}
+      <div className="p1-input"><textarea rows={2} maxLength={4000} aria-label="你的消息" placeholder="写下此刻的问题…" disabled={!!chat || props.waiting}
+        value={chat ? '' : draft} onChange={e => { warn(''); setDraft(e.target.value) }}
+        onPaste={e => {
+          const text = e.clipboardData.getData('text/plain')
+          if (text.length <= 500 || text.length <= 1000 && Array.from(text).length <= 500) return
+          e.preventDefault()
+          if (!features.retrieval) warn('未开启材料检索，长材料未发出。请改为简短说明。')
+          else if (text.length > 100_000) warn('粘贴内容过长，请分成较小的材料。')
+          else props.paste(text)
+        }}
         onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); send() } }} />
         {chat ? <button type="button" onClick={() => run('chat_cancel', { targetRequestId: chat.requestId })}>停止</button> :
           <button className="p1-primary" disabled={!draft.trim() || props.waiting}>发送<G name="up" size={17} /></button>}</div>
+      {pasteError && <small role="alert">{pasteError}</small>}
       {features.memory && (rights.recommend || !!memoryIds.length) && <label className="p1-check">
         <input type="checkbox" checked={ignore} onChange={e => setIgnore(e.target.checked)} />
-        本次忽略记忆{memoryIds.length > 0 && !ignore ? `（已选 ${memoryIds.length} 条）` : ''}</label>}
+        本次忽略记忆{memoryIds.length > 0 && (ignore ? '（不使用已选条目）' : `（已选 ${memoryIds.length} 条）`)}</label>}
     </form>}
   </div>
 }

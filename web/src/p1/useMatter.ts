@@ -12,6 +12,7 @@ const describe = (error: unknown) => error instanceof ApiError ? error.message :
 export function useMatter(id: string, mode: Mode, reset: DecisionProps['deleted'], recheckAccess: () => void) {
   const url = matterUrl(id)
   const current = useRef(blank(id))
+  const exists = useRef(false)
   const [snapshot, publish] = useState(current.current)
   const [ready, setReady] = useState(false)
   const [problem, setProblem] = useState('')
@@ -58,14 +59,25 @@ export function useMatter(id: string, mode: Mode, reset: DecisionProps['deleted'
       if (next.matterId !== id || !Array.isArray(next.messages)) throw new ApiError(0, 'snapshot')
       if (!lifecycle.signal.aborted && ticket === serial.current && next.version >= current.current.version) {
         current.current = next
+        exists.current = true
         publish(next)
         setReady(true)
       }
     } catch (error) {
       if (lifecycle.signal.aborted || ticket !== serial.current) return current.current
       if (!(error instanceof ApiError) || error.status !== 404) throw error
-      if (current.current.version) { stop(); reset() }
-      else setReady(true)
+      if (exists.current) { stop(); reset() }
+      else {
+        const features = await request<Snapshot['features']>('/api/p1/features', lifecycle.signal).catch(error => {
+          if (error instanceof ApiError && error.status === 404) return blank(id).features
+          throw error
+        })
+        if (!lifecycle.signal.aborted && ticket === serial.current) {
+          current.current = { ...current.current, features }
+          publish(current.current)
+          setReady(true)
+        }
+      }
     }
     return current.current
   }
@@ -138,8 +150,10 @@ export function useMatter(id: string, mode: Mode, reset: DecisionProps['deleted'
       bus.current?.postMessage({ id, security })
       const ticket = serial.current + 1
       const after = await refresh().catch(handle)
-      if (kind === 'chat' && after && !lifecycle.signal.aborted && ticket === serial.current && token === epoch.current)
+      if (kind === 'chat' && after && !lifecycle.signal.aborted && ticket === serial.current && token === epoch.current) {
         show(transientAnswer(before, after, requestId, result))
+        if ((result as { source?: string })?.source === 'stale') setProblem('本轮没有可恢复的回复，请核对原话和权限。')
+      }
       return result
     } catch (error) {
       if (error instanceof ApiError && error.status === 0 && options?.requestId && !lifecycle.signal.aborted && token === epoch.current) retries.set(requestId, body)
@@ -153,18 +167,19 @@ export function useMatter(id: string, mode: Mode, reset: DecisionProps['deleted'
       setProgress(all => { const next = { ...all }; delete next[requestId]; return next })
     }
   }
-  function run(kind: string, fields?: Record<string, unknown>, done?: () => void) {
+  function run(kind: string, fields?: Record<string, unknown>, done?: (value: unknown) => void) {
     const requestId = crypto.randomUUID()
     const dismiss = () => { retries.delete(requestId); offer(undefined); setProblem('') }
     const send = () => {
       offer(undefined)
       void command(kind, fields, { requestId }).then(done, () => {
         if (!retries.has(requestId)) return
-        if (kind === 'chat' && current.current.answers.some(a => a.requestId === requestId)) { dismiss(); done?.() }
+        const confirmed = kind === 'chat' && current.current.answers.find(a => a.requestId === requestId)
+        if (confirmed) { dismiss(); done?.(confirmed) }
         else offer({ requestId, kind, send, dismiss })
       })
     }
     send()
   }
-  return { snapshot, ready, pending, progress, command, run, retry, temporary, refresh, deleted, problem, setProblem }
+  return { snapshot, persisted: exists.current, ready, pending, progress, command, run, retry, temporary, refresh, deleted, problem, setProblem }
 }
