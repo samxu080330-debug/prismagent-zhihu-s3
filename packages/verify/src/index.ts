@@ -241,9 +241,16 @@ export type ClaimChecker = (input: {
 
 export const claimChecker: ClaimChecker = async ({ segment, evidences, signal }) => {
   signal.throwIfAborted()
+  if (!segment.text.trim() || new Set(segment.cites).size !== segment.cites.length) {
+    return { verdict: 'insufficient' }
+  }
   const snapshot = new Map<string, EvidenceSource & { quote?: string }>()
   for (const evidence of evidences) {
-    if (snapshot.has(evidence.ref)) return { verdict: 'insufficient' }
+    const { ref, text, sourceId, version, currentVersion, quote } = evidence
+    if (snapshot.has(ref) || !ref.trim() || !text.trim() || !sourceId.trim() ||
+        !Number.isSafeInteger(version) || version < 1 ||
+        (currentVersion !== undefined && currentVersion !== version) ||
+        (quote !== undefined && !quote.trim())) return { verdict: 'insufficient' }
     snapshot.set(evidence.ref, evidence)
   }
   const cites = []
