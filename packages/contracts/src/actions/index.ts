@@ -1,4 +1,4 @@
-import { arr, bool, compile, lit, obj, oneOf, opt, str, union, type Static } from '@earendil-works/pi-schema'
+import { arr, bool, compile, int, lit, nullable, obj, oneOf, opt, str, union, unknown, type Static } from '@earendil-works/pi-schema'
 
 export const text = str({ pattern: '\\S' })
 const refs = (minItems = 0) => arr(text, { minItems, uniqueItems: true })
@@ -25,6 +25,44 @@ export const operation = union([
   obj({ op: lit('add_note'), text, about: opt(text), from: quote }),
 ])
 export type Operation = Static<typeof operation>
+export const boundaryOperation = union([
+  obj({ op: lit('record_correction'), subject: text, old_value: text, new_value: text, slot: opt(oneOf(['lean', 'limit', 'deadline', 'experience'])), target_id: opt(text), from: quote }),
+  obj({ op: lit('record_refusal'), topic: text, from: quote }),
+  obj({ op: lit('reopen_refusal'), refusal_id: text, scope: oneOf(['full', 'partial']), remaining_topic: opt(text), speaker: lit('self'), explicit_affirmative_consent: lit(true), from: quote }),
+])
+export type BoundaryOperation = Static<typeof boundaryOperation>
+export type ChatOperation = Operation | BoundaryOperation
+const segment = obj({ cites: refs(), text: str({ pattern: '\\S', maxLength: 300 }) })
+export const validSegment = compile(segment)
+export type Segment = Static<typeof segment>
+const boundaryShape = obj({
+  corrections: arr(obj({ subject: text, old: text, new: text, slot: opt(nullable(text)), target_id: opt(nullable(text)), from: quote })),
+  refusals: arr(obj({ topic: text, from: quote })),
+  reopened: arr(obj({ refusal_id: text, scope: oneOf(['full','partial']), remaining_topic: opt(nullable(text)),
+    speaker: text, explicit_affirmative_consent: bool(), from: quote })),
+  stop_asking: bool(),
+})
+const bit = oneOf([0, 1]), flags = {
+  st: bit, sr: oneOf(['ok','historical_contrast','negated_old','different_item','stale_as_current']),
+  rf: bit, rr: oneOf(['ok','unrelated_topic','asks_refused_topic']),
+}
+// 对话旁路的 JSON 合同独立于原生动作目录。常规操作逐条另验，不能因坏候选丢掉拒谈。
+export const sideSchema = obj({ boundaries: boundaryShape, ops: arr(unknown()) })
+export const guardSchema = obj({
+  s: arr(obj({ i: int(), f: bit, ...flags, hq: bit, hr: oneOf(['ok','implicit_ask','third_party_draft','quoted_question']) })),
+  q: nullable(obj({ ot: bit, na: bit, qr: oneOf(['ok','off_topic','not_a_question','third_party_draft','quoted_question','unnatural']), ...flags })),
+  fq: nullable(obj(flags)), ro: arr(obj({ id: text, ok: bit, r: oneOf(['ok','denied_by_user','third_party','hypothetical','irrelevant_quote','uncertain']) })),
+})
+export const rewriteSchema = obj({ segments: arr(segment, { minItems: 1, maxItems: 4 }), question: nullable(text) })
+export const chatJSON = { side: compile(sideSchema), guard: compile(guardSchema), rewrite: compile(rewriteSchema) }
+export type SideResult = Static<typeof sideSchema>
+export type GuardResult = Static<typeof guardSchema>
+const boundaryOp = compile(boundaryOperation)
+export function parseBoundaryOp(v: unknown): BoundaryOperation {
+  if (!boundaryOp.check(v) || (v.op === 'record_correction' && !!v.slot === !!v.target_id)
+    || (v.op === 'reopen_refusal' && v.scope === 'partial' && !v.remaining_topic)) throw new Error('invalid_operations')
+  return v
+}
 
 export const permission = union([
   obj({
