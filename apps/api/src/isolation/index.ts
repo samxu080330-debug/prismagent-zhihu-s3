@@ -3,6 +3,7 @@ import { connect, migrateDecision, type Db } from '@prism/db'
 import { migrateMemory } from '@prism/memory/mysql'
 import { migrateRetrieval } from '@prism/retrieval'
 import { isolationName, up } from '../../../../packages/db/migrations/isolation_001.ts'
+import { up as upgrade } from '../../../../packages/db/migrations/isolation_002.ts'
 import { assertFakeOnly } from '../config.ts'
 import { betaConfig } from './access.ts'
 
@@ -12,7 +13,9 @@ export async function migrateIsolation(db: Db) {
   await migrateMemory(db)
   await migrateRetrieval(db)
   await migrateDecision(db)
-  return up(db)
+  const name = await up(db)
+  await upgrade(db)
+  return name
 }
 
 if (import.meta.main) {
