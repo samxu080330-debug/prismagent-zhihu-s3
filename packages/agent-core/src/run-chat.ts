@@ -6,7 +6,7 @@ import { checkActions, uniqueKeys, type BoundTurn, type EndAction, type ToolIden
 import type { ChatPrompt } from './chat-context.ts'
 import { sameScope, type ContextRow } from './context.ts'
 import { continuation } from './continuation.ts'
-import { closedSegments, hasInvalidQuote, quotations, reasonFor, stripMessageRefs, type DeliveryCut, type DeliveryStats, type Removal } from './delivery.ts'
+import { closedSegments, hasInvalidQuote, quotations, quotedSourcesMatch, reasonFor, stripMessageRefs, type DeliveryCut, type DeliveryStats, type Removal } from './delivery.ts'
 import { GUARD_SYSTEM, parseGuardOutput, parseJSON, REWRITE_SYSTEM, sideInput, SIDE_SYSTEM } from './guard-client.ts'
 import { checkTool } from './policy.ts'
 import type { AttemptKey, ChargeReason, ChatCommit, RunRecord } from './ports.ts'
@@ -31,6 +31,9 @@ type Side = ReturnType<ReturnType<typeof sideInput>['parse']>
 type Started = Extract<Awaited<ReturnType<typeof dispatchAttempt>>, { started:true }>
 type Approval = { commit: ChatCommit, reply: Reply, q: string, segments: Segment[] }
 function invalid(code = 'invalid_output'): never { throw new Error(code) }
+function sourcesFor(turn: BoundTurn, segments: Segment[]) {
+  return [...new Set(segments.flatMap(s => s.cites))].map(ref => turn.context.citations.get(ref) ?? invalid('invalid_citation'))
+}
 
 export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatInput): Promise<Outcome> {
   if (initial.budget.profile.mode !== 'chat') throw new Error('invalid_mode')
@@ -43,6 +46,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
   const stats: DeliveryStats = { firstMs:null, firstVisibleMs:null, direct:false, reasons:[], disposition:'clean', retracted:0, replacedSegments:[], guardMs:0 }
   stats.readSteps = initial.step - 1
   const visible: Segment[] = []
+  let visibleTurn: BoundTurn | undefined
   let auditVisible: ((segments: Segment[], question: string) => unknown) | undefined
   const tail: ModelMessage[] = [], tailSources: ContextRow[] = [], previous: ToolIdentity[] = []
   let run = initial, calls = run.budget.calls, extra = false, shown = '', missing = false, fatal = ''
@@ -92,6 +96,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       await check(turn)
       if (!shown) { stats.firstVisibleMs = elapsed(); trace('first_visible') }
       shown += text
+      visibleTurn = turn
       visible.push(segment)
       input.publish?.({type:'answer_delta',text})
     }
@@ -158,6 +163,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       }
       const key = {runId:run.runId,step:run.step,attempt}, refs = new Set(ctx.refs.map(x => x.ref))
       const raw: Segment[] = [], accepted: Segment[] = []
+      const quoteParts = new Map<Segment,Segment[]>()
       let side: Side | undefined, early: Approval | undefined, preflight = false, rejected = false, closed = false
       let batchOnly = false
       let q = '', fq = '', rewriteProof = '', permission: Extract<Reply,{name:'request_permission'}> | undefined, next: {label:string, command:'open_lab'|'open_board'|'start_task'}[] = []
@@ -177,15 +183,17 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         try { if (!ref.startsWith('v')) side?.projected.cite(ref); return true } catch { return false }
       }
       // 归因、引文可能分属相邻两段。只按实际可见前缀判定，不把已拒收的段当上下文。
-      function usable(seg: Segment, prefix: string, report: boolean) {
-        const reason = !seg.cites.every(current) ? 'invalid_citation' :
-          prefix && hasInvalidQuote(prefix + seg.text, b.originals) ? 'invalid_quote' : undefined
+      function usable(seg: Segment, prefix: Segment[], report: boolean, question = false) {
+        const parts = [...prefix,seg]
+        const reason = !seg.cites.every(current) || !quotedSourcesMatch(parts,ctx.citations,quoteParts) ? 'invalid_citation' :
+          prefix.length && hasInvalidQuote(parts.map(s => s.text).join(''), b.originals) ? 'invalid_quote' : undefined
         if (!reason) return true
-        if (report) cut(reason,seg.text,reason === 'invalid_citation' ? 'citation' : 'body')
+        if (report) cut(reason,question ? seg.text.trim() : seg.text,question ? 'question' : reason === 'invalid_citation' ? 'citation' : 'body')
         return false
       }
       function compose(segments: Segment[], question = ''): Approval {
-        const sources = [...new Set(segments.flatMap(s => s.cites))].map(ref => ctx.citations.get(ref)!)
+        if (question && !usable({text:'\n'+question,cites:[]},segments,true,true)) invalid('invalid_citation')
+        const sources = sourcesFor(turn,segments)
         const text = segments.map(s => s.text).join('') + (question && segments.length ? '\n' : '') + question
         if (hasInvalidQuote(text,b.originals)) invalid('invalid_quote')
         const reply: Reply = permission ?? {name:'answer',args:{text,cites:sources.map(c => c.objectKey ?? c.id),...(next.length && {next})}}
@@ -240,20 +248,24 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         return verdict.result
       }
       // 非阻塞收流。只排队完整的段，绝不在读取 SSE 的循环里等待旁路或审核网络请求。
-      let partial = '', tool = '', seen = 0, held: Segment = {text:'',cites:[]}
+      let partial = '', tool = '', seen = 0
+      const held: Segment[] = []
       function segment(value: unknown, stream = false) {
         if (!validSegment.check(value)) invalid('invalid_tool')
-        held.text += value.text
-        held.cites.push(...value.cites)
-        if (quotations(held.text).unclosed) return
-        const seg = {text:clean(held.text),cites:[...new Set(held.cites)]}
-        held = {text:'',cites:[]}
+        held.push(value)
+        const joined = held.map(s => s.text).join('')
+        if (quotations(joined).unclosed) return
+        const parts = held.splice(0)
+        const seg = {text:clean(joined),cites:[...new Set(parts.flatMap(s => s.cites))]}
         if (!seg.text.trim()) return
+        // 不能用闭合段的来源替前段已经完整的另一条引文背书。净化跨界导致边界不明时也不猜。
+        if (parts.length > 1 && seg.cites.length) quoteParts.set(seg, seg.text === joined ? parts :
+          parts.map(s => ({...s,text:stripMessageRefs(splitToolMarkup(s.text,true).text,refs)})))
         raw.push(seg)
         if (!stream) return
         preview = preview.then(async () => {
           side = await sideJob
-          if (closed || interruption() || missing || !usable(seg,shown,false)) return
+          if (closed || interruption() || missing || !usable(seg,visible,false)) return
           stats.tier = guarded() ? 'guarded' : 'free'
           if (stats.tier === 'free') { await show(turn,[seg]); accepted.push(seg) }
           else if (!preflight && !batchOnly && remainingCalls() >= 3 && !chat.direct) {
@@ -364,18 +376,14 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
           if (!chat.direct && d.receipt && !failure) invalid('missing_end')
           stats.citationMode = 'unstructured_direct'
         }
-        if (held.text) cut('invalid_quote',held.text)
+        if (held.length) cut('invalid_quote',held.map(s => s.text).join(''))
         if (!q && !raw.length && !permission && !failure) invalid('missing_end')
       } catch (e) {
         if (!failure) { failure = {kind:'validation'}; code = codeOf(e) }
       }
       const segs: Segment[] = []
-      let prefix = ''
-      for (const s of raw) if (usable(s,prefix,true)) { segs.push(s); prefix += s.text }
-      if (q && prefix && hasInvalidQuote(prefix + '\n' + q,b.originals)) {
-        cut('invalid_quote',q,'question')
-        q = ''
-      }
+      for (const s of raw) if (usable(s,segs,true)) segs.push(s)
+      if (q && !usable({text:'\n'+q,cites:[]},segs,true,true)) q = ''
       const canAsk = !permission && !side?.stop_asking && (p ? (!side || side.projected.review().askable.includes(choice.ref!)) &&
         !side?.corrections.some(c => c.slot === choice.key) : choice.mode === 'independent')
       stats.cancelledAfterProjection = p && !canAsk
@@ -427,9 +435,9 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
           const bad = stats.replacedSegments!.map(r => r.index)
           const rw = await aux(103,turn,{...auditInput(bad.map(i => all[i]),'',''),violations:stats.replacedSegments,cites:[...ctx.citations.keys()]},
             s => parseJSON(s,chatJSON.rewrite),v => rewriteProof = digest([key,v]),30600)
-          if (rw && rw.segments.length === bad.length && rw.segments.every(s => clean(s.text) === s.text && s.cites.every(current))) {
+          if (rw && rw.segments.length === bad.length && rw.segments.every(s => clean(s.text) === s.text)) {
             bad.forEach((i,k) => all[i] = rw.segments[k])
-            final = await review(104,all)
+            if (all.every((s,i) => usable(s,all.slice(0,i),true))) final = await review(104,all)
           }
         }
         if (final && !permission) await show(turn,final.segments.slice(early ? 1 : 0))
@@ -458,9 +466,15 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       }
       cut(reasonFor(code))
       await runs.finish(guardFor(run),'failed',{callId:'delivery',text:code})
+      // 失败回复不落库。尾段失败期间原话仍可能被改版、撤销，回传已展示部分前再核权。
+      await visibleTurn?.verify()
     } catch { return finish('stale') }
     const notice = code === 'timeout' ? '本轮超时，已停止处理。' : missing ? '尚未收到用量回执，已停止自动重试。' : '本轮没有可交付的回答。'
-    return shown ? finish('model',answer(shown)) : finish('program',answer('程序提示（不是 AI 生成）\n'+notice))
+    if (visibleTurn) {
+      const sources = sourcesFor(visibleTurn,visible)
+      return finish('model',answer(shown,sources.map(c => c.objectKey ?? c.id)))
+    }
+    return finish('program',answer('程序提示（不是 AI 生成）\n'+notice))
   } finally { first.dispose(); timer.dispose(); body.discardReasoning() }
 }
 
