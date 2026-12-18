@@ -12,7 +12,7 @@ import { A1_NOTE_VALUE_MAX } from '../../ai/validate'
 export function saveAnswerSlot(sql: SqlExecutor, matterId: string, slot: string, value: string, messageId: string, now: number) {
   sql.exec(`INSERT INTO checklist_item(matter_id,slot,value_text,status,origin,source_message_id,updated_at,topic_revision)
     VALUES(?,?,?,'confirmed','answer',?,?,${CURRENT_TOPIC}) ON CONFLICT(matter_id,topic_revision,slot) DO UPDATE SET carried_from_topic_revision=NULL, value_text=excluded.value_text,
-    status='confirmed',origin='answer',source_message_id=excluded.source_message_id,profile_id=NULL,note_status=NULL,
+    status='confirmed',origin='answer',source_message_id=excluded.source_message_id,profile_id=NULL,note_status=NULL,background_sources_json=NULL,
     updated_at=excluded.updated_at`,
     matterId, slot, value, messageId, now)
   const removed = sql.exec(`DELETE FROM strata_node WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND origin='pending' AND missing_slot=? RETURNING node_id`,
@@ -35,28 +35,54 @@ export function boardEligible(sql: SqlExecutor, matterId: string, understanding:
 const backgroundSlots = new Set(['limit', 'deadline', 'experience'])
 const noteParts = (text: string) => text.split('；').map(part => part.trim()).filter(Boolean)
 
+type BackgroundPart = { text: string; sources: (string | null)[] }
+
+/** 每段只存来源 ID。旧库优先取有效清单事件，没有足够证据的段标为 null，不猜来源。 */
+function backgroundParts(sql: SqlExecutor, matterId: string, row: Record<string, unknown>): BackgroundPart[] {
+  const parts = noteParts(String(row.value_text))
+  const last = row.source_message_id ? String(row.source_message_id) : null
+  if (row.origin === 'answer') return parts.map(text => ({ text, sources: [last] }))
+  if (row.origin === 'note' && row.background_sources_json) {
+    const sources = JSON.parse(String(row.background_sources_json))
+    if (sources.length === parts.length && sources.every((ids: unknown) => Array.isArray(ids) && ids.length &&
+      ids.every(id => id === null || typeof id === 'string')) && sources.at(-1)?.at(-1) === last) {
+      return parts.map((text, i) => ({ text, sources: sources[i] }))
+    }
+  }
+  const legacy = row.origin === 'note' && parts.length > 1 ? backgroundSources(sql, matterId, String(row.slot)) : null
+  return parts.map((text, i) => ({ text, sources: [i === parts.length - 1 ? last : legacy?.get(text) ?? null] }))
+}
+
 function mergeBackground(sql: SqlExecutor, matterId: string, note: A1Chat['notes'][number], value: string) {
-  const prior = sql.exec(`SELECT current.value_text,current.carried_from_topic_revision,old.value_text AS carried_value
+  const prior = sql.exec(`SELECT current.*,old.value_text AS carried_value
     FROM checklist_item current LEFT JOIN checklist_item old
       ON old.matter_id=current.matter_id AND old.slot=current.slot AND old.topic_revision=current.carried_from_topic_revision
     WHERE current.matter_id=? AND current.topic_revision=${CURRENT_TOPIC} AND current.slot=?
       AND current.status='confirmed' AND COALESCE(current.note_status,'answered')='answered'
       AND (current.origin<>'answer' OR current.source_message_id IS NOT ?)`, matterId, note.slot, note.source_message_id).toArray()[0]
+  // 完全同文只展示一段，但撤掉其中一个来源时，另一个来源仍然有效。
+  const entries = new Map<string, Set<string | null>>()
+  for (const { text, sources } of prior ? backgroundParts(sql, matterId, prior) : []) {
+    entries.set(text, new Set([...(entries.get(text) ?? []), ...sources]))
+  }
   const latest = new Set(noteParts(value))
-  const previous = new Set(noteParts(String(prior?.value_text ?? '')).filter(part => !latest.has(part)))
-  const merged = [...[...previous, ...latest].join('；')].slice(-A1_NOTE_VALUE_MAX).join('').replace(/^；/u, '').trimStart()
+  for (const text of latest) {
+    const sources = entries.get(text) ?? new Set<string | null>()
+    sources.delete(note.source_message_id)
+    entries.delete(text)
+    entries.set(text, sources.add(note.source_message_id))
+  }
+  const merged = [...[...entries.keys()].join('；')].slice(-A1_NOTE_VALUE_MAX).join('').replace(/^；/u, '').trimStart()
+  const parts = noteParts(merged)
+  // 仅从开头截短，保留下来的段从尾部和原来源逐一对齐。
+  const sources = [...entries.values()].slice(-parts.length).map(ids => [...ids])
   const carried = noteParts(String(prior?.carried_value ?? ''))
-  // 只可能截断第一段；后面的段要与旧题原值完全相同才算仍带有旧题内容。
-  const hasCarried = noteParts(merged).some((part, index) => carried.includes(part)
+  const hasCarried = parts.some((part, index) => carried.includes(part)
     || index === 0 && !latest.has(part) && carried.some(old => old.endsWith(part)))
-  return { value: merged || value, carriedFrom: hasCarried ? Number(prior.carried_from_topic_revision) : null }
+  return { value: merged || value, carriedFrom: hasCarried ? Number(prior.carried_from_topic_revision) : null, sources: JSON.stringify(sources) }
 }
 
-/**
- * 清单只存合并后的值与末段来源。按现有清单变更还原每次新增的段落，免得
- * A1 改写措辞后认不出旧段，或凭相似字句删掉另一条回答。只读当前题的变更。
- * 事件有保留期限。若首帧已是合并值，只认末段，不猜前面各段属于谁。
- */
+/** 仅兼容 0010 及以前的合并值。若首帧已是合并值，只认末段，不猜前面各段属于谁。 */
 function backgroundSources(sql: SqlExecutor, matterId: string, slot: string) {
   const updates = sql.exec(`SELECT
       json_extract(payload_json, CASE event_type WHEN 'snapshot' THEN '$.matter.known.' ELSE '$.set.known.' END || ?) AS value,
@@ -90,37 +116,38 @@ function backgroundSources(sql: SqlExecutor, matterId: string, slot: string) {
 }
 
 export function dropAnswerFromBackground(sql: SqlExecutor, matterId: string, messageId: string, now: number) {
-  const rows = sql.exec(`SELECT slot,value_text,source_message_id,note_status,origin FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC}
+  const rows = sql.exec(`SELECT * FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC}
     AND slot IN ('limit','deadline','experience') AND status='confirmed' AND origin IN ('answer','note')`, matterId).toArray()
   const where = `WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND slot=?`
+  let review = false
   for (const row of rows) {
-    const parts = noteParts(String(row.value_text))
-    // 原话直记、单段与整项标记都有明确的唯一来源。
-    if (row.origin === 'answer' || (row.note_status ?? 'answered') !== 'answered' || parts.length < 2) {
+    if (row.origin === 'answer' || (row.note_status ?? 'answered') !== 'answered' || !noteParts(String(row.value_text)).length) {
       if (row.source_message_id === messageId) sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
       continue
     }
-    const sources = backgroundSources(sql, matterId, String(row.slot))
-    sources.set(parts.at(-1)!, row.source_message_id ? String(row.source_message_id) : null)
-    const keep = parts.filter(part => sources.get(part) !== messageId)
-    if (keep.length === parts.length) continue
-    if (keep.length) sql.exec(`UPDATE checklist_item SET value_text=?,source_message_id=?,updated_at=? ${where}`,
-      keep.join('；'), sources.get(keep.at(-1)!) ?? null, now, matterId, row.slot)
+    const parts = backgroundParts(sql, matterId, row)
+    if (parts.some(p => p.sources.includes(null))) review = true
+    if (!parts.some(p => p.sources.includes(messageId))) continue
+    const keep = parts.map(p => ({ ...p, sources: p.sources.filter(id => id !== messageId) })).filter(p => p.sources.length)
+    if (keep.length) sql.exec(`UPDATE checklist_item SET value_text=?,source_message_id=?,background_sources_json=?,updated_at=? ${where}`,
+      keep.map(p => p.text).join('；'), keep.at(-1)!.sources.at(-1) ?? null,
+      JSON.stringify(keep.map(p => p.sources)), now, matterId, row.slot)
     else sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
   }
+  return review ? '部分旧背景已无法核对出处，请在「我记住了什么」中复核，必要时撤回。' : undefined
 }
 
 /** 仅累积 A1 补充的三项背景；明确标记没有或不确定时仍整体更新。 */
 export function saveNote(sql: SqlExecutor, matterId: string, note: A1Chat['notes'][number], now: number) {
   const value = note.value || (note.status === 'none' ? '没有' : '还不确定')
   const background = note.status === 'answered' && backgroundSlots.has(note.slot)
-    ? mergeBackground(sql, matterId, note, value) : { value, carriedFrom: null }
-  sql.exec(`INSERT INTO checklist_item(matter_id,slot,value_text,status,origin,source_message_id,note_status,updated_at,topic_revision,carried_from_topic_revision)
-    VALUES(?,?,?,'confirmed','note',?,?,?,${CURRENT_TOPIC},?) ON CONFLICT(matter_id,topic_revision,slot) DO UPDATE SET
+    ? mergeBackground(sql, matterId, note, value) : { value, carriedFrom: null, sources: null }
+  sql.exec(`INSERT INTO checklist_item(matter_id,slot,value_text,status,origin,source_message_id,note_status,updated_at,topic_revision,carried_from_topic_revision,background_sources_json)
+    VALUES(?,?,?,'confirmed','note',?,?,?,${CURRENT_TOPIC},?,?) ON CONFLICT(matter_id,topic_revision,slot) DO UPDATE SET
     carried_from_topic_revision=excluded.carried_from_topic_revision,value_text=excluded.value_text,
     status='confirmed',origin='note',source_message_id=excluded.source_message_id,note_status=excluded.note_status,
-    profile_id=NULL,updated_at=excluded.updated_at`,
-    matterId, note.slot, background.value, note.source_message_id, note.status, now, background.carriedFrom)
+    profile_id=NULL,background_sources_json=excluded.background_sources_json,updated_at=excluded.updated_at`,
+    matterId, note.slot, background.value, note.source_message_id, note.status, now, background.carriedFrom, background.sources)
   if (note.slot==='reason' && note.status==='answered') {
     const source=sql.exec(`SELECT text FROM message WHERE matter_id=? AND message_id=? AND topic_revision=${CURRENT_TOPIC} AND role='user'`,matterId,note.source_message_id).toArray()[0]
     if (source && !sql.exec(`SELECT 1 FROM strata_node WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND said='reason' AND status<>'irrelevant'`,matterId).toArray().length) {
