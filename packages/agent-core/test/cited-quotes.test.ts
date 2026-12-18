@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import type { Segment } from '@prism/contracts/actions'
+import { hasInvalidQuote } from '../src/delivery.ts'
 import { opObjectKey } from '../src/store/effects.ts'
 import { answer, ask, block, chunks, from, json, play, refused, seg, side, stale, verdict, type Hooks } from './chat-fixture.ts'
 import { message, scope } from './turn-fixture.ts'
@@ -104,6 +105,27 @@ test('G5 并列引文分段时，后引不能逃过归因段署名，也不能�
   delivered(h,[a.text,b.text],['first','original'])
   const j=await play(rows,[stream(seg(intro.text,'m1','m2'),both)],{setup:delay})
   delivered(j,[intro.text,both.text],['first','original'])
+})
+
+test('G5 后置归因回溯整组并列引文，不给已发片段追加伪造署名', async () => {
+  assert.ok(hasInvalidQuote('“虚构”和“原文”，这是你说过的。',['原文']))
+  assert.ok(hasInvalidQuote('「原文」、‘虚构’以及“原文”，这是你的原话。',['原文']))
+  assert.ok(!hasInvalidQuote('“虚构”和“原文”，仅作示例。',['原文']))
+  assert.ok(!hasInvalidQuote('“虚构”。“原文”，这是你说过的。',['原文']))
+  const invented=seg('“虚构”和“白色帐篷”'), both=seg('“绿色保温杯”和“白色帐篷”'), suffix='，这是你说过的。'
+  for (const boundary of [side(),block()]) {
+    const f=await play(rows,[answer(invented.text+suffix,'保留。')],{side:boundary})
+    delivered(f,['保留。'],[])
+    assert.deepEqual(f.stats?.reasons,['invalid_quote'])
+    const g=await play(rows,[stream(invented,seg(suffix))],{side:boundary,setup:delay})
+    delivered(g,[invented.text],[])
+    assert.deepEqual(g.stats?.reasons,['invalid_quote'])
+    const h=await play(rows,[stream(both,seg(suffix,'m1'))],{side:boundary,setup:delay})
+    delivered(h,[both.text],[])
+    assert.deepEqual(h.stats?.reasons,['invalid_citation'])
+    const j=await play(rows,[stream(both,seg(suffix,'m1','m2'))],{side:boundary,setup:delay})
+    delivered(j,[both.text,suffix],['first','original'])
+  }
 })
 
 test('G5 改写后重新按所指片段验引文，审核通过不能放行错引', async () => {

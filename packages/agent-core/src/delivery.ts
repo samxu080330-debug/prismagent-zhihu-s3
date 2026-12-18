@@ -71,27 +71,33 @@ function attributed(before: string, after: string) {
     /^(?:这句(?:话)?|这段(?:话)?)?[，,。.!！?？]?\s*(?:这|那)?(?:就|正)?是(?:你|您|用户|本人).{0,8}(?:原话|原文|说过|写的|说的|提到的)/.test(right)
 }
 
-export function quotations(text: string, onQuote?: (from:number, end:number, linked:boolean) => void) {
-  const values: string[] = [], stack: { close: string, from: number }[] = []
-  let broken = false, last = -1
+// 先收齐并列的完整引号，再从整组两侧判断归因，兼顾前置说明和后置署名。
+function scanQuotations(text: string) {
+  type Span = {from:number, end:number, value:string}
+  const groups: {from:number, end:number, spans:Span[]}[] = [], stack: { close: string, from: number }[] = []
+  let broken = false
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
     if (apostrophe(text, i)) continue
     if (c === stack.at(-1)?.close) {
       const q = stack.pop()!
       if (!stack.length) {
-        const before = text.slice(0, q.from - 1)
-        const linked = last >= 0 && /^(?:[、，, \t]|和|及|还有|以及|并且|或)*$/.test(before.slice(last))
-        onQuote?.(q.from - 1, i + 1, linked)
-        if (attributed(before, text.slice(i + 1)) || linked) {
-          values.push(text.slice(q.from, i))
-          last = i + 1
-        }
+        const span = {from:q.from-1,end:i+1,value:text.slice(q.from,i)}, group = groups.at(-1)
+        if (group && /^(?:[、，, \t]|和|及|还有|以及|并且|或)*$/.test(text.slice(group.end,span.from))) {
+          group.spans.push(span)
+          group.end = span.end
+        } else groups.push({from:span.from,end:span.end,spans:[span]})
       }
     } else if (Object.hasOwn(pairs, c)) stack.push({ close: pairs[c], from: i + 1 })
     else if (endQuote.has(c) && attributed(text.slice(0, i), text.slice(i + 1))) broken = true
   }
-  return { values, broken: broken || stack.some(q => attributed(text.slice(0, q.from - 1), '')), unclosed: stack.length > 0 }
+  return { groups, broken: broken || stack.some(q => attributed(text.slice(0, q.from - 1), '')), unclosed: stack.length > 0 }
+}
+
+export function quotations(text: string) {
+  const {groups,broken,unclosed} = scanQuotations(text)
+  const values = groups.flatMap(g => attributed(text.slice(0,g.from),text.slice(g.end)) ? g.spans.map(q => q.value) : [])
+  return {values,broken,unclosed}
 }
 
 export function hasInvalidQuote(text: string, originals: readonly string[]) {
@@ -107,13 +113,9 @@ export function quotedSourcesMatch(segments: readonly Segment[], sources: Readon
   const text = segments.map(s => s.text).join('')
   const parts = segments.flatMap(s => quoteParts.get(s) ?? [s])
   if (parts.map(p => p.text).join('') !== text) return false
-  type Group = {from:number, end:number, evidence:Set<string>}
-  const quotes: {from:number, end:number, value:string, group:Group, cited:boolean, matched:boolean}[] = []
-  let group: Group
-  quotations(text,(from,end,linked) => {
-    if (!linked) group = {from,end,evidence:new Set()}
-    group.end = end
-    quotes.push({from,end,group,value:text.slice(from+1,end-1),cited:false,matched:false})
+  const quotes = scanQuotations(text).groups.flatMap(group => {
+    const evidence = new Set<string>()
+    return group.spans.map(q => ({...q,group,evidence,cited:false,matched:false}))
   })
   if (!quotes.length) return true
   let end = 0
@@ -134,12 +136,12 @@ export function quotedSourcesMatch(segments: readonly Segment[], sources: Readon
       if (!source) return false
       const hits = local.filter(q => q.value.trim() && source.quote.includes(q.value))
       if (!hits.length) return false
-      for (const q of hits) { q.matched = true; q.group.evidence.add(source.quote) }
+      for (const q of hits) { q.matched = true; q.evidence.add(source.quote) }
     }
   }
   // 同一归因下的并列引文可分段列出处，未单列的引文仍受该组约束，已单列的不能借用同组其他段。
   return quotes.every(q => q.cited ? q.matched :
-    !q.group.evidence.size || !!q.value.trim() && [...q.group.evidence].some(source => source.includes(q.value)))
+    !q.evidence.size || !!q.value.trim() && [...q.evidence].some(source => source.includes(q.value)))
 }
 
 // 只有可以补上外层 ]} 得到唯一合法根对象的前缀才闭段。字符串中的 } 和嵌套对象不能伪造段尾。
