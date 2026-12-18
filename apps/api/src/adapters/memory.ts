@@ -3,7 +3,7 @@ import { DataError, mysqlRunStore, type Db, type Session } from '@prism/db'
 import type { ContextRow, ResolvedSource, Scope } from '@prism/agent-core'
 import { digest } from '@prism/agent-core/run-store'
 import { mysqlMemory } from '@prism/memory/mysql'
-import type { Invalidate, Mark, Purge, Ranker, Rights, Visible } from '@prism/memory'
+import type { FactView, Invalidate, Mark, Purge, Ranker, Rights, Visible } from '@prism/memory'
 
 export const purpose = 'decision'
 export const domain = 'personal'
@@ -11,7 +11,7 @@ export function memoryBinding(db: Db, session: Session, s: Scope, turn: string, 
   const scope = { matterId: s.matterId, topic:s.topicRevision, domain, purpose }
   const memory = mysqlMemory(db, session, {scope, turn}, notify)
   // 修改来源原话使旧版摘录失效。包括经本人共享、原件在其他事项的情形。
-  async function current(f: Visible) {
+  async function current(f: FactView) {
     const origin = { owner_id:s.userId,matter_id:f.scope.matterId,topic:f.scope.topic,message_id:f.sourceId }
     const target = await db.selectFrom('matter').select('topic').where('owner_id','=',s.userId)
       .where('matter_id','=',f.scope.matterId).executeTakeFirst()
@@ -20,7 +20,7 @@ export function memoryBinding(db: Db, session: Session, s: Scope, turn: string, 
       .orderBy('version','desc').limit(1).executeTakeFirst()
     return latest?.version === f.sourceVersion
   }
-  return { ...memory, current }
+  return { ...memory, current, scope }
 }
 type Binding = ReturnType<typeof memoryBinding>
 
@@ -56,12 +56,13 @@ const lexical: Ranker = (query, items) => {
     return { id:i.id, score:[...terms].filter(word => text.includes(word)).length }
   }).filter(i => i.score > 0).sort((a,b) => b.score - a.score).map(i => i.id)
 }
-const evidence = (f: Visible): ResolvedSource => ({
+const evidence = (f: Visible, matterId:string): ResolvedSource => ({
+  local:f.scope.matterId === matterId,
   kind:'memory', id:'memory:' + f.id, version:f.revision, ...f.exactSpan, originId:f.sourceId, sourceVersion:f.sourceVersion,
   hash:digest([f.scope,f.consentVersion,f.validFrom,f.validTo,f.validity,f.conflicts]),
 })
 function row(scope: Scope, f: Visible): ContextRow {
-  const e = evidence(f)
+  const e = evidence(f,scope.matterId)
   return { scope, kind:'memory', id:e.id, version:e.version, text:e.quote, evidence:e, memoryValidity:f.validity,
     allowed:true, purpose, expiresAtMs:f.validTo ?? undefined,
     field:{slot:f.slot,value:f.value,validFrom:f.validFrom,conflicts:!!f.conflicts.length} }
@@ -87,10 +88,20 @@ export async function validMemories(memory: Binding, sources: ResolvedSource[], 
     sources.some(s => !selected.memoryIds.includes(s.id.slice(7))))) return false
   const live = await memory.visible({use:selected ? 'cite' : 'recommend',validAt:nowMs,selected:sources.map(s => s.id.slice(7))})
   for (const source of sources) {
-    const f = live.find(item => digest(evidence(item)) === digest(source))
+    const f = live.find(item => digest(evidence(item,memory.scope.matterId)) === digest(source))
     if (!f || !await memory.current(f)) return false
   }
   return true
+}
+
+// 只清最终带有外部依赖的聊天存档，保留操作账本及结算所需的步骤和摘要。
+export async function eraseExternal(db:Db,s:Scope,kind?:'memory'|'source') {
+  const filter = kind ? sql`json_contains(p.result,json_object('kind',${kind}),'$.external')`
+    : sql`json_length(p.result,'$.external') > 0`
+  await sql`update run_step p join agent_run r on p.run_id=r.run_id
+    set p.result=sha2(p.result,256) where r.owner_id=${s.userId} and r.matter_id=${s.matterId}
+      and r.mode='chat' and r.team_id='team' and p.step_no=r.step_no-1 and p.winner is not null
+      and if(json_valid(p.result),${filter},false)`.execute(db)
 }
 
 // 使用已有 request_receipt 去重。主体锁下的代次提升与签收一起提交，失败由 outbox 重投。
@@ -115,6 +126,7 @@ export function invalidateMemory(db: Db, session: Session, abort:(s:Scope)=>void
       for (const m of rows) {
         const scope = {userId:event.owner,matterId:m.matter_id,topicRevision:m.topic}
         await runs.setGrantVersion(scope,m.grantVersion,m.grantVersion+1)
+        await eraseExternal(tx,scope,'memory')
         list.push(scope)
       }
       const here = rows.find(m => m.matter_id === event.scope.matterId) ?? rows[0]
@@ -124,4 +136,12 @@ export function invalidateMemory(db: Db, session: Session, abort:(s:Scope)=>void
     })
     scopes.forEach(abort)
   }
+}
+
+export async function currentEvidence(memory:Binding,s:ResolvedSource) {
+  const id = s.id.slice(7)
+  const [f] = await memory.visible({use:'recommend',validAt:Date.now(),selected:[id]})
+  if (!f || !await memory.current(f)) return
+  const current = evidence(f,memory.scope.matterId)
+  return digest({...s,quote:current.quote}) === digest(current) ? current : undefined
 }

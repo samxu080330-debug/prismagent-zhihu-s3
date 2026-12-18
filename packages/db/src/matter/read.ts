@@ -3,7 +3,7 @@ import { DataError, owner, type Session } from './session.ts'
 
 export async function readMatter(db: Db, session: Session, matterId: string) {
   if (typeof matterId !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(matterId)) throw new DataError('invalid')
-  return db.transaction().setIsolationLevel('repeatable read').execute(async trx => {
+  const read = async (trx: Db) => {
     const owner_id = await owner(trx, session)
     const matter = await trx.selectFrom('matter').select(['version', 'topic'])
       .where('owner_id', '=', owner_id).where('matter_id', '=', matterId).executeTakeFirst()
@@ -29,5 +29,6 @@ export async function readMatter(db: Db, session: Session, matterId: string) {
       .where('l.owner_id', '=', owner_id).where('l.matter_id', '=', matterId).where('l.topic', '=', matter.topic)
       .orderBy('l.accepted_version').execute()
     return { ...matter, matterId, messages, candidates, ledger }
-  })
+  }
+  return db.isTransaction ? read(db) : db.transaction().setIsolationLevel('repeatable read').execute(read)
 }

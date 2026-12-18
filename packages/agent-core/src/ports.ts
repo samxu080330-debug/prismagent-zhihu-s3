@@ -107,7 +107,7 @@ export type ChargeReason = 'invalid' | 'cancelled' | 'expired' | 'stale' | 'fail
 export interface ResolvedSource {
   id: string, version: number, quote: string, start: number, end: number
   objectKey?: string, revision?: number
-  kind?: 'memory' | 'source' | 'temporary', originId?: string, sourceVersion?: number, hash?: string
+  kind?: 'memory' | 'source' | 'temporary', originId?: string, sourceVersion?: number, hash?: string, local?:boolean
 }
 export interface ChatCursor { turn: number, checkedMessageIds: Record<string, number>, stopAsking: boolean }
 export interface ChatCommit {
