@@ -42,7 +42,7 @@ test('late model-limit rejection returns the MySQL holds, with no upstream call 
   assert.equal(response.status,429)
   assert.equal(response.headers.get('retry-after'),'1')
   assert.equal(exits,0)
-  assert.deepEqual(dispatched,[])
+  assert.equal(dispatched.length,0)
   assert.deepEqual(gate.occupancy,{active:0,tasks:0,waiting:0})
   const {rows}=await sql<{settlement:string,paid:number,original:number,released:number,reserved:number,pending:number}>`
     select a.settlement,t.paid,h.original,h.released,h.reserved,h.pending
