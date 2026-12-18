@@ -292,3 +292,35 @@ test('自由档无论成败都只补审一次实际显示的正文，安全中�
   assert.equal(f.out.source,'stale')
   assert.equal(count,0)
 })
+
+test('G1 已经闭合的无句号正文在超时后保留，不能提交迟到尾段或提案', async () => {
+  const first = prefix.replace('第一段。','无句号')
+  let n = 0
+  const f = await play(rows, [chunks(first,suffix)], {side:side({},[note]), setup(h) {
+    h.frame = async (lane,e) => {
+      if (lane !== 'body' || e.type !== 'tool_call_delta') return
+      await setImmediate()
+      if (++n === 2) h.advance(20_001)
+    }
+  }})
+  intact(f,['无句号'])
+  assert.equal(f.final.status,'failed')
+  assert.equal(f.database.operations.size,0)
+})
+
+test('G1 同批确认限制后撤下原问与备用问，不因模型同批给出多个结束动作重复发布', async () => {
+  const input = {independent:false}
+  const known = await play([message('选甲还是乙，我倾向甲，最多两周')],[ask('限制？','g1','已记下。')],{
+    side:side({},[{op:'set_fact',slot:'limit',value:'最多两周',from:from('最多两周')}]),input,
+  })
+  assert.equal(known.stats?.choice?.key,'limit')
+  assert.equal(known.stats?.cancelledAfterProjection,true)
+  assert.equal(known.guards.length,0)
+  assert.equal(known.body,'已记下。')
+  assert.equal([...known.database.operations.values()][0].effects[0].mode,'direct')
+  const end = call('answer',{segments:[seg('重复。')],next:[]})
+  const f = await play(rows,[tools(end,end),plain('核对。')])
+  intact(f,['核对。'])
+  assert.equal(f.events.filter(e=>e.type==='reply').length,1)
+  assert.equal(f.sent.body.length,2)
+})
