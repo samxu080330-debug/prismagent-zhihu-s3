@@ -93,7 +93,7 @@ export async function changeMatter(db: Db, session: Session, requestId: string, 
   const digest = createHash('sha256').update(JSON.stringify(change, Object.keys(change).sort())).digest('hex')
   try {
     // 主体行已串行化本人写入。新回执尚不存在，无需锁住其他访客也要插入的索引间隙。
-    return await db.transaction().setIsolationLevel('read committed').execute(async trx => {
+    const write = async (trx: Db) => {
       const owner_id = await owner(trx, session, true)
       const request = { owner_id, request_id: id(requestId) }
       const prior = await trx.selectFrom('request_receipt').selectAll()
@@ -117,7 +117,8 @@ export async function changeMatter(db: Db, session: Session, requestId: string, 
       await apply(trx, key, change, version)
       await trx.insertInto('request_receipt').values({ ...request, ...key, digest, version }).execute()
       return { matterId: key.matter_id, topic: key.topic, version }
-    })
+    }
+    return await (db.isTransaction ? write(db) : db.transaction().setIsolationLevel('read committed').execute(write))
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ER_DUP_ENTRY') throw new DataError('conflict')
     throw error
