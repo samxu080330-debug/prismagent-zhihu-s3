@@ -33,3 +33,21 @@ test('开放和待确认记忆在后置区整条限额，逐字证据不进旁�
   assert.ok(many.citations.size <= 4)
   assert.equal((block.match(/段/g) ?? []).length % 100,0)
 })
+
+test('外部窗口的逐字引文必须在所在段列出匹配出处，其他原话和相邻来源不能借名',async ()=>{
+  const {quotedSourcesMatch} = await import('../src/delivery.ts')
+  const refs = new Map<string,{quote:string,kind?:string}>([
+    ['m1',{quote:'随手记录'}],
+    ['u1',{quote:'只在晚上有空',kind:'memory'}],
+    ['s1',{quote:'周日闭馆',kind:'source'}],
+    ['s2',{quote:'周六预约',kind:'temporary'}],
+  ])
+  const good = (text:string,cites:string[])=>quotedSourcesMatch([{text,cites}],refs,new Map())
+  for (const [ref,e] of refs) {
+    const quote = '“'+e.quote+'”'
+    assert.ok(good(quote,[ref]))
+    assert.equal(good(quote,[]),!e.kind)
+    for (const other of refs.keys()) if (other !== ref) assert.equal(good(quote,[other]),false)
+    assert.equal(quotedSourcesMatch([{text:quote,cites:[]},{text:'已核对',cites:[ref]}],refs,new Map()),!e.kind)
+  }
+})
