@@ -1,3 +1,4 @@
+import { sql } from 'kysely'
 import type { Scope } from '@prism/agent-core'
 import { digest, identifier, reject } from '@prism/agent-core/run-store'
 import type {
@@ -207,10 +208,11 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
         if (c.kind==='decision_delete_version') await gate.remember?.(tx,owner_id,matter_id,topic,'version',c.versionId)
       }
     },
-    async resolve(receipt:DecisionReceipt) {
-      const {sources,sourceTtlMs,...safe} = receipt
-      await q.updateTable('decision_receipt').set({payload:JSON.stringify(safe)})
-        .where(e=>e.and({...key,request_id:receipt.requestId})).execute()
+    async resolve(requestId:string,status:Job['status']) {
+      // 首次结束后回执不可改写。这里只能填状态，不能捎上临时原文或授权。
+      await q.updateTable('decision_receipt').set({payload:sql<string>`json_set(payload,'$.status',${status})`})
+        .where(e=>e.and({...key,request_id:requestId}))
+        .where(sql<boolean>`json_unquote(json_extract(payload,'$.status'))='running'`).execute()
     },
     async save(data:DecisionRecord, advance=false) {
       if (data.comparison?.rightId==='current') data.currentComparison={version:version+Number(advance),grant:grantVersion}

@@ -77,6 +77,7 @@ for (const x of scenarios) {
     const resume={kind:'decision_resume',approved:true,runId:first.runId,runVersion:paused.task!.runVersion}
     assert.equal((await m.send(resume)).status,'partial')
     assert.equal((await m.post(resume)).status,409)
+    assert.equal((await m.send(request)).status,'paused')
     const result=await m.view(), board=result.board!
     assert.deepEqual(calls,['research','profile','review'])
     assert.equal((await accounts(f.db(),result.task!)).calls,3)

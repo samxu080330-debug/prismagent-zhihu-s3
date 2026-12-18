@@ -19,7 +19,8 @@ async function previous(r:DecisionRepository,c:DecisionCommand,ctx:Context) {
   if (old?.runId && old.status==='running') {
     const run=await r.runs.get(ctx.scope,old.runId)
     const job=r.state?.job
-    old.status=job?.runId===old.runId ? jobView(run,job).status:'stale'
+    old.status=job?.runId===old.runId ? jobView(run,job).status :
+      run.status==='cancelled'?'cancelled':run.status==='failed'?'partial':'stale'
   }
   return old
 }
@@ -78,6 +79,7 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
       async function cancelRun(run:RunRecord) {
         stop=run.runId
         await r.runs.cancel({runId:stop,scope:ctx.scope,expectedVersion:run.version})
+        await r.resolve(requireState(s.job).requestId,'cancelled')
       }
       if (c.kind==='decision_run' || c.kind==='decision_resume') {
         if (c.kind==='decision_run' && active &&

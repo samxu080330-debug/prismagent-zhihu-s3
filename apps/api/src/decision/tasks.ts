@@ -241,7 +241,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
             if (done.advanced && done.run) {
               apply(s,run,value)
               await repo.save(s)
-              if (done.run.status!=='running') await repo.resolve({...out,status:jobView(done.run,requireState(s.job)).status})
+              if (done.run.status!=='running') await repo.resolve(requestId,jobView(done.run,requireState(s.job)).status)
             }
             return done
           }),
@@ -298,8 +298,9 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       }
       const status=final.status==='cancelled'?'cancelled':attached?jobView(final,s.job!).status:'stale'
       const receipt:DecisionReceipt={...out,status}
-      await repo.resolve(receipt)
-      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true' &&
+      if (current.status==='running') await repo.resolve(requestId,status)
+      const first=attached && s.job!.requestId===requestId && current.version===run.version && final.status!=='cancelled'
+      if (first && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true' &&
           await materialsCurrent(repo,scope,approval ?? runId)) Object.assign(receipt,temporarySources(sources,expiry))
       return {receipt,empty:!final.budget.calls && !final.budget.actions}
     })
@@ -338,6 +339,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
          role==='changes' && s.comparison?.runId===runId && s.comparison.authorized && s.comparison.id===job.targetId)
       if (!permitted || run.origin.kind!=='user') {
         await runs.expire(due,'blocked_version')
+        if (job?.runId===runId) await repo.resolve(job.requestId,'partial')
         for (const {state,step,attempt} of pending) if (state==='started') {
           await runs.finishAttempt({kind:'charge_only',reason:'reconcile',receipt:null,runId,step,attempt})
         }
