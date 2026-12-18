@@ -179,8 +179,9 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
     read<T>(query:(db:Db)=>Promise<T>) { return query(tx) },
     writable:() => checks.assertWritable?.(tx,owner_id,matter_id),
     async open(id:string,text:string) {
-      if (version || topic !== 1) reject('conflict')
-      await q.insertInto('matter').values({...key,version:1}).execute()
+      // J 允许先贴材料，此时已有本人锁定的空事项（v0），可能也已撤回全部材料。
+      if (version || latest || topic !== 1) reject('conflict')
+      await q.insertInto('matter').values({...key,version:1}).onDuplicateKeyUpdate({version:1}).execute()
       await q.insertInto('matter_message').values({...key,message_id:id,version:1,position:1,body:text}).execute()
     },
     async prior(c:DecisionCommand):Promise<DecisionReceipt|undefined> {
