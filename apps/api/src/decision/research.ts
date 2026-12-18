@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { taskGuard, type RunRecord, type RunStore, type Scope } from '@prism/agent-core'
+import { dailyBudget, taskGuard, type RunRecord, type RunStore, type Scope, type WriteGuard } from '@prism/agent-core'
 import { digest } from '@prism/agent-core/run-store'
 import type { Research, Source } from '@prism/contracts/decision'
 import type { DecisionRepository } from '@prism/db'
@@ -48,7 +48,7 @@ function example(provider:'alpha'|'beta') {
 
 interface Input {
   run:RunRecord, runs:RunStore, ctx:TaskContext, signal:AbortSignal, providers:Options['providers']
-  current():Promise<void>
+  current(beforeDispatch?:WriteGuard):Promise<void>
   approval:Research, keep:number
 }
 
@@ -70,7 +70,8 @@ export async function withResearch<T>(input:Input, execute:(read:Reading[],verif
   }))
   if (local.length) sources.push({provider:'personal',platform:'personal',site:'personal',termsVersion:'v1',
     priceVersion:'v1',original,sourceIds:local.map(m=>m.sourceId)})
-  const limits = {team:30_000_000,user:run.budget.profile.funding==='team'?1_000_000:3_000_000,run:run.budget.money.limit}
+  const daily=dailyBudget(Date.now(),run.budget.profile.funding)
+  const limits={team:daily.team.limit,user:daily.user.limit,run:run.budget.money.limit}
   const late = new Map<string,()=>Promise<void>>()
   const service = createOfflineSearch({
     providers:[...approval.sites.map(site=>{
@@ -97,7 +98,7 @@ export async function withResearch<T>(input:Input, execute:(read:Reading[],verif
         usage:{inputMissTokens:0,inputHitTokens:0,outputTokens:0}}
       await runs.finishAttempt({...key,kind:'charge_only',reason:'reconcile',receipt})
     }
-    const release = await ctx.reserve({...key,scope:run.scope,profile:run.budget.profile,signal})
+    const release = await ctx.reserve({...key,scope:run.scope,profile:run.budget.profile,signal,tool:true})
     try {
       const call={...account,inputLimit:0,maxTokens:0,inputTokens:0,
         quote:{version:'v1',period:'offline',miss:0,hit:0,output:0},tool:{name,maxCostMicros:fee}}
@@ -105,7 +106,7 @@ export async function withResearch<T>(input:Input, execute:(read:Reading[],verif
       if (admitted.kind!=='started') throw new Error('budget')
       late.set(m.request_id,bill)
       try {
-        await current()
+        await current(admitted.guard)
         signal.throwIfAborted()
         return await send(m)
       } finally { await bill() }

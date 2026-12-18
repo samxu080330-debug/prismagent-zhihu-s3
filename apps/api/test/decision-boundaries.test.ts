@@ -205,3 +205,46 @@ for (const phase of ['review','paused','done']) {
     assert.ok((await m.view()).board)
   })
 }
+
+test('预留后派发滑窗拒绝，答复 429 和重试时间，零用量入账且不再派发',async t=>{
+  let sent=0,freed=0,checks=0
+  const f=await fixture(t,{async beforeExpert(){sent++}},{safety:{
+    async reserve(){return Object.assign(()=>{freed++},{
+      dispatch(){checks++;throw Object.assign(new Error('rate_limited'),{statusCode:429,retryAfter:9})},
+    })},
+  }})
+  const m=f.matter()
+  await m.init(x)
+  const cmd={...quick,purpose:'profile',requestId:randomUUID()}
+  const denied=await m.post(cmd)
+  assert.equal(denied.status,429)
+  assert.equal(denied.headers.get('retry-after'),'9')
+  const job=(await m.view()).task!
+  assert.equal(job.status,'partial')
+  assert.equal((await accounts(f.db(),job)).calls,1)
+  assert.deepEqual(job.budget,{limit:300000,settled:0,pending:0,reserved:0})
+  assert.equal((await m.send(cmd)).status,'partial')
+  assert.deepEqual([checks,sent,freed],[1,0,1])
+})
+
+test('检索工具只取任务槽，专家模型派发一次并回报实际时刻',async t=>{
+  const held:number[]=[],tools:number[]=[],sent:number[]=[],confirmed:number[]=[],freed:number[]=[]
+  const f=await fixture(t,{providers:{alpha:provider('alpha',x.web[0])}},{safety:{
+    async reserve({step,tool}) {
+      held.push(step)
+      if (tool) tools.push(step)
+      return Object.assign(()=>{freed.push(step)},{dispatch(){
+        sent.push(step)
+        return ()=>{confirmed.push(step)}
+      }})
+    },
+  }})
+  const m=f.matter()
+  await m.init(x)
+  assert.equal((await m.send({...quick,purpose:'research',research:approval})).status,'done')
+  assert.deepEqual(held,[201,202,1])
+  assert.deepEqual(freed,held)
+  assert.deepEqual(tools,[201,202])
+  assert.deepEqual(sent,[1])
+  assert.deepEqual(confirmed,sent)
+})

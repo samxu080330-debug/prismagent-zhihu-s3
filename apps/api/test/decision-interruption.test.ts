@@ -146,3 +146,32 @@ test('失联运行过租约后扫尾释放活动槽；原尝试晚到仅补票',
   assert.ok(final.task!.budget.settled>0)
   assert.equal(final.board,undefined)
 })
+
+test('跨 API 取消当场定稿回执，原执行者晚到不再交付临时原文',async t=>{
+  const x=scenarios[0], hold=blocker()
+  const f=await fixture(t,{providers:{alpha:provider('alpha',x.web[0])},
+    async beforeExpert(name){if (name==='review') await hold.hold()}})
+  const peer=await f.peer(), cookie=await f.session(), m=f.matter(randomUUID(),cookie)
+  await m.init(x)
+  const research={query:x.query,approved:true,sites:['alpha.example'],materials:[]}
+  const cmd={...quick,purpose:'profile',requestId:randomUUID(),research}
+  const running=m.send(cmd)
+  try {
+    await hold.started
+    const {task}=await m.view()
+    const cancel=await fetch(peer.origin+'/api/p1/matters/'+m.id+'/commands',{
+      method:'POST',headers:{cookie,'content-type':'application/json'},
+      body:JSON.stringify({kind:'decision_cancel',requestId:randomUUID(),runId:task!.runId,topic:1,expectedVersion:m.version()}),
+    })
+    assert.equal(cancel.status,200)
+    const {rows:[stored]}=await sql<{payload:string}>`select payload from decision_receipt where request_id=${cmd.requestId}`.execute(f.db())
+    assert.equal(JSON.parse(stored.payload).status,'cancelled')
+    assert.equal((await m.send(cmd)).status,'cancelled')
+  } finally {hold.open()}
+  const done=await running
+  assert.equal(done.status,'cancelled')
+  assert.equal(done.sources,undefined)
+  assert.equal(done.sourceTtlMs,undefined)
+  assert.equal((await m.send({...quick,purpose:'profile'})).status,'done')
+  assert.deepEqual(await m.send(cmd),done)
+})

@@ -71,3 +71,30 @@ for (const testCase of ['duplicate','escape','abort_before_dispatch']) {
     assert.equal(saved.step,1)
   })
 }
+
+test('派发后记录出口失败仍收完整用量，不推进专家结果',async()=>{
+  const database=memoryRunDatabase()
+  database.seed(scope,1)
+  const runs=memoryRunStore(scope.userId,{database})
+  const run=await runs.claim(target(await runs.create({...input(scope),plan:['核对'],taskPin})),'holder',15000)
+  const model=fakeModel([{events:[
+    {type:'tool_call',index:0,callId:'a',name:'return_verify',argsJson:'"ok"'},
+    {type:'usage',usage},{type:'done',stopReason:'tool_calls'},
+  ]}])
+  const seen:string[]=[]
+  const result=await delegateReadOnly({
+    run,expert,model,modelId:'m',ports:{clock,trace:{emit(){}},pricing,runs,circuit:modelCircuit(clock),
+      onDispatch(key){
+        assert.deepEqual(key,{runId:run.runId,step:1,attempt:1})
+        seen.push('before')
+        return ()=>{seen.push('sent');throw new Error('persistence_unavailable')}
+      }},
+    billing:{provider:'p',billingAccountRef:'a'},signal:new AbortController().signal,
+    current:async()=>{},commit:async()=>assert.fail('未确认派发不能推进'),
+  })
+  const saved=await runs.get(scope,run.runId)
+  assert.deepEqual(seen,['before','sent'])
+  assert.deepEqual(result,{ok:false,code:'stale_authority'})
+  assert.equal(saved.step,1)
+  assert.deepEqual(saved.budget.money,{limit:300000,settled:560,reserved:0,pending:0})
+})

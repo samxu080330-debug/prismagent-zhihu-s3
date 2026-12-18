@@ -257,8 +257,8 @@ async function save(
 
 // 同一短事务内可原子提交经验证的领域投影与运行步骤。刻意不暴露派发/预留入口。
 export function transactionRuns(tx: import('kysely').Transaction<import('../schema.ts').Database>, session: Session) {
-  const {create,claim,get,resume,finishAttempt,finish,cancel,expire} = mysqlRunStore(tx,session)
-  return {create,claim,get,resume,finishAttempt,finish,cancel,expire}
+  const {create,claim,get,renew,resume,finishAttempt,finish,cancel,expire} = mysqlRunStore(tx,session)
+  return {create,claim,get,renew,resume,finishAttempt,finish,cancel,expire}
 }
 
 export function mysqlRunStore(db: Db, session: Session, input: MysqlOptions = {}) {

@@ -173,9 +173,48 @@ export function compare(a:Version,b:Version,id:string):Comparison {
   return {id,leftId:a.id,rightId:b.id,diffs,authorized:false}
 }
 
+export function typedBoard(board:Board) {
+  const order=['claim','assumption','evidence','blind','variable']
+  const earlier=new Set<string>()
+  if (board.readOnly || board.layers.length!==order.length) return false
+  for (const [i,{kind,nodes}] of board.layers.entries()) {
+    if (kind!==order[i] || !nodes.length) return false
+    for (const n of nodes) {
+      if (kind==='blind' || kind==='variable') {
+        if (n.basisKind!=='node' || !n.basis.length || !n.basis.every(id=>earlier.has(id))) return false
+      } else if (n.basis.length!==1 ||
+        (kind==='claim'?n.basisKind!=='message':kind==='assumption'?n.basisKind!=='assumption':
+          n.basisKind!=='reason' && n.basisKind!=='source')) return false
+    }
+    for (const n of nodes) {
+      if (earlier.has(n.id)) return false
+      earlier.add(n.id)
+    }
+  }
+  return true
+}
+
+export function boardView(board:Board):Board {
+  if (typedBoard(board)) return board
+  return {...board,readOnly:true,missing:[...board.missing,'旧剖面缺少依据类型，仅可回看，请重新生成后再选用'],
+    layers:board.layers.map(l=>({...l,nodes:l.nodes.map(n=>({...n,selectable:false,selected:undefined}))}))}
+}
+
+// 各层只引用更早生成的节点。外部原话、理由和材料即使同名，也不参与节点 ID 的级联。
+export function withdrawRejected(board:Board) {
+  const invalid=new Set<string>()
+  for (const n of board.layers.flatMap(l=>l.nodes)) {
+    if (n.choice==='reject' || n.basisKind==='node' && n.basis.some(k=>invalid.has(k))) {
+      invalid.add(n.id)
+      n.selectable=false
+      delete n.selected
+    }
+  }
+}
+
 export function annotate(s:State, command:Extract<DecisionCommand,{kind:'decision_node'}>) {
   const board = requireState(s.board)
-  requireState(board.id === command.boardId)
+  requireState(typedBoard(board) && board.id === command.boardId)
   const nodes = board.layers.flatMap(l => l.nodes)
   const node = requireState(nodes.find(n => n.id === command.nodeId))
   if (command.action === 'seen') node.seen = true
@@ -186,14 +225,6 @@ export function annotate(s:State, command:Extract<DecisionCommand,{kind:'decisio
     requireState(!node.choice && !node.selected)
     node.choice = command.action
     if (command.action === 'supplement') node.supplement = command.text
-    if (command.action === 'reject') {
-      const invalid = new Set([node.id])
-      // 各层只允许引用已生成的上一层，按依赖顺序撤下所有下游选择。
-      for (const child of nodes) if (invalid.has(child.id) || child.basis.some(k=>invalid.has(k))) {
-        invalid.add(child.id)
-        child.selectable = false
-        delete child.selected
-      }
-    }
+    if (command.action==='reject') withdrawRejected(board)
   }
 }

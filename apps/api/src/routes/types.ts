@@ -11,7 +11,7 @@ export interface CommandContext extends Context {
 }
 export type TaskContext=Context & Pick<CommandContext,'signal'|'publish'|'reserve'>
 type Attempt = {scope:Scope,profile:RunProfile,runId:string,signal:AbortSignal}
-export type Reserve = (input:Attempt & {step:number,attempt:number}) => Promise<() => void>
+export type Reserve = (input:Attempt & {step:number,attempt:number,tool?:boolean}) => Promise<(() => void) & {dispatch?:()=>void|(()=>void)}>
 export type ModelContext = Attempt & {lane:'body'|'guard'|'side'|'rewrite'|'task'}
 export interface Safety {
   allow?(request:IncomingMessage,session?:Session):Promise<boolean>

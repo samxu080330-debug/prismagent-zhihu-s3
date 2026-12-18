@@ -123,3 +123,45 @@ for (const cause of ['任务关闭','撤回原文','协议不符','未保存外�
     assert.deepEqual(await attempts(f.db(),final.task!.runId),[])
   })
 }
+
+for (const [cause,search] of [['租约过期',true],['活动超时',false],['持有者已换',false]] as const) {
+  test('已预留而尚未派发，'+cause+' 后不能外发或产生费用',async t=>{
+    let db:Db,invalidated='',dispatch=0
+    const f=await fixture(t,{
+      providers:{alpha:provider('alpha',x.web[0],()=>{dispatch++;return 'ok'})},
+      async beforeExpert(){dispatch++},
+      async assertWritable(tx,owner,matter) {
+        if (invalidated) return
+        const {rows:[row]}=await sql<{id:string}>`select r.run_id id from agent_run r join run_attempt a using(run_id)
+          where r.owner_id=${owner} and r.matter_id=${matter} and a.settlement='started'`.execute(tx)
+        if (!row) return
+        // 已有预留，另一个连接改变运行状态。即便派发短事务回滚也不能复活旧授权。
+        invalidated=row.id
+        if (cause==='租约过期') await expire(db,row.id)
+        if (cause==='活动超时') await sql`update agent_run set active_since=0 where run_id=${row.id}`.execute(db)
+        if (cause==='持有者已换') await sql`update agent_run set generation=generation+1,lease_owner='new' where run_id=${row.id}`.execute(db)
+      },
+    },{sweepMs:0})
+    db=f.db()
+    const m=f.matter()
+    await m.init(x)
+    const research={query:x.query,approved:true,materials:[],sites:['alpha.example']}
+    const cmd={...quick,requestId:randomUUID(),...search?{purpose:'research',research}:{purpose:'profile'}}
+    const response=await m.post(cmd)
+    assert.ok(invalidated)
+    assert.equal(dispatch,0)
+    assert.equal(response.status,200)
+    assert.ok(['stale','partial'].includes((await response.json()).status))
+    if (cause==='持有者已换') await expire(db,invalidated)
+    await f.sweep()
+    const final=await m.view(), job=final.task!
+    assert.equal(job.status,'partial')
+    assert.equal(final.board,undefined)
+    assert.equal(final.research,undefined)
+    assert.deepEqual(job.budget,{limit:300000,settled:0,pending:0,reserved:0})
+    await accounts(db,job)
+    assert.equal((await m.send(cmd)).status,'partial')
+    assert.equal(dispatch,0)
+    assert.deepEqual(await attempts(db,job.runId),[search?201:1])
+  })
+}

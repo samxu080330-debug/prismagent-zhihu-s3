@@ -236,36 +236,35 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
     } finally { active.delete(run.runId) }
   }
 
-  async function dispatch(ctx:CommandContext,controller:AbortController) {
-    const {command:c} = ctx
-    const extension = c.kind.startsWith('decision_')
-    if (extension) {
-      const old = await options.replay?.(ctx)
-      if (old !== undefined) return old
-    } else {
-      const old = await receipt(ctx)
-      if (old) {
-        if (c.kind === 'material_add') return {id:c.requestId,version:1}
-        if (materials.includes(c.kind)) return {id:c.id}
-        if (c.kind === 'chat_cancel') return {requestId:c.requestId,runId:old.runId,source:'cancelled'}
-        if (old.runId && c.kind.startsWith('task_')) return engine.inspect(ctx,old.runId)
-        if (old.runId && c.kind === 'chat') {
-          return transaction(db).execute(async tx=>{
-            await userId(tx,ctx.session,true)
-            const local = {...ctx,db:tx}, matter = await read(local)
-            if (matter.topic !== ctx.scope.topicRevision) throw new DataError('conflict')
-            const {answers} = await history(local,matter,features(env))
-            return answers.find(a=>a.runId === old.runId) ?? {requestId:c.requestId,runId:old.runId,source:'stale'}
-          })
-        }
-        return {requestId:c.requestId,version:old.version,replayed:true}
-      }
+  async function prior(ctx:CommandContext) {
+    const {command:c}=ctx
+    if (c.kind.startsWith('decision_')) return options.replay?.(ctx)
+    const old=await receipt(ctx)
+    if (!old) return
+    if (c.kind === 'material_add') return {id:c.requestId,version:1}
+    if (materials.includes(c.kind)) return {id:c.id}
+    if (c.kind === 'chat_cancel') return {requestId:c.requestId,runId:old.runId,source:'cancelled'}
+    if (old.runId && c.kind.startsWith('task_')) return engine.inspect(ctx,old.runId)
+    if (old.runId && c.kind === 'chat') {
+      return transaction(db).execute(async tx=>{
+        await userId(tx,ctx.session,true)
+        const local = {...ctx,db:tx}, matter = await read(local)
+        if (matter.topic !== ctx.scope.topicRevision) throw new DataError('conflict')
+        const {answers} = await history(local,matter,features(env))
+        return answers.find(a=>a.runId === old.runId) ?? {requestId:c.requestId,runId:old.runId,source:'stale'}
+      })
     }
+    return {requestId:c.requestId,version:old.version,replayed:true}
+  }
+  async function dispatch(ctx:CommandContext,controller:AbortController) {
+    const old=await prior(ctx)
+    if (old!==undefined) return old
+    const {command:c}=ctx
     validate(c,features(env))
     const release = await (safety?.beforeCommand ?? basic.beforeCommand)(ctx)
     try {
       validate(c,features(env))
-      if (extension) return options.command ? await options.command(ctx) : fail(404,'not_found')
+      if (c.kind.startsWith('decision_')) return options.command ? await options.command(ctx) : fail(404,'not_found')
       if (cancels.includes(c.kind)) return await cancel(ctx)
       if (c.kind === 'chat' || tasks.includes(c.kind)) return await launch(ctx,controller)
       return await manual(ctx)
@@ -278,6 +277,9 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
     const pending = inflight.get(key)
     if (pending) {
       if (pending.hash !== hash) fail(409,'conflict')
+      // 临时网站内容只随第一次响应交付。同号并发重试也只能回读持久回执。
+      if (command.kind==='decision_run' || command.kind==='chat' && command.searchApproval!==undefined)
+        return pending.promise.then(async()=>await prior(input) ?? fail(409,'conflict'))
       return pending.promise
     }
     const promise = dispatch(input,controller).finally(()=>{inflight.delete(key)})

@@ -1,17 +1,18 @@
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import {
-  costMicroCny, delegateReadOnly, modelCircuit, sameScope, taskGuard,
-  type Expert, type RunProfile, type RunRecord, type Scope, type TaskVersionPin,
+  costMicroCny, delegateReadOnly, limitsFor, modelCircuit, sameScope, taskGuard,
+  type Expert, type RunProfile, type RunRecord, type Scope, type TaskVersionPin, type WriteGuard,
 } from '@prism/agent-core'
 import { digest } from '@prism/agent-core/run-store'
 import type { DecisionCommand, DecisionReceipt, Job, Plan, Research, Source } from '@prism/contracts/decision'
 import { mysqlRunStore, withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
 import {
-  canExplain, changes, experiment, expertProtocol, gate, profile, requireState, research, review, version,
+  canExplain, changes, experiment, expertProtocol, gate, profile, requireState, research, review, typedBoard, version,
   type Output, type Role,
 } from '@prism/decision'
 import { offlineModel } from './model.ts'
+import { queuedSlot } from './queue.ts'
 import { materialsCurrent, temporarySources, withResearch } from './research.ts'
 import type { TaskContext, Options } from './types.ts'
 
@@ -28,7 +29,8 @@ const lease=20_000
 const target = ({scope,runId,version}:RunRecord)=>({scope,runId,expectedVersion:version})
 const pinOf = (run:RunRecord):TaskVersionPin|undefined=>{
   const raw = run.notes.find(n=>n.callId==='task-pin')
-  if (raw) return JSON.parse(raw.text)
+  if (!raw) return
+  try { return JSON.parse(raw.text) } catch { return }
 }
 export function ownsTask(run:RunRecord) {
   const pin=pinOf(run)
@@ -102,7 +104,7 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
     const run=await repo.runs.get(scope,c.runId)
     const roles=rolesFor(job.purpose,run.plan.length===3)
     requireFeature(env,roles.includes('research'))
-    if (!job.pause || job.purpose!=='profile' || s.board?.runId!==c.runId || !status.ready ||
+    if (!job.pause || job.purpose!=='profile' || s.board?.runId!==c.runId || !typedBoard(s.board) || !status.ready ||
       run.status!=='paused' || run.step!==roles.length || run.version!==c.runVersion ||
       run.pause?.runVersion!==run.version || run.pause.protocolHash!==pinOf(run)?.protocolHash ||
       !compatible(run,job,roles) || !await materialsCurrent(repo,scope,c.runId)) throw new Error('conflict')
@@ -156,12 +158,18 @@ function apply(s:DecisionRecord,run:RunRecord,value:Output) {
       break
     case 'profile':
     case 'review':
-      s.board=value.board
-      if (value.kind==='profile') {
+      if (value.kind==='review') {
+        // 已阅只更新显示状态。反方在途时发生的已阅标记按同一剖面与节点合回。
+        const prior=requireState(s.board)
+        requireState(prior.id===value.board.id)
+        const seen=new Set(prior.layers.flatMap(l=>l.nodes).filter(n=>n.seen).map(n=>n.id))
+        for (const n of value.board.layers.flatMap(l=>l.nodes)) if (seen.has(n.id)) n.seen=true
+        job.missing.push(...value.board.missing)
+      } else {
         if (s.research?.some(x=>x.runId===run.runId && (x.status==='original' || x.status==='expired'))) s.boardGrant=run.grantVersion
         else delete s.boardGrant
       }
-      if (value.kind==='review') job.missing.push(...value.board.missing)
+      s.board=value.board
       break
     case 'experiment': {
       const scenario=requireState(s.scenarios.find(f=>f.id===job.targetId && !f.readOnly))
@@ -197,24 +205,36 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
     const {scope,db,session}=ctx, {approval,roles}=work, {requestId}=out
     const controller=new AbortController(), signal=AbortSignal.any([ctx.signal,controller.signal])
     let run=work.run, sources:Source[]|undefined, blocked:unknown
-    const reserve:TaskContext['reserve']=async input=>{
-      try { return await ctx.reserve(input) }
-      catch (error) {
-        const status=(error as {statusCode?:number})?.statusCode
-        if (status===429 || status===503) blocked=error
-        throw error
-      }
-    }
     const expiry=new Map<string,number>()
     const {runId}=run
     const runs=mysqlRunStore(db,session)
+    let dispatched=run.budget.calls>0
+    function denied(error:unknown):never {
+      const status=(error as {statusCode?:number})?.statusCode
+      if (status===429 || status===503) blocked=error
+      throw error
+    }
+    const reserve:TaskContext['reserve']=async input=>{
+      const guard=taskGuard(run)
+      try {
+        return await queuedSlot(input,ctx.reserve,{
+          clock,lease,until:requireState(run.lease).untilMs,remaining:limitsFor(run.budget.profile).deadlineMs-run.activeMs,
+          renew(ttl){check();return runs.renew(guard,ttl)},
+        })
+      } catch (error) {denied(error)}
+    }
     function check() {
       signal.throwIfAborted()
       requireFeature(env,roles.includes('research'))
     }
-    async function current() {
+    async function current(beforeDispatch?:WriteGuard) {
       check()
-      await withDecision(db,session,scope,options,r=>accepted(r,run,approval))
+      await withDecision(db,session,scope,options,async repo=>{
+        await accepted(repo,run,approval)
+        // 在核对材料后再凭预留回执续租。数据库复核当前代次、持有者和活动总时限，
+        // 已过期不能续租，任务总时限与材料授权期限也不会延长。
+        if (beforeDispatch) await repo.runs.renew(beforeDispatch,lease)
+      })
       check()
     }
     async function delegate(expert:Expert<Output>,verify?:()=>void) {
@@ -225,8 +245,14 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       try {
         const result=await delegateReadOnly({
           run,expert,model:offlineModel(role,options),signal,billing,modelId,pauseBeforeNext:role==='profile' && work.pause,
-          ports:{runs,pricing:{quote:()=>price},clock,circuit,trace:{emit(){}}},
-          async current(){await current();verify?.()},
+          ports:{runs,pricing:{quote:()=>price},clock,circuit,trace:{emit(){}},onDispatch(){
+            try {
+              const confirm=release.dispatch?.()
+              dispatched=true
+              return confirm
+            } catch (error) {denied(error)}
+          }},
+          async current(beforeDispatch){await current(beforeDispatch);verify?.()},
           commit:(proof,value)=>withDecision(db,session,scope,options,async repo=>{
             const s=await accepted(repo,run,approval)
             check()
@@ -235,7 +261,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
             if (done.advanced && done.run) {
               apply(s,run,value)
               await repo.save(s)
-              if (done.run.status!=='running') await repo.resolve({...out,status:jobView(done.run,requireState(s.job)).status})
+              if (done.run.status!=='running') await repo.resolve(requestId,jobView(done.run,requireState(s.job)).status)
             }
             return done
           }),
@@ -276,26 +302,33 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
     finally { if (active.get(runId)?.controller===controller) active.delete(runId) }
     const {receipt,empty}=await withDecision(db,session,scope,options,async repo=>{
       const current=await repo.runs.get(scope,runId)
-      if (current.status==='running' && current.version!==run.version) {
-        return {receipt:{...out,status:'stale' as const},empty:false}
-      }
+      const stale={receipt:{...out,status:'stale' as const},empty:false}
+      if (current.version!==run.version && (current.status==='done' || current.status==='paused')) return stale
+      if (current.status==='running' && (current.version!==run.version ||
+        current.lease?.owner!==run.lease?.owner || current.lease?.generation!==run.lease?.generation)) return stale
       const s=repo.state
       const attached=s?.job?.runId===runId && current.matterVersion===repo.version && current.grantVersion===repo.grantVersion
       let final=current
       if (current.status==='running' && current.version===run.version) {
         if (!attached || signal.aborted) final=await repo.runs.cancel(target(current))
         else {
-          final=await repo.runs.finish(taskGuard(run),'failed',{callId:'partial',text:describe(failure)})
+          try { final=await repo.runs.finish(taskGuard(run),'failed',{callId:'partial',text:describe(failure)}) }
+          catch (error) {
+            // 失去租约后只交费用，运行状态留给新持有者或回收程序。
+            if ((error as {code?:string}).code==='permission') return stale
+            throw error
+          }
           s.job!.missing.push(...current.plan.slice(current.step-1).map(label=>label+'未完成'),describe(failure))
           await repo.save(s)
         }
       }
       const status=final.status==='cancelled'?'cancelled':attached?jobView(final,s.job!).status:'stale'
       const receipt:DecisionReceipt={...out,status}
-      await repo.resolve(receipt)
-      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true' &&
+      if (current.status==='running') await repo.resolve(requestId,status)
+      const first=attached && s.job!.requestId===requestId && current.version===run.version && final.status!=='cancelled'
+      if (first && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true' &&
           await materialsCurrent(repo,scope,approval ?? runId)) Object.assign(receipt,temporarySources(sources,expiry))
-      return {receipt,empty:!final.budget.calls && !final.budget.actions}
+      return {receipt,empty:!dispatched && !final.budget.actions}
     })
     if (receipt.status!=='stale') ctx.publish({type:'decision_result',runId,requestId,status:receipt.status})
     if (empty && blocked) throw blocked
@@ -326,11 +359,13 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
         run.matterVersion===repo.version && run.grantVersion===repo.grantVersion &&
         !run.budget.frozen && !pending.length && !run.latest && !run.budget.money.pending && !run.budget.money.reserved &&
         (role==='profile' && roles.length===2 && gate(scope,s.config,repo.latest).ready ||
-         role==='review' && s.board?.runId===runId && gate(scope,s.config,repo.latest).ready && await materialsCurrent(repo,scope,runId) ||
+         role==='review' && s.board?.runId===runId && typedBoard(s.board) && gate(scope,s.config,repo.latest).ready &&
+          await materialsCurrent(repo,scope,runId) ||
          role==='experiment' && s.scenarios.some(x=>x.id===job.targetId && canExplain(x)) ||
          role==='changes' && s.comparison?.runId===runId && s.comparison.authorized && s.comparison.id===job.targetId)
       if (!permitted || run.origin.kind!=='user') {
         await runs.expire(due,'blocked_version')
+        if (job?.runId===runId) await repo.resolve(job.requestId,'partial')
         for (const {state,step,attempt} of pending) if (state==='started') {
           await runs.finishAttempt({kind:'charge_only',reason:'reconcile',receipt:null,runId,step,attempt})
         }
