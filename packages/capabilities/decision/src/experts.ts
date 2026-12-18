@@ -92,8 +92,10 @@ export function profile(config:Config,runId:string,claim:string,sources:Source[]
       blind.push(challenge)
       variables.push(node('v'+i,c.label,[challenge.id,source.id],conditionId))
     }
-    for (const [i,s] of links.entries()) proof.push(node('s'+i,'材料核对 · '+
-      ({supports:'支持',opposes:'反对',uncertain:'待核实'})[s.relation ?? 'uncertain'],[s.id]))
+    for (const [i,s] of links.entries()) {
+      const state=({supports:'支持',opposes:'反对',uncertain:'待核实'})[s.relation ?? 'uncertain']
+      proof.push(node('s'+i,s.provider==='personal'?'材料核对 · '+state:'临时网页原文仅限当次核查，已过期',[s.id]))
+    }
     return {kind:'profile',board:{id:digest([runId,'profile']),runId,missing:['等待独立反方审查'],layers:[
       {kind:'claim',nodes:[node('claim',claim,[basis.messageId])]},
       {kind:'assumption',nodes:[premise]},{kind:'evidence',nodes:proof},{kind:'blind',nodes:blind},

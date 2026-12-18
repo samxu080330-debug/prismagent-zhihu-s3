@@ -12,6 +12,7 @@ import { transactionRuns } from './run/store.ts'
 export interface DecisionRecord extends Pick<Decision,'config'|'values'|'corrections'|'draft'|'board'|'research'|'scenarios'|'comparison'> {
   nextNumber:number
   researchGrant?:number
+  boardGrant?:number
   job?:Pick<Job,'runId'|'purpose'|'missing'> & {requestId:string,targetId?:string}
 }
 export interface DecisionChecks {
