@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import { createModel, type ModelRequest } from '@prism/model'
 import { decisionOptions } from '../src/decision/index.ts'
-import { deliveryProbes, fixture, scenarios } from '../testing/decisions.ts'
+import { barrier, first, fixture as chatFixture, scripted } from '../testing/wiring.ts'
+import { deliveryProbes, fixture, provider, quick, scenarios } from '../testing/decisions.ts'
 
 function answer(req:ModelRequest,text:string) {
   const end=req.tools.find(t=>t.function.name==='ask_user') ?? req.tools.find(t=>t.function.name==='answer')!
@@ -73,4 +74,69 @@ test('H 默认关，通过 J3 交付挂点仅按本段引证核对；伪引不�
     assert.equal(snapshot.answers.some((r:{reply:unknown})=>JSON.stringify(r.reply).includes(p.claim)),p.allowed)
     if (!p.allowed) assert.ok(!visible.includes('answer_delta'))
   }
+})
+
+// 卡在首次服务端派发中，等第二次 POST 鉴权且已调用 submit 再放行，不靠固定等待猜并发。
+function simultaneous() {
+  const entered=barrier(),joined=barrier(),release=barrier()
+  let waiting=false
+  return {
+    safety:{async check(){if (waiting) setImmediate(joined.open)}},
+    async hold(){waiting=true;entered.open();await release.wait},
+    async pair<T>(send:()=>Promise<T>) {
+      const original=send()
+      await Promise.race([entered.wait,original.then(()=>assert.fail('没有抵达首次派发'))])
+      const second=send()
+      try { await Promise.race([joined.wait,second]) }
+      finally { waiting=false;release.open() }
+      return Promise.all([original,second])
+    },
+  }
+}
+
+test('同进程同键并发调研仅首次交付外站片段，另一响应与后续重放都不续期',async t=>{
+  const once=simultaneous(), x=scenarios[0]
+  let visits=0
+  const f=await fixture(t,{providers:{alpha:provider('alpha',x.web[0],()=>{visits++;return 'ok'})},
+    async beforeExpert(name){if (name==='research') await once.hold()}},{sweepMs:0,safety:once.safety})
+  const m=f.matter()
+  await m.init(x)
+  const query={...quick,purpose:'research',requestId:randomUUID(),
+    research:{query:x.query,sites:['alpha.example'],materials:[],approved:true}}
+  const [initial,retry]=await once.pair(()=>m.send(query))
+  assert.ok(initial.sources?.[0].quote && initial.sourceTtlMs)
+  assert.equal(initial.runId,retry.runId)
+  assert.equal(retry.sources,undefined)
+  assert.equal(retry.sourceTtlMs,undefined)
+  assert.deepEqual(await m.send(query),retry)
+  assert.equal(visits,2)
+})
+
+test('同进程同键并发对话只向首个已批准查询交付临时原文，普通对话仍共享原答',async t=>{
+  const regular=simultaneous(), approved=simultaneous()
+  const query='交通馆', original=query+'进馆前应在入口登记。'
+  const request={purpose:'search',reason:'可否核对指定网页？',search:{queries:[query],platforms:['web']}}
+  let offer=true,visits=0
+  const f=await chatFixture(t,{
+    sweepMs:0,
+    safety:{async check(){await (offer?regular:approved).safety.check()}},
+    modelFor:({lane})=>lane==='body' && offer ? scripted(()=>({name:'request_permission',args:{request}})):undefined,
+    async beforeModel({lane}){if (offer && lane==='body') await regular.hold()},
+    async originals({permission}){
+      visits++
+      assert.deepEqual(permission,request)
+      await approved.hold()
+      return [{kind:'web',id:'temporary',version:1,text:original}]
+    },
+  })
+  const [ask,copy]=await regular.pair(()=>f.send(first))
+  assert.equal(ask.reply.name,'request_permission')
+  assert.deepEqual(copy,ask)
+  offer=false
+  const cmd={...first,text:query,requestId:randomUUID(),expectedVersion:1,searchApproval:ask.runId}
+  const [initial,retry]=await approved.pair(()=>f.send(cmd))
+  assert.equal(initial.citations[0].quote,original)
+  assert.deepEqual(retry,{runId:initial.runId,requestId:cmd.requestId,source:'stale'})
+  assert.deepEqual(await f.send(cmd),retry)
+  assert.equal(visits,1)
 })
