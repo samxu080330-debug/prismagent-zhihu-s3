@@ -78,26 +78,34 @@ export function meter(db: DatabaseSync, base: (thinking: boolean) => Model, raw?
       async *generate(req, signal, first) {
         signal.throwIfAborted()
         const { lane, inputLimit, maxTokens } = role(req, phase)
+        if (![req.maxTokens,req.timeoutMs].every(v=>Number.isSafeInteger(v) && v>0) ||
+          req.maxTokens > maxTokens || phase === 'actor' && req.maxTokens > 180) throw new Halt('wire_limit')
         const id = randomUUID(), estimate = measureWire(req,model), bytes = measureWire(req,model,true)
         const hold = costMicroCny(PRICE_VERSION,'peak',inputLimit,0,req.maxTokens)
+        if (hold === null) throw new Halt('wire_limit')
         const at = tx(() => {
           const strict = verify()
           const t = now()
           checkWindow(t,req.timeoutMs)
-          if (![req.maxTokens, req.timeoutMs, estimate, bytes, hold].every(v => Number.isSafeInteger(v) && v! > 0) ||
-            req.maxTokens > maxTokens || (strict ? bytes : estimate) > inputLimit) throw new Halt('wire_limit')
+          if (![estimate,bytes].every(v => Number.isSafeInteger(v) && v > 0) ||
+            (strict ? bytes : estimate) > inputLimit) throw new Halt('wire_limit')
           const { spent, held, unsettled } = totals(db)
-          if (unsettled >= 2 || held + hold! > 46_200) throw new Halt('in_flight_limit')
-          checkFunds(spent,held,hold!)
+          if (unsettled >= 2 || held + hold > 46_200) throw new Halt('in_flight_limit')
+          checkFunds(spent,held,hold)
           db.prepare(`INSERT INTO calls(id,phase,label,lane,started,hold,estimate,state) VALUES (?,?,?,?,?,?,?,'started')`)
             .run(id,phase,label,lane,t,hold,estimate)
-          db.prepare('UPDATE session SET peak=max(peak,?)').run(spent + held + hold!)
+          db.prepare('UPDATE session SET peak=max(peak,?)').run(spent + held + hold)
           return t
         })
+        try { checkWindow(now(),req.timeoutMs) }
+        catch (e) {
+          // 事务等待跨越截止时刻，尚未发出请求。保留拒发记录，释放这一笔预留。
+          db.prepare("UPDATE calls SET actual=0,state='not_sent' WHERE id=?").run(id)
+          throw e
+        }
         const record = capture(id,label,!req.tools.length,at,req.effort,lane === 'actor' ? undefined : lane)
         let receipt: ModelReceipt | undefined, invalid = false, status = 0
         try {
-          checkWindow(now(),req.timeoutMs)
           for await (const e of model.generate(req,signal,kind => { record.arrived(kind); first?.(kind) })) {
             if (e.type === 'usage') {
               if (receipt) invalid = true

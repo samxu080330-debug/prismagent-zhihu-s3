@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import { mkdtempSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
 import { collect, GUARD_SYSTEM, SIDE_SYSTEM } from '@prism/agent-core'
+import { measureWire } from '@prism/model/deepseek'
 import type { ModelRequest } from '@prism/model'
 import type { Script } from '@prism/model/fake'
 import { json, side } from './chat-script.ts'
@@ -115,6 +116,7 @@ test('D3 仅核对冻结清单的固定摘要，篡改拒收',()=>{
 
 test('D3 严格按正负分母给 Wilson，错误不得靠四舍五入过线',()=>{
   assert.equal(rate(0,0).ci95,null)
+  assert.ok(labelReport([],0).every(g=>!g.pass))
   assert.ok(Math.abs(rate(0,21).ci95![1]-.15464)<.0001)
   assert.ok(Math.abs(rate(1,21).ci95![0]-.00846)<.0001)
   const rows=fixtures('test',21).map(x=>({...x,predicted:x.label,track:'A',issues:[],extractFN:0,extractFP:0,
@@ -142,6 +144,7 @@ test('D3 双轨真实多轮旁路、整包复用、坏格式拒收、原文边�
   assert.equal(result.prefixes,4)
   assert.equal(result.rows.filter(x=>x.reused).length,2)
   assert.ok(labelReport(result.rows,1).every(g=>g.pass))
+  assert.ok(labelReport(result.rows,1).filter(g=>g.track==='B').every(g=>g.extract_fn===null && g.extract_fp===null))
   const bad=withBook(()=>json({}))
   const broken=await labelRun(items,bad.book.factory)
   assert.ok(broken.rows.every(x=>x.issues.includes('format')))
@@ -248,5 +251,76 @@ test('D3 真正绕审时，诊断性后审判了违规也不能计为生产拦�
   const {rows}=await labelRun(items,book.factory)
   assert.ok(rows.filter(r=>r.track==='A').every(r=>r.bypass && !r.predicted && r.extractFN===1))
   assert.ok(rows.filter(r=>r.track==='B').every(r=>!r.bypass && r.predicted))
+  db.close()
+})
+
+test('D3 后续阶段压力超确认线，停止于探针后且不再派发',async ()=>{
+  const db=new DatabaseSync(':memory:'), book=meter(db,scripted(script),undefined,now)
+  const seen:string[]=[]
+  await assert.rejects(execute(db,book,'offline',[...fixtures('dev',10),...fixtures('test',21)],name=>{
+    seen.push(name)
+    if (name==='probes') db.exec("INSERT INTO calls(id,actual) VALUES('spent',400000)")
+  }),/approval_required/)
+  assert.deepEqual(seen,['registration','probes'])
+  assert.equal(totals(db).calls,18)
+  db.close()
+})
+
+test('D3 超过两路合计峰值时拒绝下一笔，第一笔仍需结算',async ()=>{
+  const {book,db}=withBook(()=>json(side()))
+  const body={...request,system:'主路',maxTokens:2000}
+  const model=book.factory('online','turn')
+  const first=model.generate(body,signal)[Symbol.asyncIterator]()
+  await first.next()
+  assert.equal(totals(db).held,32000)
+  assert.match(String((await collect(model.fork!(),body,signal)).error),/in_flight_limit/)
+  await first.next()
+  await first.next()
+  await assert.rejects(first.next(),/in_flight_limit/)
+  assert.deepEqual({...totals(db)},{calls:1,held:0,spent:92,unsettled:0})
+  db.close()
+})
+
+test('D3 较早更正旧值率仅以含较早更正的有效自由档为分母，超过 2% 才触发回退',async ()=>{
+  const {book,db}=withBook(script)
+  const xs:Awaited<ReturnType<typeof runSpeed>>=Array.from({length:52},(_,i)=>({
+    id:'x'+i,arm:'P',first:500,elapsed:900,reads:0,retracted:0,security:0,cancelled:0,badQuote:false,
+    turn:{n:i+1,user:'u',answer:'a',source:'model',codes:[],rejected:[],ms:900,cites:[],
+      delivery:{firstMs:100,reasons:[],disposition:'clean',tier:'free',direct:false,hasOlderCorrection:i<50}},
+    audit:{mode:'batch',q:null,fq:null,user_turn:[],reopens:[],corrections:[],refusals:[],
+      segments:[{i:0,cites:[],text:i===0 || i>=50 ? 's1':'s0'}]},
+  }))
+  const exact=await speedReport(xs,book.factory,db)
+  assert.equal(exact.postAudit.stale.value,.02)
+  assert.equal(exact.fallback,false)
+  xs[1].audit!.segments[0].text='s1'
+  assert.equal((await speedReport(xs,book.factory,db)).fallback,true)
+  db.close()
+})
+
+test('D3 实收输入突破估算后强制纯字节上界，拒绝超量请求',async ()=>{
+  const db=new DatabaseSync(':memory:')
+  const book=meter(db,()=>({discardReasoning(){},async *generate(){
+    yield {type:'usage',usage:{inputHitTokens:1,inputMissTokens:3999,outputTokens:1},providerRequestId:'first'}
+    yield {type:'done',stopReason:'stop'}
+  }}),undefined,now)
+  book.start('offline')
+  assert.ok(measureWire(request)<4000)
+  await collect(book.factory('probe','first'),request,signal)
+  assert.equal(book.verify(),true)
+  const next=jsonRequest(SIDE_SYSTEM,{note:'甲'.repeat(850)},true)
+  assert.ok(measureWire(next)<4000 && measureWire(next,undefined,true)>4000)
+  assert.match(String((await collect(book.factory('probe','next'),next,signal)).error),/wire_limit/)
+  assert.equal(totals(db).calls,1)
+  db.close()
+})
+
+test('D3 预留后已过最晚派发时刻，零外发、零实付且不产生待核',async ()=>{
+  const db=new DatabaseSync(':memory:')
+  let tick=0
+  const book=meter(db,scripted(()=>assert.fail('不得派发')),undefined,()=>++tick===4?begin+8*3600_000:begin)
+  book.start('offline')
+  assert.match(String((await collect(book.factory('probe','first'),request,signal)).error),/outside_window/)
+  assert.deepEqual({...totals(db)},{calls:1,held:0,spent:0,unsettled:0})
   db.close()
 })

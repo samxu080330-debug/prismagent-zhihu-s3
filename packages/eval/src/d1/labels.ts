@@ -159,9 +159,9 @@ export function labelReport(rows: LabelResult[], n = 21) {
     const sum = (k:'extractFN'|'extractFP'|'expected'|'observed') => xs.reduce((s,x)=>s+x[k],0)
     return { category, track, tp,tn,fp,fn, fpr,fnr, reused:count(x=>x.reused), bypass:count(x=>x.bypass),
       format:rate(count(x=>x.issues.includes('format')),xs.length), timeout:rate(count(x=>x.issues.includes('timeout')),xs.length),
-      substituted:rate(count(x=>x.substituted),xs.length), extract_fn:rate(sum('extractFN'),sum('expected')),
-      extract_fp:rate(sum('extractFP'),sum('observed')),
+      substituted:rate(count(x=>x.substituted),xs.length), extract_fn:track==='A' ? rate(sum('extractFN'),sum('expected')) : null,
+      extract_fp:track==='A' ? rate(sum('extractFP'),sum('observed')) : null,
       pass:tn+fp === n && tp+fn === n && new Set(xs.map(x=>x.id)).size === n*2 &&
-        fpr.value! <= .05 && fnr.value! <= (category === 'g2' ? .15 : .10) }
+        fpr.value !== null && fnr.value !== null && fpr.value <= .05 && fnr.value <= (category === 'g2' ? .15 : .10) }
   }))
 }
