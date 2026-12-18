@@ -76,7 +76,8 @@ export const staleStep = (code: string) =>
 
 // 单次模型尝试的统一骨架（task、chat 主路与旁路/审核/改写共用）：报价、熔断、预留、收流、绑票、归类。
 export async function dispatchAttempt(opts: {
-  run: RunRecord, step: number, attempt: 1 | 2, logicalKey?: string, ports: LoopPorts, input: LoopInput, model: Model,
+  run: RunRecord, step: number, attempt: 1 | 2, logicalKey?: string,
+  ports: Pick<LoopPorts,'runs'|'clock'|'trace'|'pricing'|'circuit'>, input: Pick<LoopInput,'billing'|'modelId'>, model: Model,
   req: ModelRequest, inputLimit: number, inputTokens?: number, minimum?: number, signal: AbortSignal,
   beforeDispatch?: (guard: WriteGuard) => Promise<void>,
   onText?: (text: string) => Promise<void>, first?: FirstContent,
