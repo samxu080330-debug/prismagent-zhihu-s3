@@ -167,3 +167,36 @@ test('共享记忆来源跨题或改版后本轮重读失效，清副本通知�
   assert.equal(event.reason,'security_abort')
   assert.equal((await read()).answers.length,1)
 })
+
+test('离线正文来自本段获准窗口，撤权清单只有定位字段，可再次删除原件',async t=>{
+  let checks = 0
+  const f = await fixture(t,{async claimChecker({segment,evidences}) {
+    checks++
+    const [source] = evidences
+    const exact = Boolean(source && segment.text.startsWith('“') && segment.text.endsWith('”') &&
+      source.text.includes(segment.text.slice(1,-1)))
+    return {verdict:exact ? 'supported' : 'insufficient'}
+  }})
+  await f.send({kind:'material_add',text:'校历公布整理日。',expectedVersion:0,requestId:'schedule'})
+  const answer = await f.send({...first,text:'校历'})
+  assert.equal(answer.source,'model')
+  assert.equal(answer.citations[0].messageId,'schedule')
+  assert.equal(checks,1)
+  await f.send({kind:'material_revoke',id:'schedule',expectedVersion:1})
+  const hidden = await f.snapshot()
+  assert.deepEqual(hidden.materials,[])
+  assert.deepEqual(hidden.revokedMaterials,[{id:'schedule',version:1}])
+  assert.doesNotMatch(JSON.stringify(hidden),/整理日/)
+  await f.send({kind:'material_delete',id:'schedule',expectedVersion:1})
+  assert.deepEqual((await f.snapshot()).revokedMaterials,[])
+  const {rows:[{n}]} = await sql<{n:number}>`select count(*) n from retrieval_source d join retrieval_scope s using(scope_id)
+    where s.matter_id=${f.matterId} and d.source_id='schedule'`.execute(f.server.db)
+  assert.equal(n,0)
+})
+
+test('离线脚本不回显带联系标识的窗口，未出示引文时不伪造出处',async t=>{
+  const f = await fixture(t)
+  const answer = await f.send({...first,text:'请看计划，联系 demo@example.test'})
+  assert.equal(answer.citations.length,0)
+  assert.doesNotMatch(JSON.stringify(answer),/demo@example/)
+})

@@ -37,5 +37,12 @@ export async function chatWiring({db,session,scope,currentId,rows,memory,materia
       return [...bound,...other.filter(r => !bound.some(b => b.id === r.id))]
     }}
   }}
-  return {runs,read}
+  // 本地协议模拟器只按本次工具目录已给出的代号摘一句，实际发布仍须通过 D 的冻结窗口校验。
+  const excerpt = (ref:string) => {
+    const index = Number(ref.slice(1))-1
+    if (ref.startsWith('u')) return memories[index]?.text
+    if (ref.startsWith('s')) return materials?.rows[index]?.text
+    if (ref.startsWith('m')) return current.text
+  }
+  return {runs,read,excerpt}
 }
