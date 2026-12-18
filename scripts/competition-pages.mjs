@@ -96,6 +96,31 @@ function ledgerDialogueEdits(mobile) {
   ]
 }
 
+// 引用点回原话与「我记住了什么」（web/src/ui/recall.ts）：两份定稿用同一组接入点。
+function recallEdits(ui) {
+  const edits = [
+    ['message.reflection&&H("p",{className:"ai-text reflection"},message.reflection),',
+     'H(RecallAnswer,{React:y,H,matter,message}),'],
+    ['function PrismChatMessage({message,live,phase,reveal,openEvidence,children}) {',
+     'function PrismChatMessage({matter,message,live,phase,reveal,openEvidence,children}) {'],
+    ['return H(PrismChatMessage,{key:message.id,message:',
+     'return H(PrismChatMessage,{key:message.id,matter,message:'],
+    ['H("div",{className:"msg ai"+(live?" live":"")+(message.kind==="note"||message.via?" note":""),',
+     'H("div",{className:"msg ai"+(live?" live":"")+(message.kind==="note"||message.via?" note":"")+(message.retry?" prism-recall-fallback":""),'],
+    ['H(Mn,{key:message.id,muted:message.kind==="skip",via:!!message.via},H("span",null,message.text),',
+     'H(Mn,{key:message.id,muted:message.kind==="skip",via:!!message.via},H(RecallText,{React:y,H,message}),'],
+    ['H(CompetitionKnownNote,{matter,slot,text,update:',
+     'H(RecallValue,{React:y,H,matter,slot,text,run:command=>run(command),close:()=>setOpen(false),update:'],
+    ['H("div",null,H("strong",null,Pe[slot]),H("p",{className:"muted"},"还没聊到"))',
+     'H("div",null,H("strong",null,Pe[slot]),H(RecallMissing,{React:y,H,matter,slot,close:()=>setOpen(false)}))'],
+    ['(open?"收起":"展开")+"了解清单";', '(open?"收起":"展开")+"我记住了什么";'],
+    ['"aria-label":"了解清单",inert:!open', '"aria-label":"我记住了什么",inert:!open'],
+    ['H("h2",null,"了解清单"),', 'H("h2",null,"我记住了什么"),'],
+  ]
+  for (const [from,to] of edits) ui = replaceOnce(ui,from,to)
+  return ui
+}
+
 export function connect(ui, adapter, mobile = false) {
   ui = wireEvidenceComparison(ui)
   if (!mobile) {
@@ -722,8 +747,9 @@ export function connect(ui, adapter, mobile = false) {
   }
 
   if (!mobile) ui = updateDesktopReview(ui)
+  ui = recallEdits(ui)
 
-  return `import {blindReviewKey,blindVerificationLimit,labVerificationNotes,readBlindVerification,writeBlindVerification,recordedLeaning,savedJudgmentTitle,defaultLabConditionIds,routeConditionSuggestions,routeLabVariables,LabScenarioWorkspace,LabVariableMetadata,ModelSettings,setCompetitionReact,ExplanationDetails,LabResultExplanation,ChangeComparison,createCompetitionClient,observeWorkspace,commandRevision,labGuide,uid,onlineDataPanel,useExperimentRecords,waitForReview,waitForMatterSeq,exampleWeeks,filterQuestionOptions,boardLimitText,canGenerateBoard,hasCurrentBoard,missingCoreSlots,progress,isPending,layerOf,pendingSlotOf,evidenceRelation,evidenceLimitation,EVIDENCE_FOLD,EvidenceComparison,savedEvidenceComparison,BoardWaitLayer,lockedLayers,LOCK_HINT,presentLabConditions,RouteLedger,ConditionLedger,LedgerCompareTable,LedgerNotebookReasons,LedgerReasonEdit,TopicBasisBanner,TopicChangeChoices,duplicateScenarioNotice,ReviseAnswer,withThinking,V2LabVariables,V2LabFillValues,V2LabPlans} from "./${adapter}";\nsetCompetitionReact(()=>y);const competition=createCompetitionClient();
+  return `import {blindReviewKey,blindVerificationLimit,labVerificationNotes,readBlindVerification,writeBlindVerification,recordedLeaning,savedJudgmentTitle,defaultLabConditionIds,routeConditionSuggestions,routeLabVariables,LabScenarioWorkspace,LabVariableMetadata,ModelSettings,setCompetitionReact,ExplanationDetails,LabResultExplanation,ChangeComparison,createCompetitionClient,observeWorkspace,commandRevision,labGuide,uid,onlineDataPanel,useExperimentRecords,waitForReview,waitForMatterSeq,exampleWeeks,filterQuestionOptions,boardLimitText,canGenerateBoard,hasCurrentBoard,missingCoreSlots,progress,isPending,layerOf,pendingSlotOf,evidenceRelation,evidenceLimitation,EVIDENCE_FOLD,EvidenceComparison,savedEvidenceComparison,BoardWaitLayer,lockedLayers,LOCK_HINT,presentLabConditions,RouteLedger,ConditionLedger,LedgerCompareTable,LedgerNotebookReasons,LedgerReasonEdit,TopicBasisBanner,TopicChangeChoices,duplicateScenarioNotice,ReviseAnswer,withThinking,V2LabVariables,V2LabFillValues,V2LabPlans,RecallAnswer,RecallMissing,RecallText,RecallValue} from "./${adapter}";\nsetCompetitionReact(()=>y);const competition=createCompetitionClient();
 function filteredReviewData(matter) {
   const data=matter.geoV2?.annotations?.[reviewKey]?.review ?? {};
   if(!data.premises?.length) return data;
@@ -823,6 +849,7 @@ export async function buildCompetitionPages(root, output) {
   const thinkingCss = put(await readFile(join(root, 'web/src/ui/thinking.css')), 'css')
   const desktopReviewCss = put(await readFile(join(root, 'web/src/ui/desktopReview.css')), 'css')
   const labScenarioCss = put(await readFile(join(root, 'web/src/ui/labScenario.css')), 'css')
+  const recallCss = put(await readFile(join(root, 'web/src/ui/recall.css')), 'css')
   const template = (name, design) => {
     const source = connect(design.ui, adapter, name === 'mobile')
     const checked = spawnSync(process.execPath, ['--input-type=module','--check'],
@@ -837,7 +864,8 @@ export async function buildCompetitionPages(root, output) {
       '<link rel="stylesheet" href="./v21/'+labActionsCss+'">'+
       '<link rel="stylesheet" href="./v21/'+conditionLedgerCss+'">'+
       '<link rel="stylesheet" href="./v21/'+thinkingCss+'">'+
-      '<link rel="stylesheet" href="./v21/'+labScenarioCss+'"></template>'+
+      '<link rel="stylesheet" href="./v21/'+labScenarioCss+'">'+
+      '<link rel="stylesheet" href="./v21/'+recallCss+'"></template>'+
       '<template id="'+name+'-body">'+body+'</template>'
   }
   const home = `<!doctype html><html lang="zh-CN"><head><meta charset="UTF-8">
