@@ -109,3 +109,4 @@ export function Access({ startSession, revision, children }: AccessProps) {
       <p className="p1-expiry">事项在最后一次修改后保留 30 天，可提前导出。临时材料与任务结果保留 7 天。</p>
     </section>
   </main>
+}
