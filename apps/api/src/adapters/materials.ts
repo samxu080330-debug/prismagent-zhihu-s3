@@ -24,6 +24,12 @@ export async function listMaterials(db:Db, scope:Scope) {
   return (await sql<{id:string,version:number}>`select d.source_id id,d.source_version version ${current(scope)}
     order by d.recorded_at,d.source_id`.execute(db)).rows
 }
+// 已撤权记录只给本人清理入口，不加载正文、检索片段或旧向量。
+export async function revokedMaterials(db:Db,scope:Scope) {
+  return (await sql<{id:string,version:number}>`select h.source_id id,h.source_version version
+    from retrieval_scope s join retrieval_head h using(scope_id) where ${identity(scope)}
+      and h.revoked_at is not null and h.deleted_at is null order by h.source_id`.execute(db)).rows
+}
 export async function readMaterial(db:Db, scope:Scope, id:string, version:number):Promise<string|null> {
   const {rows:[row]} = await sql<{body:string,hash:string}>`select d.original_text body,d.content_hash hash
     ${current(scope)} and d.source_id=${id} and d.source_version=${version}`.execute(db)
@@ -36,15 +42,25 @@ export async function materialCommand(db:Db,scope:Scope,c:MaterialCommand,author
   if (c.kind === 'material_add') {
     if (typeof c.text !== 'string' || !c.text.trim() || c.text.length > 100_000) throw new DataError('invalid')
     const gate = isolation(db)
-    if (gate) checkGate(gate,scope.userId,scope.matterId,true)
-    await retrieval.create(s)
+    await retrieval.create(s,gate ? async tx=>{
+      await tx.selectFrom('principal').select('owner_id').where('owner_id','=',scope.userId).forUpdate().executeTakeFirstOrThrow()
+      checkGate(gate,scope.userId,scope.matterId,true)
+    } : undefined)
     const recordedAt = Date.now()
     const validTo = gate ? recordedAt + 7 * 86_400_000 : null
     await retrieval.put(s,{kind:'material',id:c.requestId,version:1,text:c.text,validFrom:0,validTo,recordedAt},authorize)
     return {id:c.requestId,version:1}
   }
   if (c.kind !== 'material_delete' && c.kind !== 'material_revoke') throw new DataError('invalid')
-  await retrieval.invalidate(s,c.id,c.kind === 'material_delete' ? 'delete' : 'revoke',{authorize,nextGrant:s.grant+1})
+  const gate = isolation(db)
+  await retrieval.invalidate(s,c.id,c.kind === 'material_delete' ? 'delete' : 'revoke',{
+    authorize,nextGrant:s.grant+1,
+    async beforeCommit(tx) {
+      if (!gate) return
+      checkGate(gate,scope.userId,scope.matterId,true)
+      if (c.kind==='material_delete') await gate.remember?.(tx,scope.userId,scope.matterId,scope.topicRevision,'source',c.id)
+    },
+  })
   return {id:c.id}
 }
 

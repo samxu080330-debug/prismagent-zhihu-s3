@@ -88,7 +88,7 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:
       if (stopped) fail(503,'unavailable')
       const site = req.headers['sec-fetch-site'], origin = req.headers.origin
       if (site && site !== 'same-origin' && site !== 'none' || origin && origin !== (options.origin ?? 'http://'+req.headers.host)) fail(403,'permission')
-      const verified = await boundary?.open(req,res)
+      const verified = await boundary?.open(req,res,service.snapshot)
       if (verified === 'handled') return
       if (!boundary && req.method === 'POST' && req.url === '/api/p1/session') {
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) fail(400,'invalid')

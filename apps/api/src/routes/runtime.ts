@@ -45,7 +45,9 @@ async function taskReader(ctx:Context,dialogue:ContextRow[],flags:Features) {
       text:Array.from(original).slice(0,250).join('')})
   }
   const base = memoryRead(data)
-  return {local:!!local.length,read:{scoped(s) {
+  return {local:!!local.length,dependencies:() => local.map(item=>({
+    kind:'source' as const,id:'source:'+digest(item),version:item.version,originId:item.id,start:0,end:0,quote:'',
+  })),read:{scoped(s) {
     const reader = base.scoped(s)
     return {...reader,async snapshot(filter) {
       for (const x of local) if (!await readMaterial(db,s,x.id,x.version)) throw new Error('stale_reference')
@@ -115,7 +117,7 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
     async function go(materials?:Materials) {
       const task = profile.mode === 'task' ? await taskReader(ctx,dialogue,flags) : undefined
       const memory = flags.memory && !settings.ignoreMemory && !task
-      const data = task ? {runs:mysqlRunStore(db,session),read:task.read} : await chatWiring({
+      const data = task ? {runs:mysqlRunStore(db,session,{dependencies:task.dependencies}),read:task.read} : await chatWiring({
         db,session,scope,rows:dialogue,currentId:current!.id,memory,materials,selected:settings.selected,
         turn:settings.selected ? matter.messages.at(-2)?.id : current!.id,
       })
@@ -127,7 +129,8 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
         return !!(task && !now.taskMode || memory && !now.memory || (materials?.count || task?.local) && !now.retrieval)
       }
       const make = (lane:'body'|'guard'|'side'|'rewrite'|'task') =>
-        localModel({scope,profile,runId,lane,signal},options,current!.text,run.step,flags.retrieval,disabled)
+        localModel({scope,profile,runId,lane,signal},options,current!.text,run.step,flags.retrieval,disabled,
+          'excerpt' in data ? data.excerpt : undefined)
       const model = make(task ? 'task' : 'body')
       const ports:TaskPorts = {
         ...base,model,modelFor:lane => lane === 'body' ? model : make(lane),read:data.read,
