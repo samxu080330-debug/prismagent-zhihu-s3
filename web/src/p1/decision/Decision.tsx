@@ -95,6 +95,9 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
     try {
       const value = await command<DecisionReceipt>(kind, fields, { requestId })
       display?.(value)
+      if (kind === 'decision_init' || kind === 'decision_configure') {
+        jump.current = { lab: 'conditions', profile: 'readiness', history: 'judgment' }[panel]
+      }
       if (kind === 'decision_draft') { jump.current = 'judgment'; choose('history') }
       if (input.kind === 'decision_history_use') { jump.current = 'condition-' + input.referenceId; choose('lab') }
       if (input.kind === 'decision_node' && input.action === 'select') {
@@ -170,7 +173,7 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
         history={() => { jump.current = 'references'; choose('history') }} />}
       {panel === 'profile' && <Profile state={state} controls={controls} setup={setup} chat={() => openChat()}
         materials={snapshot.features.retrieval ? openMaterial : undefined} messages={snapshot.messages}
-        sources={evidence.sources} />}
+        sources={evidence.sources} waitingForReview={running} />}
     </>}
     {panel === 'history' && (state && configured ? <Timeline state={state} controls={controls} write={write} /> :
       <div className="p2-card"><p>先设置当前事项，便可查看判断和引用历史条件。</p>

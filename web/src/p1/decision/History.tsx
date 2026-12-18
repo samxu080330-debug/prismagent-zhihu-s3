@@ -44,6 +44,7 @@ function References({ state, controls }: { state: Decision; controls: Controls }
   const source = history.find(row => row.versionId === versionId)
   const selected = source?.conditions.find(item => item.id === conditionId)
   const full = (state.config?.conditions.length ?? 0) >= 8
+  const timed = state.config?.weekLimit !== undefined
   const granted = references.some(row => row.versionId === versionId && row.conditionId === conditionId)
   return <section className="p2-card" aria-label="跨事项引用">
     <h3 tabIndex={-1} data-p2-jump="references"><G name="link" />引用历史条件</h3>
@@ -65,6 +66,7 @@ function References({ state, controls }: { state: Decision; controls: Controls }
       </div>
       {source && selected && !granted && <div className="p2-note">
         <p>允许当前事项在试算中读取「{selected.label}」的定义和当时取值。授权后仍需手动带入，不会记为长期偏好。</p>
+        {timed && <p>本事项按周试算。授权后会核对历史条件是否也有周数。</p>}
         {(full || duplicate(state, selected.label)) && <p>条件已满或已存在同名条件，请先编辑当前配置。</p>}
         <button disabled={controls.blocked || full || duplicate(state, selected.label) || state.gate.stale} onClick={() => controls.send({
           kind: 'decision_history_grant', sourceMatterId: source.matterId, sourceTopic: source.topic, versionId, conditionId,
@@ -74,11 +76,13 @@ function References({ state, controls }: { state: Decision; controls: Controls }
     {references.map(row => {
       const owner = history.find(item => item.versionId === row.versionId)
       const label = owner?.conditions.find(item => item.id === row.conditionId)?.label
+      const missingWeeks = !row.used && timed && row.hasWeeks === false
       return <div key={row.id} className="p2-reference" data-reference-id={row.id}>
         <strong>{label ?? '历史条件'}</strong>
         <p>{owner && sourceName(owner)} · {row.used ? '已带入' : '已授权，尚未带入'}</p>
+        {missingWeeks && <p className="p2-note">这项条件没有周数。可在实验室编辑配置，取消按周核对后再带入，或在这里撤销引用。</p>}
         <div className="p2-actions">
-          {!row.used && <button disabled={controls.blocked || full || !label || duplicate(state, label) || state.gate.stale} onClick={() =>
+          {!row.used && <button disabled={controls.blocked || full || !label || missingWeeks || duplicate(state, label) || state.gate.stale} onClick={() =>
             controls.send({ kind: 'decision_history_use', referenceId: row.id })}>带入实验室</button>}
           <button disabled={controls.readonly} onClick={() => controls.send({ kind: 'decision_history_revoke', referenceId: row.id })}>撤销引用</button>
         </div>
@@ -115,7 +119,7 @@ function Compare({ state, controls }: { state: Decision; controls: Controls }) {
   const versions = state.versions.filter(row => !row.readOnly)
   const [left, setLeft] = useState('')
   const [right, setRight] = useState('')
-  const current = !!state.draft && !state.gate.stale && state.result.length >= 2
+  const current = !!state.draft && !state.gate.stale
   if (!versions.length || (versions.length === 1 && !current)) return null
   const visible = (id: string) => id === 'current' ? current : versions.some(row => row.id === id)
   const comparison = state.comparison && visible(state.comparison.leftId) && visible(state.comparison.rightId) ?
