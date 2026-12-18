@@ -32,7 +32,7 @@ export type ContextRow = FactRow | GapRecord | RowBase & (
   | { kind: 'assumption' | 'note' }
   | { kind: 'candidate', slot: string }
   | { kind: 'experiment', routeId: string, view: string }
-  | { kind: 'source', purpose: string, allowed: boolean }
+  | { kind: 'source', purpose: string, allowed: boolean, fromSearch?:boolean }
   | { kind: 'memory', purpose: string, allowed: boolean, memoryValidity?: 'bounded'|'open'|'uncertain',
       field?: { slot: string, value:string, validFrom:number|null, conflicts:boolean } }
 )
@@ -263,8 +263,9 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
         escape(JSON.stringify([r.field.slot,r.field.value,r.field.validFrom,r.expiresAtMs ?? r.memoryValidity,
           r.field.conflicts ? '冲突待核，勿作唯一事实' : ''])) : '') + escape(r.text) + '</source>'
     const block = chat && memories.length ? '<memory_block>' + memories.map(material).join('\n') + '</memory_block>' : ''
-    const header: ModelMessage = { role: 'user', content: '<' + tag + '>' + escape(JSON.stringify(display)) + block + '</' + tag + '>' }
-    const extra = (chat ? sources : [...memories,...sources]).map(material).join('\n')
+    const directory = input.chat?.materialCount ? '<source_dir>可查本地授权材料 ' + input.chat.materialCount + ' 份</source_dir>' : ''
+    const header: ModelMessage = { role: 'user', content: '<' + tag + '>' + escape(JSON.stringify(display)) + directory + block + '</' + tag + '>' }
+    const extra = (chat ? sources.filter(r => r.kind !== 'source' || !r.fromSearch) : [...memories,...sources]).map(material).join('\n')
     const dialogue = [...recent, current!].map((r): ModelMessage => {
       if (r.kind !== 'message') throw new Error('invalid_reference')
       // 助手历史不能作为原话引用来源，不再加 [mN] 前缀，避免模型照抄内部代号到可见正文。
@@ -303,6 +304,10 @@ export async function buildContext(read: ContextRead, input: ContextInput) {
     })
     // 续传中可能携带上一步原文。即使本次因长度或排序未再次分配代号，也要独立核权。
     const dependencies = [...refs.map(x => x.row), ...(input.tailSources ?? [])]
+    // 读取结果仍在工具续传中。被裁掉的来源也须保留授权依赖，临时原文不得随终答入库。
+    for (const source of data) if (source.kind === 'source' && source.fromSearch && !dependencies.some(r => r.id === source.id)) {
+      dependencies.push(source)
+    }
     // 历史即使因长度裁掉，仍是原话核验和拒答/更正判定的依赖。
     if (chat) dependencies.push(...history.filter(r => !r.material && !refs.some(b => b.row.id === r.id)))
     if (chat) chat.state.originals.push(...[...citations.values()].flatMap(x => x.kind ? [x.quote] : []))

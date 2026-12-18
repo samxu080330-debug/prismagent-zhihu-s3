@@ -13,6 +13,9 @@ export function memoryBinding(db: Db, session: Session, s: Scope, turn: string, 
   // 修改来源原话使旧版摘录失效。包括经本人共享、原件在其他事项的情形。
   async function current(f: Visible) {
     const origin = { owner_id:s.userId,matter_id:f.scope.matterId,topic:f.scope.topic,message_id:f.sourceId }
+    const target = await db.selectFrom('matter').select('topic').where('owner_id','=',s.userId)
+      .where('matter_id','=',f.scope.matterId).executeTakeFirst()
+    if (target?.topic !== f.scope.topic) return false
     const latest = await db.selectFrom('matter_message').select('version').where(e => e.and(origin))
       .orderBy('version','desc').limit(1).executeTakeFirst()
     return latest?.version === f.sourceVersion
@@ -64,17 +67,25 @@ function row(scope: Scope, f: Visible): ContextRow {
     field:{slot:f.slot,value:f.value,validFrom:f.validFrom,conflicts:!!f.conflicts.length} }
 }
 
-export async function recallMemory(memory: Binding, scope: Scope, text:string, rank:Ranker = lexical) {
-  if (!(await memory.context()).rights.recommend) return []
+export interface Selection { memoryIds:string[], expectedConsentVersion:number }
+export async function recallMemory(memory: Binding, scope: Scope, text:string, selected?:Selection, rank:Ranker = lexical) {
+  const context = await memory.context()
+  if (!selected && !context.rights.recommend) return []
   const at = Date.now()
-  const facts = await memory.search(text,{use:'recommend',validAt:at,knownAt:at},rank,3)
+  if (selected && (!context.rights.cite || context.consentVersion !== selected.expectedConsentVersion ||
+    !Array.isArray(selected.memoryIds) || !selected.memoryIds.length || selected.memoryIds.length > 3)) throw new DataError('conflict')
+  const facts = selected ? await memory.visible({use:'cite',validAt:at,knownAt:at,selected:selected.memoryIds}) :
+    await memory.search(text,{use:'recommend',validAt:at,knownAt:at},rank,3)
   const result: ContextRow[] = []
   for (const f of facts) if (await memory.current(f)) result.push(row(scope,f))
+  if (selected && result.length !== selected.memoryIds.length) throw new DataError('conflict')
   return result
 }
-export async function validMemories(memory: Binding, sources: ResolvedSource[], nowMs:number) {
+export async function validMemories(memory: Binding, sources: ResolvedSource[], nowMs:number, selected?:Selection) {
   if (!sources.length) return true
-  const live = await memory.visible({use:'recommend',validAt:nowMs,selected:sources.map(s => s.id.slice(7))})
+  if (selected && ((await memory.context()).consentVersion !== selected.expectedConsentVersion ||
+    sources.some(s => !selected.memoryIds.includes(s.id.slice(7))))) return false
+  const live = await memory.visible({use:selected ? 'cite' : 'recommend',validAt:nowMs,selected:sources.map(s => s.id.slice(7))})
   for (const source of sources) {
     const f = live.find(item => digest(evidence(item)) === digest(source))
     if (!f || !await memory.current(f)) return false
@@ -89,7 +100,7 @@ export function invalidateMemory(db: Db, session: Session, abort:(s:Scope)=>void
       const owner = await tx.selectFrom('guest_session as s').innerJoin('principal as p','s.owner_id','p.owner_id')
         .select('p.owner_id').where('s.token_hash','=',session.tokenHash).forUpdate().executeTakeFirstOrThrow()
       if (owner.owner_id !== event.owner || event.domain !== domain || event.purpose !== purpose) throw new DataError('invalid')
-      const key = { ...owner, request_id:digest(['invalidation',event.eventId]) }
+      const key = { ...owner, request_id:'__prism_' + digest(['invalidation',event.eventId]).slice(0,56) }
       const prior = await tx.selectFrom('request_receipt').select('digest').where(e => e.and(key)).executeTakeFirst()
       if (prior) {
         if (prior.digest !== digest(event)) throw new DataError('conflict')
@@ -106,7 +117,7 @@ export function invalidateMemory(db: Db, session: Session, abort:(s:Scope)=>void
         await runs.setGrantVersion(scope,m.grantVersion,m.grantVersion+1)
         list.push(scope)
       }
-      const here = rows.find(m => m.matter_id === event.scope.matterId && m.topic === event.scope.topic)
+      const here = rows.find(m => m.matter_id === event.scope.matterId) ?? rows[0]
       if (here) await tx.insertInto('request_receipt').values({ ...key, matter_id:here.matter_id,
         topic:here.topic, version:here.version, digest:digest(event) }).execute()
       return list

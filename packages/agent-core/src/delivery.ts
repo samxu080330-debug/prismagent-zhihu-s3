@@ -136,3 +136,25 @@ export function nativeBody(name: string, args: unknown): string {
   const opts = 'options' in args && Array.isArray(args.options) ? args.options.flatMap((o: { text?: unknown }) => typeof o?.text === 'string' ? [o.text] : []) : []
   return [args.question, 'why' in args && typeof args.why === 'string' ? args.why : '', ...opts].filter(Boolean).join('\n')
 }
+
+// 只给核查器本段获准的证据片段。不得传整轮材料、模型轨迹或本人标识。
+export type ClaimChecker = (input:{
+  segment:{ text:string, cites:readonly string[] }
+  evidences:readonly {ref:string, sourceId:string, version:number, text:string, quote?:string}[]
+  signal:AbortSignal
+}) => Promise<{verdict:'supported'|'preference'|'contradicted'|'insufficient'}>
+
+export async function checkClaims(checker: ClaimChecker, segment:{text:string,cites:string[]},
+  citations:ReadonlyMap<string,import('./ports.ts').ResolvedSource>, signal:AbortSignal) {
+  const evidences = segment.cites.map(ref => {
+    const source = citations.get(ref)
+    if (!source) throw new Error('invalid_citation')
+    return {ref,sourceId:ref,version:source.version,text:source.quote}
+  })
+  const parts = segment.text.split(/(?<=[。！？；\n])|(?<=，)(?!\d)/u).map(s => s.trim()).filter(Boolean)
+  for (const text of parts) {
+    signal.throwIfAborted()
+    const result = await checker({segment:{text,cites:[...segment.cites]},evidences:structuredClone(evidences),signal})
+    if (result.verdict !== 'supported' && result.verdict !== 'preference') throw new Error('guard_failed')
+  }
+}
