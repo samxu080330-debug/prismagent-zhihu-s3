@@ -30,7 +30,7 @@ function spec(role:Role) {
   return {role,instruction:prompts[role]+' '+instructions[role],result:z.toJSONSchema(outcomes[role],{target:'draft-7'})}
 }
 export const expertProtocol = expertDigest((Object.keys(instructions) as Role[]).map(spec))
-export interface Reading {source:Source, original?:string, offset?:number}
+export interface Reading {source:Source, original?:string, offset?:number, window?:string, expiresAt?:number}
 export type Output =
   | {kind:'research',sources:Source[]}
   | {kind:'profile'|'review',board:Board}
@@ -44,15 +44,17 @@ function complete<T extends {ref:string}>(list:T[],refs:string[]) {
 }
 
 export function research(query:string, read:Reading[]):Expert<Output> {
-  const sources = read.flatMap((r,i)=>r.original ? [{ref:'s'+i,text:r.original}]:[])
+  const sources = read.flatMap((r,i)=>r.original && r.source.status==='original' ? [{ref:'s'+i,text:r.original}]:[])
   return {...spec('research'),data:[{query,sources}],verify(args){
     const items = complete(outcomes.research.parse(args).items,sources.map(s=>s.ref))
     let j = 0
-    return {kind:'research',sources:read.map(({source,original,offset=0})=>{
-      if (!original) return source
+    return {kind:'research',sources:read.map(({source,original,offset=0,window})=>{
+      if (!original || source.status!=='original') return source
       const {relation,quote} = items[j++]
       try {
         const span = locateQuote(original,quote)
+        // 片段中唯一并不保证在获准范围内唯一。
+        if (window) requireState(locateQuote(window,quote).start===offset+span.start)
         return {...source,relation,quote,start:offset+span.start,end:offset+span.end}
       } catch {
         return {...source,status:'missing',reason:'引文未能在授权原文中唯一定位'}
@@ -66,7 +68,7 @@ function profileData(config:Config) {
   const reasons = config.reasons.filter(r=>accepted.has(r.routeId)).map((r,i)=>({ref:'r'+i,text:r.text,id:r.id,route:accepted.get(r.routeId)!}))
   const conditions = config.conditions.map((c,i)=>({ref:'c'+i,label:c.label,options:c.options,
     reasons:reasons.filter(r=>c.reasonIds.includes(r.id)).map(r=>r.ref)})).filter(x=>x.reasons.length)
-  return {conditions,reasons,prompt:{assumption:config.assumption,conditions,reasons:reasons.map(({ref,text,route})=>({ref,text,route}))}}
+  return {conditions,reasons,prompt:{routes:[...accepted.values()],lean:accepted.get(config.lean ?? '') ?? null,assumption:config.assumption,conditions,reasons:reasons.map(({ref,text,route})=>({ref,text,route}))}}
 }
 export type ProfileInput = ReturnType<typeof profileData>['prompt']
 

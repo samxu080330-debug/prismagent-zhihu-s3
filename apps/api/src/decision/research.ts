@@ -48,7 +48,8 @@ export async function withResearch<T>(input:Input, execute:(read:Reading[],verif
   const service = createOfflineSearch({
     providers:[...approval.sites.map(site=>{
       const provider = sites[site]
-      return fakeProvider({...providers?.[provider] ?? example(provider),provider})
+      const options=providers?.[provider]
+      return fakeProvider({provider,records:options?.records ?? example(provider).records,respond:options?.respond})
     }),personalProvider(()=>local)],
     limits,current:s=>!signal.aborted && digest(s)===digest(scope),lateSettlement:id=>late.get(id)?.(),
   })
@@ -116,7 +117,7 @@ export async function withResearch<T>(input:Input, execute:(read:Reading[],verif
           const ranked = await index.search(binding,query,{mode:'keyword',limit:1})
           const hit = requireState(ranked.hits.find(x=>x.id===id && x.text.includes(query)))
           await index.quote(binding,hit,hit.text)
-          return {source,original:hit.text,offset:hit.start}
+          return {source,original:hit.text,offset:hit.start,window:result.text,expiresAt:h.expiresAt}
         })
         readings.push(excerpt)
       }

@@ -52,7 +52,14 @@ function load(s: Locked, scope?: Scope) {
 function visible(s: Locked, r: RunRecord): RunRecord {
   if (sameScope(s.scope, r.scope) && r.matterVersion === s.matterVersion && r.grantVersion === s.grantVersion) return r
   const { pause, ...base } = r
-  return { ...base, notes: [], plan: [] }
+  // 旧题只留下路由归属，不返回版本、授权、私有计划或任务正文。
+  const pin=r.notes.find(n=>n.callId==='task-pin')
+  let extension=false
+  if (pin) {
+    try { extension=JSON.parse(pin.text).extension===true }
+    catch { /* 损坏的旧归档同样不得暴露 */ }
+  }
+  return { ...base, ...(extension && {extension:true as const}), notes: [], plan: [] }
 }
 
 function live(s: Locked, r: RunRecord) {

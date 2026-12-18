@@ -72,12 +72,15 @@ export interface WriteGuard extends RunTarget {
 export interface Observation { callId: string, text: string }
 export interface Pause { action: 'ask_user' | 'request_permission', payload: unknown }
 export interface TaskVersionPin {
+  // 仅标记由宿主扩展承接生命周期。权限变化后也必须避免交给默认执行器。
+  extension?: true
   readTools?: readonly ('search' | 'read_source')[]
   v: 2, archiveFormat: 1, promptVersion: 'task-1' | 'task-2', capabilityVersion: string,
   toolsDigest: string, toolsVersion: number, modelId: string, effort: 'high', tier: 'quick' | 'standard' | 'deep',
   pricingVersion: string, approvedCostLimit: number, protocolHash: string
 }
 export interface RunRecord {
+  extension?: true
   runId: string
   origin: RunOrigin
   scope: Scope

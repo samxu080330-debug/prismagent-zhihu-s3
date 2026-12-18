@@ -89,6 +89,10 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
         out.status='cancelled'
       } else {
         await manual(r,s,c,ctx.scope,out)
+        // 当前草稿对照只保留到一次相关输入变化。版本对版本的独立比较仍可回看。
+        if (s.comparison?.rightId==='current' && ['decision_configure','decision_draft','decision_decline',
+          'decision_save','decision_value','decision_correct','decision_undo','decision_reset','decision_history_use',
+          'decision_history_revoke','decision_revoke'].includes(c.kind)) delete s.comparison
         if (active) await cancelRun(active)
         out.version++
         await r.save(s,true)
