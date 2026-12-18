@@ -5,7 +5,6 @@ import { checkSchema, connect, DataError } from '@prism/db'
 import { assertFakeOnly, dbHelp } from './config.ts'
 import { routes } from './routes/http.ts'
 import type { ApiOptions } from './routes/types.ts'
-import { sessionFor } from './session/index.ts'
 
 export async function startApi(env = process.env, port = 8790, options:ApiOptions = {}) {
   assertFakeOnly(env)
@@ -27,10 +26,14 @@ export async function startApi(env = process.env, port = 8790, options:ApiOption
         return res.writeHead(400).end()
       }
       try {
-        const { setCookie } = await sessionFor(db, req.headers.cookie, false)
+        const { setCookie } = await api.session(req)
         if (setCookie) res.setHeader('Set-Cookie', setCookie)
         res.writeHead(204).end()
       } catch (error) {
+        if (error instanceof Error && error.message === 'rate_limited') {
+          res.setHeader('Retry-After',String((error as Error & {retryAfter:number}).retryAfter))
+          return res.writeHead(429).end()
+        }
         res.writeHead(error instanceof DataError && error.code === 'unauthenticated' ? 401 : 503).end()
       }
       return
@@ -48,7 +51,7 @@ export async function startApi(env = process.env, port = 8790, options:ApiOption
     }
   })
   try {
-    await api.sweep()
+    await api.sweep(true)
     server.listen(port, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()

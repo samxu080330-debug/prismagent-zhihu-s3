@@ -30,7 +30,7 @@ export interface ApiOptions {
   ownsTask?(run:RunRecord):boolean
   claimChecker?:ClaimChecker
   originals?(ctx:Context & {signal:AbortSignal,permission:unknown}):Promise<Original[]>
-  modelFor?(ctx:ModelContext):Model
+  modelFor?(ctx:ModelContext):Model|undefined
   beforeModel?(ctx:ModelContext):Promise<void>
   blockedVersions?:readonly string[]
   sweepMs?:number
