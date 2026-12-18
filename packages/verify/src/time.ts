@@ -1,4 +1,4 @@
-import { parseZhNumber } from './numbers.ts'
+import { parseZhNumber, startsFraction } from './numbers.ts'
 import type { CheckFinding, EvidenceSpan, ResolvedEvidence, TextSpan } from './types.ts'
 
 export type TimeBoundary = 'exact' | 'before' | 'after'
@@ -43,7 +43,7 @@ const WEEKDAY_MAP: Record<string, number> = {
 }
 
 const DATE_RE =
-  /(?:(截至|截止(?:于|至|到)?|最迟|最晚|开放至|自|从))?(?:(?:(\d{4}|[一二三四五六七八九零〇]{4})年)?(?:(次月|本月|每月|当月|下月|上月)|(\d{1,2}|[一二三四五六七八九十]{1,3})月)(?:(\d{1,2}|[一二三四五六七八九十]{1,3})[日号])?)(?:(以前|之前|前|以后|之后|后|起|截止))?/g
+  /(?:(截至|截止(?:于|至|到)?|最迟|最晚|开放至|自|从))?(?:(?:(\d{4}|[一二三四五六七八九零〇]{4})年)?(?:(次月|本月|每月|当月|下月|上月)|(\d{1,2}|[零〇一二三四五六七八九十]{1,3})月)(?:(\d{1,2}|[零〇一二三四五六七八九十]{1,3})[日号])?)(?:(以前|之前|前|以后|之后|后|起|截止))?/g
 
 function toNum(raw: string | undefined): number | null {
   if (!raw) return null
@@ -153,13 +153,14 @@ export function extractWeekdays(text: string, baseOffset = 0): WeekdayToken[] {
 }
 
 const CLOCK_RE =
-  /(清晨|早上|早晨|上午|早|中午|午间|下午|午后|傍晚|晚上|晚间|夜间|夜里|晚|次日)?(\d{1,2}|[一二三四五六七八九十]{1,3})[点时](半|整|(\d{1,2}|[一二三四五六七八九十]{1,3})分)?|(\d{1,2}):(\d{2})/g
+  /(清晨|早上|早晨|上午|早|中午|午间|下午|午后|傍晚|晚上|晚间|夜间|夜里|晚|次日)?(\d{1,2}|[零〇一二三四五六七八九十]{1,3})[点时](半|整|(\d{1,2}|[零〇一二三四五六七八九十]{1,3})分(?!钟))?|(\d{1,2}):(\d{2})/g
 
 export function extractClocks(text: string, baseOffset = 0): ClockToken[] {
   const out: ClockToken[] = []
   for (const m of text.matchAll(CLOCK_RE)) {
     const start = m.index ?? 0
     const end = start + m[0].length
+    if (startsFraction(text, end)) continue
     if (m[5] !== undefined && m[6] !== undefined) {
       const h = Number(m[5])
       const min = Number(m[6])
@@ -198,7 +199,7 @@ export function extractDayParts(text: string, baseOffset = 0): DayPartToken[] {
     const start = m.index ?? 0
     const end = start + m[0].length
     // If directly modifying a clock hour (e.g., "下午13点"), skip as standalone daypart.
-    if (/^(?:\d{1,2}|[一二三四五六七八九十]{1,3})[点时:]/.test(text.slice(end))) continue
+    if (/^(?:\d{1,2}|[零〇一二三四五六七八九十]{1,3})[点时:]/.test(text.slice(end))) continue
     const w = m[0]
     let part: DayPartToken['part']
     if (/^(?:清晨|早上|早晨|上午|早高峰)$/.test(w)) part = 'morning'

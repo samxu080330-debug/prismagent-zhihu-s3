@@ -39,7 +39,7 @@ export function parseZhNumber(raw: string): number | null {
     return n
   }
 
-  // Handle patterns like "一个半" / "两年半" stripped to "一...半" handled by caller; here parse pure Chinese numerals.
+  // 连写数字按十进制累计，例如年份；遇到十、百、千等倍率再分段。
   const dotIdx = s.indexOf('点')
   const intPart = dotIdx >= 0 ? s.slice(0, dotIdx) : s
   const fracPart = dotIdx >= 0 ? s.slice(dotIdx + 1) : ''
@@ -50,7 +50,7 @@ export function parseZhNumber(raw: string): number | null {
   let sawAny = false
   for (const ch of intPart) {
     if (ch in DIGIT_MAP) {
-      num = DIGIT_MAP[ch]!
+      num = num * 10 + DIGIT_MAP[ch]!
       sawAny = true
     } else if (ch in SMALL_MULT) {
       const m = SMALL_MULT[ch]!
@@ -74,16 +74,12 @@ export function parseZhNumber(raw: string): number | null {
     }
   }
   if (!sawAny && intPart.length > 0) return null
-  let result = total + section + num
-  if (fracPart) {
-    let place = 0.1
-    for (const ch of fracPart) {
-      if (!(ch in DIGIT_MAP)) return null
-      result += DIGIT_MAP[ch]! * place
-      place *= 0.1
-    }
-  }
-  return result
+  const result = total + section + num
+  if (!Number.isSafeInteger(result)) return null
+  if (dotIdx < 0) return result
+  if (!fracPart || ![...fracPart].every(ch => ch in DIGIT_MAP)) return null
+  const digits = [...fracPart].map(ch => DIGIT_MAP[ch]).join('')
+  return Number(`${result}.${digits}`)
 }
 
 const UNIT_TABLE: Record<string, UnitSpec> = {
@@ -177,10 +173,10 @@ const UNIT_ALT = UNIT_KEYS.map(u => u.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).jo
 // Mask out calendar dates, clock times, weekdays, and ordinals so they are handled by Check 3.
 const NON_QUANTITY_MASK_RE = new RegExp(
   [
-    '(?:\\d{4}|[一二三四五六七八九零〇]{4})年(?:\\d{1,2}|[一二三四五六七八九十]{1,3})月(?:(?:\\d{1,2}|[一二三四五六七八九十]{1,3})[日号])?',
-    '(?:\\d{1,2}|[一二三四五六七八九十]{1,3})月(?:\\d{1,2}|[一二三四五六七八九十]{1,3})[日号]',
-    '(?:次月|本月|每月|当月|下月|上月)(?:\\d{1,2}|[一二三四五六七八九十]{1,3})[日号]',
-    '(?:\\d{1,2}|[一二三四五六七八九十]{1,3})[点时](?:半|整|(?:\\d{1,2}|[一二三四五六七八九十]{1,3})分)?',
+    '(?:\\d{4}|[一二三四五六七八九零〇]{4})年(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})月(?:(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})[日号])?',
+    '(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})月(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})[日号]',
+    '(?:次月|本月|每月|当月|下月|上月)(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})[日号]',
+    '(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})[点时](?:半|整|(?:\\d{1,2}|[零〇一二三四五六七八九十]{1,3})分(?!钟))?',
     '\\b\\d{1,2}:\\d{2}\\b',
     '(?<![首前第本上下近满两半\\d])(?:周|星期|礼拜)[一二三四五六日天末](?![天日])',
     '第(?:\\d+|[一二两三四五六七八九十百]+)(?:个)?(?:年|月|周|天|日|次|期|季度|名)',
@@ -188,7 +184,7 @@ const NON_QUANTITY_MASK_RE = new RegExp(
   'g',
 )
 
-const NUM_TOKEN = '(?:\\d+(?:,\\d{3})*(?:\\.\\d+)?[万千百]?|[一二两三四五六七八九十百千万亿]+(?:点[零一二三四五六七八九]+)?|半)'
+const NUM_TOKEN = '(?:\\d+(?:,\\d{3})*(?:\\.\\d+)?[万千百]?|[零〇一二两三四五六七八九十百千万亿]+(?:点[零〇一二三四五六七八九]+)?|半)'
 const QUANTITY_RE = new RegExp(`百分之(${NUM_TOKEN})|(${NUM_TOKEN})(?:个)?(${UNIT_ALT})`, 'g')
 
 const PREFIX_COMPS: readonly [RegExp, Comparator][] = [
@@ -205,8 +201,14 @@ const SUFFIX_COMPS: readonly [RegExp, Comparator][] = [
   [/^(?:及以下|以下|以内|之内|封顶|内)/, 'lte'],
 ]
 
+// 时刻表达先完整匹配「点…分」。若只匹配到「点」且紧接数字，保留小数。
+export function startsFraction(text: string, end: number): boolean {
+  return text[end - 1] === '点' && /[零〇一二三四五六七八九]/.test(text[end] ?? '')
+}
+
 export function maskNonQuantities(text: string): string {
-  return text.replace(NON_QUANTITY_MASK_RE, m => ' '.repeat(m.length))
+  return text.replace(NON_QUANTITY_MASK_RE, (m, offset) =>
+    startsFraction(text, offset + m.length) ? m : ' '.repeat(m.length))
 }
 
 export function extractQuantities(text: string, baseOffset = 0): Quantity[] {
@@ -231,7 +233,7 @@ export function extractQuantities(text: string, baseOffset = 0): Quantity[] {
     let value = parseZhNumber(numRaw)
     if (value === null) continue
     // Chinese discount notation like "八五折" -> 8.5 instead of 85.
-    if (unit.family === 'discount' && value >= 10 && value < 100 && !/^\d/.test(numRaw)) {
+    if (unit.family === 'discount' && /^[零〇一二两三四五六七八九]{2}$/.test(numRaw)) {
       value = value / 10
     }
 
