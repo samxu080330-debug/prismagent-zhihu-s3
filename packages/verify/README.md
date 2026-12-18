@@ -71,4 +71,4 @@ npm --silent --prefix packages/verify run eval
 
 端口只返回 `verdict` 和可选的正文 `flaggedSpans`，其中 `non_factual` 映射到 `preference`。空白、重复引用、证据重号、无效版本或显式版本不一致返回 `insufficient`。已取消请求直接抛出取消原因。偏好识别优先执行，混合句可能把后半句事实也当成偏好，不能据此将整段交付认定为事实已核实。
 
-[查看冻结测试结果、失败例与进阶档盲审设计](RESULTS.md)
+[查看评测版结果、失败例、进阶档盲审设计和后续数字修复](RESULTS.md)。原留出成绩只对应 `d78c16f7`，当前版本尚未另做留出验证。
