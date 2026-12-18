@@ -55,6 +55,7 @@ export function sideInput(ctx: Context) {
     const { boundaries:v, ops:regular } = parseSideOutput(raw)
     const projected = projection({ ...ctx, refs:[...ctx.refs,...refs] }), ops: unknown[] = []
     const pending: typeof v.corrections = []
+    const superseded = new Set<string>()
     const latest = new Map(b.corrections.map(c => [c.source.objectKey!,c.new]))
     const boundary = (op: unknown, pending = false) => {
       const {from,...args} = parseBoundaryOp(op)
@@ -70,11 +71,18 @@ export function sideInput(ctx: Context) {
       const target = old?.target ?? anchor?.id
       const slot = old?.slot ?? c.slot
       const key = digest(slot ? ['correction','slot',slot] : ['correction',target])
-      const prev = latest.get(key) ?? ctx.refs.find(r => r.row.kind === 'fact' && r.row.slot === slot)?.row.text
+      const fact = ctx.refs.find(r => r.row.kind === 'fact' && r.row.slot === slot)?.row
+      const prev = latest.get(key) ?? fact?.text
       const conflict = !!prev && prev !== c.old
-      if (conflict) pending.push(c)
-      ops.push(boundary({op:'record_correction',subject:c.subject,old_value:c.old,new_value:c.new,from:c.from,
-        ...(slot ? {slot} : {target_id:target})},conflict))
+      const change = boundary({op:'record_correction',subject:c.subject,old_value:c.old,new_value:c.new,from:c.from,
+        ...(slot ? {slot} : {target_id:target})},conflict)
+      // 用旁路冻结的来源 ID 对齐各轮代号。相同原话可能同时分配了 m、f、v 三种引用。
+      const prior = b.corrections.find(x => x.source.objectKey === key)
+      if (prior) superseded.add(prior.source.id)
+      if (anchor) superseded.add(anchor.evidence?.id ?? anchor.id)
+      if (fact) superseded.add(fact.evidence?.id ?? fact.id)
+      if (conflict) { pending.push(c); superseded.add(change.source.id) }
+      ops.push(change)
       if (!conflict) latest.set(key,c.new)
     }
     const reopens = v.reopened.flatMap(r => {
@@ -85,20 +93,25 @@ export function sideInput(ctx: Context) {
       ops.push(boundary({op:'reopen_refusal',...rest,...(r.scope === 'partial' && {remaining_topic})}))
       return [{...lock, quote:r.from.quote, user_text:refs.find(x => x.ref === r.from.ref)!.row.text, remaining_topic}]
     })
+    const isFresh = (item: unknown) => {
+      const {op,source,effects,...args} = item as Record<string,unknown>
+      return !source || !b.completed.has(digest([op,args,source]))
+    }
     const accepted: unknown[] = []
+    let overflow = false
     for (const raw of regular) try {
+      if (accepted.length === 8) { overflow = true; break }
       const p = parseAction({name:'propose',args:{ops:[...accepted,raw]}})
       if (p.name !== 'propose') throw new Error('invalid_operations')
       const op = p.args.ops.at(-1)!
-      if (op.op === 'add_gap' || op.op === 'resolve_gap') throw new Error('invalid_operations')
-      ops.push(projected.apply(op,op.from ? source(op.from) : null))
+      if (op.op === 'add_gap' || op.op === 'resolve_gap' || !op.from) throw new Error('invalid_operations')
+      const applied = projected.apply(op,source(op.from))
+      if (!isFresh(applied)) continue
+      ops.push(applied)
       accepted.push(raw)
     } catch (e) { invalid(raw,e) }
-    const fresh = ops.filter(item => {
-      const {op,source,effects,...args} = item as Record<string,unknown>
-      return !source || !b.completed.has(digest([op,args,source]))
-    })
-    return { ...v, corrections:v.corrections.map(c => ({...c, pending:pending.includes(c)})), reopens, ops:fresh, projected }
+    return { ...v, corrections:v.corrections.map(c => ({...c, pending:pending.includes(c)})),
+      reopens, ops:ops.filter(isFresh), projected, superseded, overflow }
   }
   return {content,parse}
 }

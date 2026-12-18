@@ -48,7 +48,12 @@ export function chatReview(data: readonly ContextRow[], fixed: ContextRow[], opt
       const lock = locks.get(id)
       if (op === 'revoke_ledger') {
         if (a.action === 'relock' && lock) locks.set(id,{...lock, topic: lock.original, turn:t})
-        else { locks.delete(id); corrections.delete(id) }
+        else {
+          const withdrawn = corrections.get(id)
+          if (withdrawn) superseded.add(withdrawn.source.id)
+          locks.delete(id)
+          corrections.delete(id)
+        }
       } else if (op === 'record_refusal') locks.set(id,{topic:String(a.topic),original:String(a.topic),turn:t})
       else if (op === 'reopen_refusal' && lock) locks.set(id,{...lock, topic:String(a.remaining_topic ?? ''), turn:t})
       else if (op === 'record_correction' && source) {

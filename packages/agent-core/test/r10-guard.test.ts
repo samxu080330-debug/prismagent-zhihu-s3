@@ -200,3 +200,41 @@ test('引用他人的问句、代拟与不自然问句不能计为命中，拒�
     assert.equal(f.stats?.afterFallback,false)
   }
 })
+
+test('同轮更正同时作废旧记录和指向同一来源的消息代号，冲突双方都不能背书', async () => {
+  for (const conflict of [false,true]) {
+    const f = await play(base,[answer('收到。')],{input:{currentId:'b'},side:side({corrections:[correction]})})
+    const rows = [...base,message('再改成九号')]
+    const change = {...correction, old:conflict ? '七号' : '八号', new:'九号', target_id:'v1', from:from('改成九号','m3')}
+    const g = await play(rows,[answer(seg('旧记录。','v1'),seg('旧消息。','m2'),seg('新消息。','m3'),'需核实。')],
+      {database:f.database,side:side({corrections:[change]})})
+    assert.equal(g.body,conflict ? '需核实。' : '新消息。需核实。')
+    assert.equal(g.final.status,'done')
+    assert.equal(g.stats?.reasons.filter(r=>r==='invalid_citation').length,conflict ? 3 : 2)
+  }
+})
+
+test('本人撤回更正后不能再通过原消息代号引用该版本，仍可看原始记录', async () => {
+  const f = await play(base,[answer('收到。')],{input:{currentId:'b'},side:side({corrections:[correction]})})
+  const key = (await review(f.database,base)).corrections[0].source.objectKey!
+  const revoke = {scope,requestId:'withdraw-correction',expectedMatterVersion:2,targetObjectKey:key,targetRevision:1,action:'withdraw' as const}
+  const outcome = await f.runs.revokeLedger(revoke)
+  assert.deepEqual(await f.runs.revokeLedger(revoke),outcome)
+  const g = await play([...base,message('再核实')],[answer(seg('原始。','m1'),seg('已撤回。','m2'),seg('失效。','v1'))],{database:f.database})
+  assert.equal(g.body,'原始。')
+  assert.equal(g.final.status,'done')
+  assert.deepEqual((await review(g.database,base)).corrections,[])
+})
+
+test('旁路给出超过八个常规操作时保留游标，补查跳过已应用项', async () => {
+  const rows = [message('详细内容')]
+  const ops = Array.from({length:9},(_,i)=>({op:'add_note',text:'备注'+i,from:from('详细内容')}))
+  const f = await play(rows,[answer('收到。')],{side:side({},ops)})
+  assert.equal(f.database.operations.size,8)
+  assert.equal((await review(f.database,rows)).unchecked.length,1)
+  const next = [...rows,user('again','继续')]
+  const g = await play(next,[answer('补记。')],{database:f.database,input:{currentId:'again'},side:side({},ops)})
+  assert.equal(g.final.status,'done')
+  assert.equal(g.database.operations.size,9)
+  assert.equal((await review(g.database,next)).unchecked.length,0)
+})

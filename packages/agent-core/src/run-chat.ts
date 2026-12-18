@@ -171,7 +171,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
       }
       const current = (ref:string) => {
         const src = ctx.citations.get(ref)
-        if (!src || side?.corrections.some(c => c.target_id === ref || c.slot && c.slot === b.corrections.find(x => x.source.objectKey === src.objectKey)?.slot)) return false
+        if (!src || side?.superseded.has(src.id)) return false
         try { if (!ref.startsWith('v')) side?.projected.cite(ref); return true } catch { return false }
       }
       // 归因、引文可能分属相邻两段。只按实际可见前缀判定，不把已拒收的段当上下文。
@@ -193,7 +193,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
           update:{actions:[...(ops.length && limit > 1 ? [{kind:'propose' as const,ops:ops.slice(0,8)}] : []),
             {kind:reply.name,payload:reply.args}], notes:[],next:{status:'done'}} }
         if (side) commit.cursor = { turn:b.turn, stopAsking:side.stop_asking,
-          checkedMessageIds:ops.length > 8 || ops.length && limit <= 1 ? {} : Object.fromEntries(b.unchecked.map(r => [r.id,r.version])) }
+          checkedMessageIds:side.overflow || ops.length > 8 || ops.length && limit <= 1 ? {} : Object.fromEntries(b.unchecked.map(r => [r.id,r.version])) }
         return {reply,commit,segments,q:question}
       }
       const auditInput = (segs: Segment[], question:string, standard:string, light = false) => ({
