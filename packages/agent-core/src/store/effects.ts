@@ -96,7 +96,8 @@ export function checkedEffects(update: StepUpdate, profile: RunProfile, messages
   try {
     const { next, actions, notes } = update
     if (!only(update, 'next', 'actions', 'notes') || !actionCost(actions) || !Array.isArray(notes)
-      || notes.some(n => !only(n, 'callId', 'text') || typeof n.callId !== 'string' || typeof n.text !== 'string')) return null
+      || notes.some(n => !only(n, 'callId', 'text') || typeof n.callId !== 'string' || typeof n.text !== 'string'
+        || n.callId === 'task-pin' || n.callId === 'task-spec')) return null
     const operations: OperationRecord[] = []
     const calls: unknown[] = []
     for (const action of actions) {

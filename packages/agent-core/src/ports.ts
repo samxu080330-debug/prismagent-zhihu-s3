@@ -69,6 +69,11 @@ export interface WriteGuard extends RunTarget {
 }
 export interface Observation { callId: string, text: string }
 export interface Pause { action: 'ask_user' | 'request_permission', payload: unknown }
+export interface TaskVersionPin {
+  v: 2, archiveFormat: 1, promptVersion: 'task-1' | 'task-2', capabilityVersion: string,
+  toolsDigest: string, toolsVersion: number, modelId: string, effort: 'high', tier: 'quick' | 'standard' | 'deep',
+  pricingVersion: string, approvedCostLimit: number, protocolHash: string
+}
 export interface RunRecord {
   runId: string
   origin: RunOrigin
@@ -78,7 +83,7 @@ export interface RunRecord {
   version: number
   status: 'running' | 'paused' | 'done' | 'failed' | 'cancelled'
   lease?: Lease
-  pause?: Pause & { sinceMs: number }
+  pause?: Pause & { sinceMs: number, runVersion?: number, protocolHash?: string }
   activeMs: number
   budget: RunBudget
   step: number
@@ -129,8 +134,8 @@ export interface FinishResult { charge: AttemptCharge, advanced: boolean, run?: 
 // 转手递增 generation。任务含暂停期，同一事项最多一个。
 export interface RunStore {
   chatHistory(scope: Scope): Promise<import('./store/driver.ts').HistoryEntry[]>
-  create(input: { scope: Scope, matterVersion: number, grantVersion?: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[], protocolHash?: string }): Promise<RunRecord>
-  get(scope: Scope, runId: string): Promise<RunRecord>
+  create(input: { scope: Scope, matterVersion: number, grantVersion?: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[], protocolHash?: string, taskPin?: TaskVersionPin }): Promise<RunRecord>
+  get(scope: Scope, runId: string, replyId?: string): Promise<RunRecord>
   claim(target: RunTarget, owner: string, ttlMs: number): Promise<RunRecord>
   renew(guard: WriteGuard, ttlMs: number): Promise<Lease>
   // 短事务一核对版本、租约、状态、权限和重试次数，预留并写 started。

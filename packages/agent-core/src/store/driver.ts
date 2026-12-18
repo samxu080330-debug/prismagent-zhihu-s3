@@ -8,7 +8,7 @@ import type {
 export interface RecoverableRunStore extends RunStore {
   unsettled(scope: Scope): Promise<AttemptCharge[]>
   recoverable(scope: Scope): Promise<RunTarget[]>
-  expire(target: RunTarget): Promise<RunRecord>
+  expire(target: RunTarget, reason?: 'blocked_version'): Promise<RunRecord>
   setGrantVersion(scope: Scope, expected: number, next: number): Promise<void>
   revokeLedger(input: RevokeLedgerInput): Promise<{ matterVersion: number, revision: number }>
 }
