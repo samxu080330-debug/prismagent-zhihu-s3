@@ -246,8 +246,7 @@ function validateChatCommit(s: Locked, r: RunRecord, cc: ChatCommit) {
   }
   // 一次性外部原文及可能含有摘录的回答不存档。持久来源只存定位信息，展示时重新核权、回读原文。
   const result = cc.external?.some(e => e.kind === 'temporary') ? digest(cc) :
-    JSON.stringify(cc, (key,value) => key === 'external' ? undefined :
-      value?.kind === 'memory' || value?.kind === 'source' ? { ...value, quote:undefined } : value)
+    JSON.stringify(cc, (_,value) => value?.kind === 'memory' || value?.kind === 'source' ? { ...value, quote:undefined } : value)
   let proof = requireStep(body.step, 'body_ready', result)
   if (cursor) {
     if (!Number.isSafeInteger(cursor.turn) || cursor.turn <= 0 || typeof cursor.stopAsking !== 'boolean') reject('conflict')

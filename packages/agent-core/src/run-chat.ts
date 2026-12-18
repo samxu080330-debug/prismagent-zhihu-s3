@@ -22,7 +22,7 @@ export type ChatReply = { source: 'model' | 'program', reply: Reply, citations?:
 export type ChatEvent = PreviewEvent | {type:'reading_material'} | ({ type: 'reply' } & ChatReply)
 type Outcome = ChatReply & { delivery: DeliveryStats } | { source: 'cancelled' | 'stale' }
 export interface ChatInput extends LoopInput {
-  claimChecker?: ClaimChecker, materialCount?:number
+  claimChecker?: ClaimChecker, materialCount?:number, taskMode?:boolean
   limits?: Partial<typeof chatLimits>, sideDeadlineMs?: number, independent?: boolean, forceToolChoice?: boolean
   publish?(event: ChatEvent): void, removed?(text: string, reason: Removal): void, onCut?(cut: DeliveryCut): void
   audit?(payload: unknown): void
@@ -40,7 +40,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
   const start = clock.now() - initial.activeMs, until = start + limits.totalMs, elapsed = () => clock.now() - start, left = () => until - clock.now()
   const timer = deadline(clock,until,input.signal), first = deadline(clock,start + Math.min(limits.firstMs,limits.totalMs),timer.signal)
   const model = (lane: Lane) => ports.modelFor?.(lane) ?? ports.model.fork?.(lane === 'body' ? undefined : false) ?? invalid('model_factory_required')
-  const body = model('body'), chat: ChatPrompt = { materialCount:input.materialCount, independent:!!input.independent, direct:false }
+  const body = model('body'), chat: ChatPrompt = { materialCount:input.materialCount, taskMode:input.taskMode, independent:!!input.independent, direct:false }
   const stats: DeliveryStats = { firstMs:null, firstVisibleMs:null, direct:false, reasons:[], disposition:'clean', retracted:0, replacedSegments:[], guardMs:0 }
   stats.readSteps = initial.step - 1
   const visible: Segment[] = []
@@ -183,6 +183,8 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
         const src = ctx.citations.get(ref)
         if (!src || side?.superseded.has(src.id)) return false
         if (src.kind === 'memory' && side?.corrections.some(c => src.quote.includes(c.old))) return false
+        // 首次旁路投影早于材料读取。新 s 仅来自本步冻结且逐次复验的获准窗口。
+        if (src.kind === 'source' || src.kind === 'temporary') return true
         try { if (!ref.startsWith('v')) side?.projected.cite(ref); return true } catch { return false }
       }
       // 归因、引文可能分属相邻两段。只按实际可见前缀判定，不把已拒收的段当上下文。
@@ -374,7 +376,7 @@ export async function runChat(initial: RunRecord, ports: LoopPorts, input: ChatI
               Object.keys(a).some(k => !['segments',ask ? 'question':'next',...(p ? ['target']:[])].includes(k))) invalid('invalid_tool')
             for (const x of a.segments.slice(seen)) segment(x)
             if (ask) q = clean(a.question).trim()
-            else next = links(a.next)
+            else next = links(a.next).filter(n => n.command !== 'start_task' || input.taskMode !== false)
           }
         } else if (plain) {
           if (result?.sawTool || result?.stop !== 'stop') invalid('invalid_tool')
