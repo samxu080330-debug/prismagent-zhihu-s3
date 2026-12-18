@@ -8,7 +8,7 @@ import { bindTurn, checkActions, forReview, type Authority, type BoundTurn, type
 import { buildContext, sameScope, type ContextInput, type ContextRead } from './context.ts'
 import { continuation } from './continuation.ts'
 import { toolScope } from './policy.ts'
-import type { AgentPorts, BillingIdentity, Observation, Receipt, RunRecord, RunStore, WriteGuard } from './ports.ts'
+import type { AgentPorts, AttemptKey, BillingIdentity, Observation, Receipt, RunRecord, RunStore, WriteGuard } from './ports.ts'
 import { retryDelay, type Failure, type modelCircuit } from './retry.ts'
 import { collect } from './stream.ts'
 
@@ -19,6 +19,8 @@ export interface LoopPorts extends Pick<AgentPorts, 'model' | 'clock' | 'trace' 
   authority(): Authority
   circuit: ReturnType<typeof modelCircuit>
   modelFor?(lane: Lane): Model
+  // 权限与取消复核后才计入实际派发窗口。此处拒绝按未发出、零用量结算。
+  onDispatch?(key: AttemptKey): void | (() => void)
 }
 export interface LoopInput extends Pick<ContextInput, 'purpose' | 'currentId' | 'countTokens' | 'view' | 'review'> {
   billing: BillingIdentity, modelId: string, capability?: string, signal?: AbortSignal
@@ -77,7 +79,7 @@ export const staleStep = (code: string) =>
 // 单次模型尝试的统一骨架（task、chat 主路与旁路/审核/改写共用）：报价、熔断、预留、收流、绑票、归类。
 export async function dispatchAttempt(opts: {
   run: RunRecord, step: number, attempt: 1 | 2, logicalKey?: string,
-  ports: Pick<LoopPorts,'runs'|'clock'|'trace'|'pricing'|'circuit'>, input: Pick<LoopInput,'billing'|'modelId'>, model: Model,
+  ports: Pick<LoopPorts,'runs'|'clock'|'trace'|'pricing'|'circuit'|'onDispatch'>, input: Pick<LoopInput,'billing'|'modelId'>, model: Model,
   req: ModelRequest, inputLimit: number, inputTokens?: number, minimum?: number, signal: AbortSignal,
   beforeDispatch?: (guard: WriteGuard) => Promise<void>,
   onText?: (text: string) => Promise<void>, first?: FirstContent,
@@ -106,10 +108,16 @@ export async function dispatchAttempt(opts: {
   try {
     await opts.beforeDispatch?.(begin.guard)
     opts.signal.throwIfAborted()
-    trace('dispatch')
+    const sent = ports.onDispatch?.({ ...key })
     dispatched = true
-    result = await collect(opts.model, opts.req, opts.signal, opts.onText, opts.first, opts.onToolDelta)
+    const pending = collect(opts.model, opts.req, opts.signal, opts.onText, opts.first, opts.onToolDelta)
+    // 确认实际出口时刻。此时已开始消费，即使窗口记录失败也须等到结算凭据。
+    let checkpointFailed = false
+    try { sent?.() } catch { checkpointFailed = true }
+    trace('dispatch')
+    result = await pending
     if (result.receipt) receipt = bindReceipt(call, result.receipt)
+    if (checkpointFailed) throw new Error('stale_authority')
     if (result.error) {
       failure = failureOf(result.error); code = codeOf(result.error)
       if (code === 'invalid_output') code = failure.kind
