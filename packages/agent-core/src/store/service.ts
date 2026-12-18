@@ -232,6 +232,10 @@ function validateChatCommit(s: Locked, r: RunRecord, cc: ChatCommit) {
     if (!Number.isSafeInteger(cursor.turn) || cursor.turn <= 0 || typeof cursor.stopAsking !== 'boolean') reject('conflict')
     requireStep(101, 'side_valid', JSON.stringify({ ...cursor, ops: checked.operations }))
   } else if (s.runAttempts!.get('101:1')?.decision === 'side_valid') reject('conflict')
+  // 即使调用方给出与正文一致的摘要，已提交的读取或补答也不能省去 102。
+  const needsGuard = !cursor || cursor.stopAsking || !!s.committedReads ||
+    steps.get(body.step)?.logicalKey.startsWith('chat-direct-') ||
+    checked.operations.some(op => ['record_correction','record_refusal','reopen_refusal'].includes(op.op))
   if (steps.has(103) || steps.has(104)) {
     const denied = s.runAttempts!.get('102:1')
     if (steps.has(105) || denied?.decision !== 'guard_reject' || denied.guard.generation !== r.lease!.generation ||
@@ -239,7 +243,7 @@ function validateChatCommit(s: Locked, r: RunRecord, cc: ChatCommit) {
     const rewrite = requireStep(103, 'rewrite_ready')
     if (!rewrite || requireStep(104, 'guard_pass') !== digest([rewrite,cc])) reject('conflict')
     proof = digest(cc)
-  } else if (steps.has(102) || steps.has(105) || !cursor) {
+  } else if (steps.has(102) || steps.has(105) || needsGuard) {
     proof = requireStep(102, 'guard_pass')
     if (steps.has(105)) {
       if (!proof || requireStep(105, 'guard_pass') !== digest([proof, cc])) reject('conflict')

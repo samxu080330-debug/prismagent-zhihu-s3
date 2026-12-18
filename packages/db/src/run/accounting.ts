@@ -86,7 +86,7 @@ async function saveAttempt(tx: RunTx, write: LedgerWrite, now: number, paid: num
         ...step, logical_key: write.logicalKey ?? 'model-' + charge.step, attempts: 1, winner: null, result: null,
       }).execute()
     } else {
-      const row = await tx.updateTable('run_step').set({ attempts: 2 })
+      const row = await tx.updateTable('run_step').set({ attempts: 2, logical_key: write.logicalKey })
         .where(e => e.and(step)).where('attempts', '=', 1).where('winner', 'is', null).executeTakeFirstOrThrow()
       if (row.numUpdatedRows !== 1n) reject('conflict')
     }

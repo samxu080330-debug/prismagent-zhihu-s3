@@ -160,7 +160,7 @@ export function memoryRunStore(userId: string, options: MemoryOptions) {
           const { attempt, daily, kind, operations, logicalKey, stepResult, update } = changes.ledger
           const skey = stepKey(r.runId, attempt.charge.step)
           const cur = db.steps.get(skey)
-          db.steps.set(skey, { step: attempt.charge.step, logicalKey: cur?.logicalKey ?? logicalKey!, attempts: cur?.attempts && kind !== 'reserve' ? cur.attempts : attempt.charge.attempt,
+          db.steps.set(skey, { step: attempt.charge.step, logicalKey: logicalKey ?? cur!.logicalKey, attempts: cur?.attempts && kind !== 'reserve' ? cur.attempts : attempt.charge.attempt,
             winner: update ? attempt.charge.attempt : cur?.winner ?? null, result: update ? JSON.stringify(update) : stepResult ?? cur?.result ?? null })
           db.attempts.set(attemptKey(attempt.charge), attempt)
           const bill = attempt.charge.receipt && receiptKey(attempt.charge.receipt)
