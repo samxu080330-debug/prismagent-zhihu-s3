@@ -24,6 +24,12 @@ export async function listMaterials(db:Db, scope:Scope) {
   return (await sql<{id:string,version:number}>`select d.source_id id,d.source_version version ${current(scope)}
     order by d.recorded_at,d.source_id`.execute(db)).rows
 }
+// 已撤权记录只给本人清理入口，不加载正文、检索片段或旧向量。
+export async function revokedMaterials(db:Db,scope:Scope) {
+  return (await sql<{id:string,version:number}>`select h.source_id id,h.source_version version
+    from retrieval_scope s join retrieval_head h using(scope_id) where ${identity(scope)}
+      and h.revoked_at is not null and h.deleted_at is null order by h.source_id`.execute(db)).rows
+}
 export async function readMaterial(db:Db, scope:Scope, id:string, version:number):Promise<string|null> {
   const {rows:[row]} = await sql<{body:string,hash:string}>`select d.original_text body,d.content_hash hash
     ${current(scope)} and d.source_id=${id} and d.source_version=${version}`.execute(db)
