@@ -9,6 +9,7 @@ import { createServer as secureServer } from 'node:https'
 import { connect as tunnel } from 'node:net'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { chromium, webkit } from 'playwright-core'
 import { connect } from '@prism/db'
 import { sql } from 'kysely'
 import { startApi } from '../../apps/api/src/start.ts'
@@ -84,7 +85,31 @@ function faultControl() {
   }
 }
 
-export async function startPreview(browser) {
+export const engine = process.env.P2_BROWSER || 'chromium'
+
+export async function launchPreview() {
+  assert(['chromium', 'webkit'].includes(engine))
+  const downloadsPath = join(homedir(), '.prismagent', 'p2web', 'downloads')
+  await mkdir(downloadsPath, { recursive: true, mode: 0o700 })
+  const browser = await (engine === 'webkit' ? webkit : chromium).launch({
+    downloadsPath, executablePath: engine === 'chromium' ? process.env.CHROMIUM_EXECUTABLE : undefined,
+  })
+  try {
+    const preview = await startPreview(browser)
+    console.log([engine, browser.version(), 'MySQL', preview.mysqlVersion, 'Node', process.version].join(' '))
+    return {
+      ...preview,
+      async close() {
+        try { await browser.close() } finally { await preview.close() }
+      },
+    }
+  } catch (error) {
+    await browser.close()
+    throw error
+  }
+}
+
+async function startPreview(browser) {
   const dir = join(homedir(), '.prismagent', 'p2web')
   await mkdir(dir, { mode: 0o700, recursive: true })
   const run = await mkdtemp(join(dir, 't13-'))
@@ -98,11 +123,13 @@ export async function startPreview(browser) {
     P1_DB_NAME: 'prism_p1_beta', P1_DB_PORT: process.env.P1_DB_PORT ?? '33084', P2_CONTROL_FILE: control,
     P2_TRUSTED_PROXY: '127.0.0.1', P2_LEGACY_ORIGIN: 'https://legacy.prism.test',
   }
+  let mysqlVersion
   const db = connect(env)
   try {
     const { rows: [mysql] } = await sql`select version() as version`.execute(db)
     assert.match(mysql.version, /^8\.4\./)
     await migrateIsolation(db)
+    mysqlVersion = mysql.version
     env.P2_JOURNAL_DIR = await directory(db)
   } finally { await db.destroy() }
 
@@ -136,7 +163,7 @@ export async function startPreview(browser) {
   try { await start() } catch (error) { await close(pages); throw error }
 
   return {
-    origin, run, faults,
+    origin, run, faults, mysqlVersion,
     async guest(index, { width, height, hasTouch }) {
       const proxy = await localProxy(host, port, index)
       const context = await browser.newContext({ viewport: { width, height }, hasTouch, isMobile: hasTouch,
@@ -151,7 +178,9 @@ export async function startPreview(browser) {
       const finish = async () => { await context.close(); await proxy.close() }
       try {
         await page.goto(origin + '/#/p1')
-        await page.getByLabel('邀请凭证').fill(invites[index])
+        const invitation = page.getByLabel('邀请凭证')
+        await invitation.waitFor()
+        await invitation.fill(invites[index]).catch(() => { throw new Error('无法填写本机临时邀请凭证') })
         // WebKit on Linux can report zero maxTouchPoints in a touch context.
         // Observe the trusted touch event delivered by the engine itself.
         const contact = hasTouch && await page.evaluateHandle(() => {

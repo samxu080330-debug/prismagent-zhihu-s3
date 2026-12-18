@@ -1,34 +1,27 @@
-// Use a dedicated local apps/compose.yaml MySQL 8.4 instance with its init SQL.
-// node scripts/build-pages.mjs && node --test web/tests/p2-pages.mjs
-// P2_BROWSER=webkit runs the same twenty paths. P2_CAPTURE=1 keeps private screenshots.
+// From the repository root, use a dedicated MySQL 8.4 from apps/compose.yaml
+// with all init SQL and point P1_DB_PORT at its loopback port. Use the pinned
+// playwright-core browser, or CHROMIUM_EXECUTABLE for the local Chromium.
+//   node scripts/build-pages.mjs
+//   npm run test:p2:pages && npm run test:p2:lifecycle
+// Repeat with P2_BROWSER=webkit. Only one preview may use this database at once.
+// The fake providers and temporary access list are local. P2_CAPTURE=1 retains
+// screenshots under ~/.prismagent/p2web. No browser artifacts are uploaded.
 import assert from 'node:assert/strict'
-import { mkdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { chromium, webkit } from 'playwright-core'
 import { actions, isolated } from './p2-actions.mjs'
-import { matrix, scenarios, startPreview } from './p2-preview.mjs'
+import { engine, launchPreview, matrix, scenarios } from './p2-preview.mjs'
 import { paths } from './p2-paths.mjs'
 
-let browser, preview, observer
-const engine = process.env.P2_BROWSER || 'chromium'
+let preview, observer
 before(async () => {
-  assert(['chromium', 'webkit'].includes(engine))
-  const downloadsPath = join(homedir(), '.prismagent', 'p2web', 'downloads')
-  await mkdir(downloadsPath, { recursive: true, mode: 0o700 })
-  browser = await (engine === 'webkit' ? webkit : chromium).launch({
-    downloadsPath, executablePath: engine === 'chromium' ? process.env.CHROMIUM_EXECUTABLE : undefined,
-  })
-  preview = await startPreview(browser)
+  preview = await launchPreview()
   observer = await preview.guest(matrix.cases, matrix.viewports[0])
   await observer.page.goto(preview.origin + '/api/p1/access')
 })
 
 after(async () => {
-  await observer?.finish()
-  await browser?.close()
-  await preview?.close()
+  try { await observer?.finish() } finally { await preview?.close() }
 })
 
 let index = 0

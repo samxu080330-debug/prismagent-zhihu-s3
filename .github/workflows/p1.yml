@@ -114,5 +114,7 @@ jobs:
       - run: node scripts/build-pages.mjs
       - name: T13 decision paths on the published build (offline providers)
         run: npm run test:p2:pages
+      - name: Check access expiry, export and deletion after concurrent changes
+        run: npm run test:p2:lifecycle
       - if: always()
         run: docker compose -f apps/compose.yaml down --volumes
