@@ -242,7 +242,7 @@ it('AT-REVISE-NOTE 跳过最后一条后，来源和可改答入口指回仍在�
   expect(await revise(f, '有一周空档', '跳过', true)).toBeUndefined()
 }, 30_000)
 
-it('AT-REVISE-NOTE 旧库无事件时保留来源不明的段落，并明确提醒本人复核', async () => {
+it('AT-REVISE-NOTE 旧库无事件时不沿用无法核实的段落，并明确提醒本人复核', async () => {
   const f = await openMatter(scenes[0])
   noteEveryAnswer()
   await answer(f, '前期要加班')
@@ -253,7 +253,7 @@ it('AT-REVISE-NOTE 旧库无事件时保留来源不明的段落，并明确提�
     sql.exec('DELETE FROM event_log')
     sql.exec('UPDATE matter_state SET event_floor_seq=seq_high+1')
   })
-  expect(await revise(f, '前期要加班', '跳过', true)).toBe('前期要加班；前期要加班两个月')
+  expect(await revise(f, '前期要加班', '跳过', true)).toBe('前期要加班两个月')
   expect((await f.snapshot()).messages.some(m => m.kind === 'note' && m.text.includes('复核'))).toBe(true)
 }, 30_000)
 
@@ -279,7 +279,7 @@ it('AT-REVISE-NOTE 改题后仍带有旧题背景，更正新题的相似回答�
   expect((await f.snapshot()).knownNotes?.limit).toMatchObject({ source: original, carriedFromTopicRevision: 1 })
 }, 30_000)
 
-it('AT-REVISE-NOTE 日志重置后从快照还原末段来源，多段来源不明时保留其余段落', async () => {
+it('AT-REVISE-NOTE 日志重置后从快照还原末段来源，无法核实的段落留在对话供复核', async () => {
   const f = await openMatter(scenes[0])
   noteEveryAnswer()
   await answer(f, 'A；B')
@@ -290,7 +290,8 @@ it('AT-REVISE-NOTE 日志重置后从快照还原末段来源，多段来源不�
     resetMatterEvents(sql, f.id, projectMatter(sql, f.id, 0))
   })
   await answer(f, 'D')
-  expect(await revise(f, 'C', '跳过', true)).toBe('A；B；D')
+  expect(await revise(f, 'C', '跳过', true)).toBe('D')
+  expect((await f.snapshot()).messages.some(m => m.role === 'user' && m.text === 'A；B')).toBe(true)
 }, 30_000)
 
 it('AT-REVISE-NOTE 清理全部事件后，仍能撤回改写过的多段旧值，保留相邻回答', async () => {
