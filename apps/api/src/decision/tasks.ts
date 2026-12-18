@@ -8,7 +8,7 @@ import { digest } from '@prism/agent-core/run-store'
 import type { DecisionCommand, DecisionReceipt, Job, Plan, Research, Source } from '@prism/contracts/decision'
 import { mysqlRunStore, withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
 import {
-  changes, experiment, expertProtocol, gate, profile, requireState, research, review, version,
+  canExplain, changes, experiment, expertProtocol, gate, profile, requireState, research, review, version,
   type Output, type Role,
 } from '@prism/decision'
 import { offlineModel } from './model.ts'
@@ -73,7 +73,7 @@ export function preflight(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionReposit
   const approval='research' in c ? c.research:undefined
   requireFeature(env,!!approval)
   if (c.purpose==='profile') requireState(status.ready)
-  if (c.purpose==='experiment') requireState(s.scenarios.some(x=>x.id===c.scenarioId && !x.readOnly && x.result.some(r=>r.lines.length)))
+  if (c.purpose==='experiment') requireState(s.scenarios.some(x=>x.id===c.scenarioId && canExplain(x)))
   if (c.purpose==='changes') requireState(s.comparison?.id===c.comparisonId && s.comparison.diffs.length)
   return approval
 }
@@ -327,7 +327,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
         !run.budget.frozen && !pending.length && !run.latest && !run.budget.money.pending && !run.budget.money.reserved &&
         (role==='profile' && roles.length===2 && gate(scope,s.config,repo.latest).ready ||
          role==='review' && s.board?.runId===runId && gate(scope,s.config,repo.latest).ready && await materialsCurrent(repo,scope,runId) ||
-         role==='experiment' && s.scenarios.some(x=>x.id===job.targetId && !x.readOnly) ||
+         role==='experiment' && s.scenarios.some(x=>x.id===job.targetId && canExplain(x)) ||
          role==='changes' && s.comparison?.runId===runId && s.comparison.authorized && s.comparison.id===job.targetId)
       if (!permitted || run.origin.kind!=='user') {
         await runs.expire(due,'blocked_version')

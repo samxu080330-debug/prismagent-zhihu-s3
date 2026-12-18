@@ -1,7 +1,7 @@
 import type { RunRecord } from '@prism/agent-core'
 import type { Decision, DecisionCommand, DecisionReceipt, Source } from '@prism/contracts/decision'
 import { withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
-import { blank, calculate, gate, parseDecision, requireState } from '@prism/decision'
+import { blank, calculate, canExplain, gate, parseDecision, requireState } from '@prism/decision'
 import { claimChecker } from '@prism/verify'
 import { readMaterial } from '../adapters/materials.ts'
 import { manual } from './manual.ts'
@@ -46,7 +46,8 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
     run.grantVersion!==r.grantVersion || staleBoard && s.board?.runId===run.runId))
     task.status='stale'
   return {
-    enabled:enabled(env),config,gate:readiness,values,corrections,scenarios,draft,comparison,research,task,
+    enabled:enabled(env),config,gate:readiness,values,corrections,draft,comparison,research,task,
+    scenarios:scenarios.map(x=>canExplain(x)?x:{...x,readOnly:true,explanation:undefined}),
     board:staleBoard?undefined:s.board,result:config && !readiness.stale?calculate(config,values):[],
     references:await r.references(),versions:await r.versions(),history:await r.history(),
   }
