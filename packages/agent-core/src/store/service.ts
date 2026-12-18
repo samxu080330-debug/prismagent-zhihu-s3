@@ -18,16 +18,18 @@ function current(s: Locked, scope: Scope) {
 }
 
 // 即使上游传入了带更多字段的对象，也只允许计量白名单进入存档和冲突记录。
-function meter({ provider, billingAccountRef, inputTokens, inputLimit, maxTokens, quote }: ModelCall): ModelCall {
+function meter({ provider, billingAccountRef, inputTokens, inputLimit, maxTokens, quote, tool }: ModelCall): ModelCall {
   const { version, period, miss, hit, output } = quote
-  return { provider, billingAccountRef, inputTokens, inputLimit, maxTokens, quote: { version, period, miss, hit, output } }
+  return { provider, billingAccountRef, inputTokens, inputLimit, maxTokens,
+    ...(tool && {tool:{name:tool.name,maxCostMicros:tool.maxCostMicros}}), quote: { version, period, miss, hit, output } }
 }
 function invoice(receipt: Receipt | null): Receipt | null {
   if (!receipt) return null
   const { provider, billingAccountRef, providerRequestId, usage } = receipt
   const { inputMissTokens, inputHitTokens, outputTokens } = usage
   return {
-    provider, billingAccountRef, ...(providerRequestId !== undefined && { providerRequestId }),
+    provider, billingAccountRef, ...(receipt.toolCostMicros !== undefined && {toolCostMicros:receipt.toolCostMicros}),
+    ...(providerRequestId !== undefined && { providerRequestId }),
     usage: { inputMissTokens, inputHitTokens, outputTokens },
   }
 }
@@ -93,7 +95,13 @@ function reserveAttempt(s: Locked, changes: ChangeSet, input: BeginAttempt): Beg
   const { guard, runId, call } = input
   if (!permitted(s, r, guard)) return { kind: 'denied', reason: 'permission' }
   const isChat = r.budget.profile.mode === 'chat'
-  const aux = isChat && auxKeys[input.step - 101], direct = isChat && !aux && input.logicalKey === 'chat-direct-' + r.step
+  const tool = call.tool
+  if (tool) {
+    const pin = r.notes.find(n => n.callId === 'task-pin')
+    if (isChat || input.step < 201 || input.step > 600 || !Number.isInteger(input.step) || !pin ||
+        !JSON.parse(pin.text).readTools?.includes(tool.name)) return {kind:'denied',reason:'permission'}
+  }
+  const aux = tool ? 'read-' + input.step : isChat && auxKeys[input.step - 101], direct = isChat && !aux && input.logicalKey === 'chat-direct-' + r.step
   const logicalKey = aux || (direct ? 'chat-direct-' : 'model-') + r.step
   if ((!aux && input.step !== r.step) || (input.logicalKey && logicalKey !== input.logicalKey)
     || (!isChat && input.logicalKey)) return { kind: 'denied', reason: 'conflict' }
@@ -105,6 +113,7 @@ function reserveAttempt(s: Locked, changes: ChangeSet, input: BeginAttempt): Beg
     return { kind: 'replay', charge: old.charge }
   }
   if (s.frozen) return { kind: 'denied', reason: 'frozen' }
+  if (!isChat && (s.inFlight ?? 0) >= (tool ? 2 : 1)) return {kind:'denied',reason:'conflict'}
   if (call.provider.length > 100 || call.billingAccountRef.length > 128) return { kind: 'denied', reason: 'input' }
   // 补票会把 pending 改为 settled，不得连同“结果不明”的业务裁定一起改掉。
   if (s.runHasMissingReceipt && (isChat || !r.plan.length)) {
