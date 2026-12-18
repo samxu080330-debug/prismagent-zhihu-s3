@@ -159,11 +159,13 @@ export function annotate(s:State, command:Extract<DecisionCommand,{kind:'decisio
     node.choice = command.action
     if (command.action === 'supplement') node.supplement = command.text
     if (command.action === 'reject') {
-      for (const child of nodes.filter(x => x.basis.includes(node.id))) {
+      const invalid = new Set([node.id])
+      // 各层只允许引用已生成的上一层，按依赖顺序撤下所有下游选择。
+      for (const child of nodes) if (invalid.has(child.id) || child.basis.some(k=>invalid.has(k))) {
+        invalid.add(child.id)
         child.selectable = false
         delete child.selected
       }
-      node.selectable = false
     }
   }
 }

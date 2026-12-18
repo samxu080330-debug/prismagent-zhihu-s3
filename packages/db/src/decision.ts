@@ -97,7 +97,7 @@ export async function decisionData(tx:Db, owner_id:string, matter_id:string) {
 export async function withDecision<T>(db:Db, session:Session, scope:Scope, checks:DecisionChecks,
   fn:(repo:DecisionRepository)=>Promise<T>) {
   try {
-    return await db.transaction().setIsolationLevel('read committed').execute(async tx => {
+    const apply = async (tx:Parameters<typeof transactionRuns>[0]) => {
       const owner_id = await owner(tx,session,true)
       if (owner_id !== scope.userId) reject('not_found')
       const matter_id = identifier(scope.matterId), topic = scope.topicRevision
@@ -105,7 +105,9 @@ export async function withDecision<T>(db:Db, session:Session, scope:Scope, check
       if (row && row.topic !== topic) reject('conflict')
       await checks.assertReadable?.(tx,owner_id,matter_id)
       return fn(await repository(tx,session,{owner_id,matter_id,topic},row?.version ?? 0,checks))
-    })
+    }
+    return db.isTransaction ? await apply(db as Parameters<typeof transactionRuns>[0])
+      : await db.transaction().setIsolationLevel('read committed').execute(apply)
   } catch (e) {
     if (['ER_DUP_ENTRY','ER_LOCK_DEADLOCK'].includes((e as NodeJS.ErrnoException).code ?? '')) throw new DataError('conflict')
     throw e
@@ -145,6 +147,7 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
   const runs = transactionRuns(tx,session)
   return {
     version,state,latest,versions,runs,grantVersion:grant?.version ?? 0,
+    read<T>(query:(db:Db)=>Promise<T>) { return query(tx) },
     writable:() => checks.assertWritable?.(tx,owner_id,matter_id),
     async open(id:string,text:string) {
       if (version || topic !== 1) reject('conflict')
