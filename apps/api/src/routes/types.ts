@@ -20,6 +20,8 @@ export interface Safety {
   sweep?(db:Db):Promise<void>
 }
 export interface ApiOptions {
+  metrics?:{ acquire?(ms:number):void, slot?(sample:import('../isolation/admission.ts').SlotSample):void }
+  decision?:import('../decision/types.ts').Options
   safety?:Safety
   sweep?(db:Db):Promise<void>
   origin?:string
@@ -30,7 +32,7 @@ export interface ApiOptions {
   ownsTask?(run:RunRecord):boolean
   claimChecker?:ClaimChecker
   originals?(ctx:Context & {signal:AbortSignal,permission:unknown}):Promise<Original[]>
-  modelFor?(ctx:ModelContext):Model
+  modelFor?(ctx:ModelContext):Model|undefined
   beforeModel?(ctx:ModelContext):Promise<void>
   blockedVersions?:readonly string[]
   sweepMs?:number

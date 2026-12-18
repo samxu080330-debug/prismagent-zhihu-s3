@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { advance, blank, citedMessage, commandBody, matterUrl, request } from '../src/p1/client.ts'
+import { advance, blank, citedMessage, commandBody, matterUrl, request, transientAnswer } from '../src/p1/client.ts'
 
 test('同源前缀和事项白名单隔离旧站与其他地址，默认不授予记忆和任务权限', async () => {
   assert.equal(matterUrl('ab-c_1'), '/api/p1/matters/ab-c_1')
@@ -44,4 +44,20 @@ test('同键重试只发初始请求，不替换为新快照版本，也不能�
   assert.equal(commandBody(now, 'chat', 'req', { text: '原话' }, body), body)
   assert.throws(() => commandBody(now, 'edit', 'req', { text: '原话' }, body), { status: 409 })
   assert.throws(() => commandBody(now, 'chat', 'req', { text: '不同' }, body), { status: 409 })
+})
+
+test('本页只临时保留本轮终答，不复活已持久化、已撤权、跨题、已改版或取消的回复', () => {
+  const before = { ...blank('m'), version: 2 }
+  const message = { id: 'q', version: 1, text: '资料' }
+  const after = { ...before, version: 3, messages: [message] }
+  const answer = { requestId: 'q', source: 'program', reply: { name: 'answer' }, citations: [] }
+  assert.equal(transientAnswer(before, after, 'q', answer), answer)
+  const model = { ...answer, source: 'model', citations: [{ kind: 'message', messageId: 'q', version: 1, allowed: true, quote: '资', start: 0, end: 1 }] }
+  assert.equal(transientAnswer(before, after, 'q', model), model)
+  for (const changes of [{ answers: [model] }, { version: 4 }, { topic: 2 }, { matterId: 'x' },
+    { messages: [{ ...message, text: '其他' }] }, { messages: [{ ...message, version: 2 }] }, { consentVersion: 7 }])
+    assert.equal(transientAnswer(before, { ...after, ...changes }, 'q', model), undefined)
+  for (const changes of [{ source: 'cancelled' }, { source: 'stale' }, { requestId: 'x' },
+    { citations: [{ kind: 'memory', allowed: true }] }, { citations: [{ kind: 'source', local: false, allowed: true }] }])
+    assert.equal(transientAnswer(before, after, 'q', { ...model, ...changes }), undefined)
 })

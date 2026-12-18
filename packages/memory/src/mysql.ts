@@ -1,5 +1,7 @@
+import { closure } from './erase.ts'
+import { withdraw } from './weights.ts'
 import { sql, type RawBuilder } from 'kysely'
-import { DataError, type Db, type Session } from '@prism/db'
+import { DataError, isolation, checkGate, type Db, type Session } from '@prism/db'
 import { memoryFor, type Invalidate } from './index.ts'
 import { empty, validateBinding, type Binding, type Driver, type State, type Tx } from './store.ts'
 
@@ -125,6 +127,8 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
           .select('p.owner_id').where('s.token_hash', '=', tokenHash).forUpdate().executeTakeFirst()
         if (!owner) throw new DataError('unauthenticated')
         const { owner_id } = owner
+        const gate = isolation(db)
+        if (gate) checkGate(gate,owner_id,scope.matterId,write)
         const scoped = { owner_id, matter_id: scope.matterId, topic: scope.topic }
         const matter = await trx.selectFrom('matter').select('version').where(e => e.and(scoped)).forUpdate().executeTakeFirst()
         if (!matter) throw new DataError('not_found')
@@ -151,6 +155,7 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
           },
         })
         if (before) await persist(trx, key, before, state)
+        if (gate) checkGate(gate,owner_id,scope.matterId,write)
         return structuredClone(result)
       }
       return db.isTransaction ? apply(db) : db.transaction().setIsolationLevel('read committed').execute(apply)
@@ -160,3 +165,40 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
 
 export const mysqlMemory = (db: Db, session: Session, binding: Binding, hook?: Invalidate) =>
   memoryFor(mysqlDriver(db, session, binding), hook)
+
+// Operations only. The caller has locked the owner and sealed the matter.
+// Remove transitive copies, including archives made in a different matter
+// and all revisions of the affected series. Independent decisions survive.
+export async function purgeMemory(db: Db, owner_id: string, matterId: string) {
+  if (!db.isTransaction) throw new Error('need_owner_transaction')
+  const { rows } = await sql<Key>`select owner_id, domain_id, purpose_id from memory_head
+    where owner_id=${owner_id} order by domain_id, purpose_id for update`.execute(db)
+  const removed: string[] = []
+  const local = (row: { scope: { matterId: string } }) => row.scope.matterId === matterId
+  for (const key of rows) {
+    const old = await load(db, key)
+    const next = structuredClone(old)
+    const facts = closure(old.facts, new Set(old.facts.filter(local).map(f => f.rootId)))
+    const ids = new Set(facts.map(f => f.id))
+    const series = new Set(old.decisions.filter(d => local(d) || d.factIds.some(id => ids.has(id))).map(d => d.id))
+    const decisions = old.decisions.filter(d => series.has(d.id)).map(({ id,revision }) => ({ id,revision }))
+    next.grants = next.grants.filter(g => !local(g))
+    next.outbox = next.outbox.filter(e => !local(e))
+    next.erasures = next.erasures.filter(e => !local(e))
+    if (!ids.size && !decisions.length && next.grants.length === old.grants.length &&
+        next.outbox.length === old.outbox.length && next.erasures.length === old.erasures.length) continue
+    next.facts = next.facts.filter(f => !ids.has(f.id))
+    next.decisions = next.decisions.filter(d => !series.has(d.id))
+    next.version++
+    next.tick++
+    withdraw(next.profiles, {
+      eventId: '', owner: owner_id, domain: key.domain_id, purpose: key.purpose_id,
+      scope: { matterId, topic: 1 }, reason: 'delete', consentVersion: next.version, targets: [],
+      factIds: [...ids], decisions,
+    })
+    for (const p of next.profiles) if (p.pending && local(p.pending)) p.pending = null
+    await persist(db, key, old, next)
+    removed.push(...ids)
+  }
+  return removed
+}

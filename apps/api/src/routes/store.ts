@@ -1,5 +1,5 @@
 import { sql } from 'kysely'
-import { changeMatter, DataError, mysqlRunStore, readMatter, type Db, type Session } from '@prism/db'
+import { checkGate, isolation, touch, changeMatter, DataError, mysqlRunStore, readMatter, type Db, type Session } from '@prism/db'
 import { digest, identifier } from '@prism/agent-core/run-store'
 import type { Scope } from '@prism/agent-core'
 import { fail, type CommandContext, type Context } from './types.ts'
@@ -34,18 +34,26 @@ export async function receipt(ctx:CommandContext,tx = ctx.db) {
 export async function authorize(tx:Db,ctx:CommandContext,opening=false,ignoreVersion=false) {
   const {scope:s,session,command:c} = ctx
   if (await userId(tx,session,true) !== s.userId) throw new DataError('unauthenticated')
+  const gate = isolation(tx)
+  if (gate) checkGate(gate,s.userId,s.matterId,!ignoreVersion)
   if (await receipt(ctx,tx)) throw new DataError('conflict')
   const matter = await tx.selectFrom('matter').select(['topic','version']).where('owner_id','=',s.userId)
     .where('matter_id','=',s.matterId).forUpdate().executeTakeFirst()
   if (!matter) {
     if (!opening || c.topic !== 1 || c.expectedVersion !== 0) throw new DataError('not_found')
   } else if (matter.topic !== s.topicRevision || !ignoreVersion && matter.version !== c.expectedVersion) throw new DataError('conflict')
+  return matter
 }
 export async function acknowledge(tx:Db,ctx:CommandContext,runId?:string) {
   const {scope:s,command:c} = ctx
   const {version} = await tx.selectFrom('matter').select('version').where(e=>e.and(key(s))).executeTakeFirstOrThrow()
   await tx.insertInto('request_receipt').values({...key(s),request_id:c.requestId,digest:requestDigest(ctx),version}).execute()
   if (runId) await sql`insert into run_request (owner_id,request_id,run_id) values (${s.userId},${c.requestId},${runId})`.execute(tx)
+  const gate = isolation(tx)
+  if (gate) {
+    await touch(tx,s.userId,s.matterId)
+    checkGate(gate,s.userId,s.matterId,c.kind !== 'chat_cancel' && c.kind !== 'task_cancel')
+  }
   return {version,requestId:c.requestId}
 }
 export function text(input:unknown,limit=4000) {
@@ -56,9 +64,13 @@ export async function writeMessage(tx:Db,ctx:CommandContext) {
   const {command:c,scope:{matterId},session} = ctx
   const message = {matterId,messageId:c.requestId,text:text(c.text)}
   const version = {topic:c.topic,expectedVersion:c.expectedVersion}
+  if (c.kind === 'edit' && (typeof c.messageId !== 'string' || !Number.isSafeInteger(c.sourceVersion) ||
+    (c.sourceVersion as number) < 1)) fail(400,'invalid')
+  const existing = c.expectedVersion > 0 || await tx.selectFrom('matter').select('version')
+    .where(e=>e.and(key(ctx.scope))).executeTakeFirst()
   return changeMatter(tx,session,internal('message',c.requestId), c.kind === 'edit' ?
-    {...message,...version,kind:'edit',messageId:identifier(String(c.messageId)),sourceVersion:Number(c.sourceVersion)}
-    : c.expectedVersion ? {...message,...version,kind:'append'} : {...message,kind:'open'})
+    {...message,...version,kind:'edit',messageId:identifier(c.messageId as string),sourceVersion:c.sourceVersion as number}
+    : existing ? {...message,...version,kind:'append'} : {...message,kind:'open'})
 }
 export const read = ({db,session,scope}:Context) => readMatter(db,session,scope.matterId)
 export async function runFor(ctx:CommandContext) {

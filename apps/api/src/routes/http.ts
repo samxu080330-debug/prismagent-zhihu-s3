@@ -2,10 +2,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { uniqueKeys } from '@prism/agent-core'
 import { digest, identifier } from '@prism/agent-core/run-store'
 import type { Db } from '@prism/db'
+import type { Boundary } from '../isolation/server.ts'
 import { sessionFor } from '../session/index.ts'
 import { commands } from './commands.ts'
 import { userId } from './store.ts'
-import { fail, type ApiOptions, type Command, type Context, type Event } from './types.ts'
+import { fail, features, type ApiOptions, type Command, type Context, type Event } from './types.ts'
 
 async function body(req:IncomingMessage,turn:boolean) {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') fail(400,'invalid')
@@ -34,7 +35,7 @@ function json(res:ServerResponse,status:number,result:unknown) {
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'}).end(JSON.stringify(result))
 }
 function rejected(res:ServerResponse,err:unknown) {
-  const e = err as Error & {statusCode?:number,retryAfter?:number,task?:unknown}
+  const e = (err instanceof Error ? err : new Error('unavailable')) as Error & {statusCode?:number,retryAfter?:number,task?:unknown}
   const known:Record<string,number> = {invalid:400,unauthenticated:401,permission:403,not_found:404,conflict:409,
     expired:409,stale:409,stale_version:409,source_unavailable:409,grant_mismatch:409,stale_index:409}
   const status = e?.statusCode ?? (e instanceof RangeError ? 400 : Object.hasOwn(known,e?.message) ? known[e.message] : 503)
@@ -44,10 +45,11 @@ function rejected(res:ServerResponse,err:unknown) {
   json(res,status,{error,...(error === 'migration_required' && {task:e.task})})
 }
 const stream = ({scope,session}:Context) => digest([scope,session.tokenHash])
-export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
+export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:Boundary) {
   const clients = new Map<string,Set<ServerResponse>>()
   let seq = 0, stopped = false
   function emit(ctx:Context,event:Event,only?:ServerResponse) {
+    if (boundary && !boundary.canPublish(ctx.scope)) return
     const receivers = only ? [only] : clients.get(stream(ctx))
     if (!receivers) return
     const payload = JSON.stringify({...event,matterId:ctx.scope.matterId,seq:++seq})
@@ -56,7 +58,7 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       else if (!res.destroyed) res.write('id: '+seq+'\ndata: '+payload+'\n\n')
     }
   }
-  function subscribe(ctx:Context,req:IncomingMessage,res:ServerResponse) {
+  function subscribe(ctx:Context,req:IncomingMessage,res:ServerResponse,current?:()=>boolean) {
     const key = stream(ctx)
     const set = clients.get(key) ?? new Set<ServerResponse>()
     set.add(res)
@@ -64,7 +66,10 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
     res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','X-Accel-Buffering':'no'})
     res.write(': connected\n\n')
     if (req.headers['last-event-id']) emit(ctx,{type:'refresh'},res)
-    const keep = setInterval(()=>res.write(': alive\n\n'),15_000).unref()
+    const keep = setInterval(()=>{
+      if (current && !current()) res.end()
+      else res.write(': alive\n\n')
+    },15_000).unref()
     res.on('close',()=>{
       clearInterval(keep)
       set.delete(res)
@@ -72,6 +77,10 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
     })
   }
   const service = commands(db,env,options,emit)
+  function createSession(req:IncomingMessage) {
+    const local = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?$/.test(options.origin ?? 'http://'+req.headers.host)
+    return sessionFor(db,req.headers.cookie,!local,true,()=>service.newSession?.(req))
+  }
   async function handle(req:IncomingMessage,res:ServerResponse) {
     res.setHeader('Cache-Control','no-store')
     res.setHeader('X-Content-Type-Options','nosniff')
@@ -79,21 +88,25 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       if (stopped) fail(503,'unavailable')
       const site = req.headers['sec-fetch-site'], origin = req.headers.origin
       if (site && site !== 'same-origin' && site !== 'none' || origin && origin !== (options.origin ?? 'http://'+req.headers.host)) fail(403,'permission')
-      if (req.method === 'POST' && req.url === '/api/p1/session') {
+      const verified = await boundary?.open(req,res)
+      if (verified === 'handled') return
+      if (!boundary && req.method === 'POST' && req.url === '/api/p1/session') {
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) fail(400,'invalid')
         if (options.safety?.allow && !await options.safety.allow(req)) fail(403,'permission')
-        const {setCookie} = await sessionFor(db,req.headers.cookie,false)
+        const {setCookie} = await createSession(req)
         if (setCookie) res.setHeader('Set-Cookie',setCookie)
         res.writeHead(204).end()
         return
       }
       const match = /^\/api\/p1\/matters\/([\w-]{1,64})(?:\/(commands|turns|events|task\/([\w-]{1,64})))?$/.exec(req.url ?? '')
-      if (!match) fail(404,'not_found')
-      const [,matterId,action,task] = match
+      const flags = req.url === '/api/p1/features'
+      if (!match && !flags) fail(404,'not_found')
+      const [,matterId,action,task] = match ?? []
       const post = action === 'commands' || action === 'turns'
       if (req.method !== (post ? 'POST' : 'GET')) fail(404,'not_found')
-      const {session} = await sessionFor(db,req.headers.cookie,false,false)
+      const session = verified ?? (await sessionFor(db,req.headers.cookie,false,false)).session
       if (options.safety?.allow && !await options.safety.allow(req,session)) fail(403,'permission')
+      if (flags) return json(res,200,features(env))
       const owner = await userId(db,session)
       const command = post && await body(req,action === 'turns')
       const current = await db.selectFrom('matter').select('topic').where('owner_id','=',owner).where('matter_id','=',matterId).executeTakeFirst()
@@ -101,9 +114,11 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       const ctx = {db,scope,session}
       await options.safety?.check?.(db,scope)
       if (command && command.topic !== undefined && command.topic !== scope.topicRevision) fail(409,'conflict')
-      if (action === 'events') return subscribe(ctx,req,res)
+      const valid = boundary?.observe(scope,res,action === 'events',service.abort)
+      if (action === 'events') return subscribe(ctx,req,res,valid)
       const result = command ? await service.submit(ctx,req,command) : task ?
         await service.inspect(ctx,task) : await service.snapshot(ctx)
+      if (valid && !valid()) fail(404,'not_found')
       json(res,200,result)
     } catch (error) {
       req.resume()
@@ -111,17 +126,21 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
     }
   }
   let pending:Promise<void>|undefined
-  function sweep() {
-    return pending ??= service.sweep().finally(()=>{pending=undefined})
+  function sweep(background=false) {
+    const run = () => service.sweep(background)
+    return pending ??= (boundary ? boundary.context(run) : run()).finally(()=>{pending=undefined})
   }
   const interval = options.sweepMs === 0 ? undefined : setInterval(()=>{
     void sweep().catch(()=>console.error('任务回收失败，下次扫描重试'))
   },options.sweepMs ?? 60_000).unref()
-  return {handle,sweep,async close() {
-    stopped = true
-    clearInterval(interval)
-    for (const set of clients.values()) for (const res of set) res.end()
-    service.close()
-    await pending?.catch(()=>{})
-  }}
+  return {handle:boundary ? (req:IncomingMessage,res:ServerResponse)=>boundary.context(()=>handle(req,res)) : handle,
+    sweep,session:createSession,async close() {
+      stopped = true
+      clearInterval(interval)
+      for (const set of clients.values()) for (const res of set) res.end()
+      const closing = service.close()
+      boundary?.close()
+      await closing
+      await pending?.catch(()=>{})
+    }}
 }
