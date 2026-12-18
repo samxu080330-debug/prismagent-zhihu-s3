@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import type { Scope } from '@prism/agent-core'
 import type { DecisionCommand, DecisionReceipt } from '@prism/contracts/decision'
 import type { DecisionRepository, DecisionRecord } from '@prism/db'
-import { adjust, annotate, compare, configure, freeze, gate, requireState, undo } from '@prism/decision'
+import { adjust, annotate, compare, configure, currentDraft, freeze, gate, requireState, undo } from '@prism/decision'
 
 export type Manual = Exclude<DecisionCommand,{kind:'decision_run'|'decision_resume'|'decision_cancel'}>
 
@@ -87,7 +87,8 @@ export async function manual(repo:DecisionRepository,s:DecisionRecord,c:Manual,s
     case 'decision_compare': {
       const versions = await repo.versions()
       const chosen = (id:string)=>requireState(versions.find(x=>x.id===id))
-      s.comparison=compare(chosen(c.leftId),chosen(c.rightId),create())
+      if (c.rightId==='current') requireState(!status.stale)
+      s.comparison=compare(chosen(c.leftId),c.rightId==='current'?currentDraft(s):chosen(c.rightId),create())
       break
     }
     case 'decision_classify': {

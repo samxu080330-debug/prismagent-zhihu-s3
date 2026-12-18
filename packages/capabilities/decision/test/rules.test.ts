@@ -74,3 +74,38 @@ test('命令只接受结构明确的本人输入',()=>{
     {kind:'decision_run',purpose:'changes',authorize:false},
   ]) assert.throws(()=>parseDecision({...valid,...bad}))
 })
+
+test('未取值、未选中、同名选项与 Unicode 文本按各自所属的条件和路线逐项比较',()=>{
+  const s=blank()
+  const c=structuredClone(scenarios[0].config)
+  c.conditions[1].options=[...c.conditions[0].options]
+  configure(s,c)
+  const draft={stance:'待核实',reason:'',next:'',declined:false}
+  const old:Version={...freeze(s,'before'),draft,number:1}
+  const changed:Version={...freeze(s,'after'),draft,number:2}
+  const diff=()=>compare(old,changed,'view').diffs
+  assert.deepEqual(diff(),[])
+  const [a,b]=changed.config.conditions
+  b.options[1]='一周后再看 🧭'
+  assert.deepEqual(diff().map(d=>[d.before,d.after]),[[a.options[1],b.options[1]]])
+  assert.ok(diff()[0].field.includes(b.label))
+  assert.ok(!diff()[0].field.includes(a.label))
+  assert.equal(changed.values[1].value,null)
+  b.options[1]=a.options[1]
+  b.reasonIds=[...a.reasonIds]
+  assert.deepEqual(diff().map(d=>!!d.after),[false,true])
+  assert.ok(diff().every(d=>d.field.includes(b.label) && d.field.includes('关联理由')))
+  b.reasonIds=[...old.config.conditions[1].reasonIds]
+  const effects=a.effects!
+  effects[0].values[0]=null
+  effects[1].values[0]='against'
+  assert.equal(diff().length,2)
+  assert.deepEqual(diff().map(d=>d.after),['未知','不利'])
+  for (const [i,item] of diff().entries()) {
+    const route=c.routes.find(r=>r.id===effects[i].routeId)!
+    assert.ok(item.field.includes(route.label) && item.field.includes(a.label) && item.field.includes(a.options[0]))
+  }
+  a.effects=effects.slice(1)
+  assert.ok(diff().some(d=>d.after===null && d.before==='有利'))
+  assert.equal(old.config.conditions[0].effects?.[0].values[0],'favor')
+})

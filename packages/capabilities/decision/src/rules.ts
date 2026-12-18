@@ -110,25 +110,47 @@ export function freeze(s:State,id:string):FrozenDecision {
   return structuredClone({id,ruleVersion,config,values:s.values,result,readOnly:false})
 }
 
+// 临时右端沿用当前输入、规则和本人草稿，不分配版本号，也不写版本表。
+export function currentDraft(s:State):Version {
+  const config=requireState(s.config)
+  return {id:'current',number:0,draft:requireState(s.draft),config,values:s.values,
+    ruleVersion,result:calculate(config,s.values),readOnly:false}
+}
+
 function fields(v:Version) {
   const out = new Map<string,[string,string]>()
   const put = (key:string,label:string,value:string) => out.set(key,[label,value])
+  const route = (id:string)=>requireState(v.config.routes.find(r=>r.id===id)).label
+  const reason = (id:string)=>{
+    const r=requireState(v.config.reasons.find(r=>r.id===id))
+    return '「'+route(r.routeId)+'」· '+r.text
+  }
+  const {lean}=v.config
   put('stance','判断',v.draft.stance)
   put('next','下一步',v.draft.next)
   put('reason','判断依据',v.draft.reason)
   put('assumption','前提',v.config.assumption)
-  put('lean','倾向',v.config.routes.find(r => r.id === v.config.lean)?.label ?? v.config.lean ?? '')
+  put('lean','倾向',lean===null?'未填写':lean==='none'?'无倾向':lean==='declined'?'不回答':lean==='unsure'?'尚不确定':route(lean))
   if (v.config.weekLimit !== undefined) put('limit','可用周数',String(v.config.weekLimit))
   for (const r of v.config.routes) put('route-'+r.id,'路线',r.label + (r.accepted ? '' : '（待认可）'))
-  for (const r of v.config.reasons) put('why-'+r.id,'理由',v.config.routes.find(x => x.id === r.routeId)!.label+' · '+r.text)
+  for (const r of v.config.reasons) put('why-'+r.id,'理由',reason(r.id))
   for (const c of v.config.conditions) {
     const x = requireState(v.values.find(x => x.conditionId === c.id))
     const n = x.verified ?? x.value
     const state = n === null ? '未设置' : c.options[n] + (x.verified !== null ? '（已核实）' : '（试算）')
     put('condition-'+c.id,'条件',c.label+' · '+state)
-    if (c.weeks) put('weeks-'+c.id,c.label+'的周数',c.weeks.join(' / '))
-    for (const e of c.effects ?? []) put('effect-'+c.id+'.'+e.routeId,c.label+'的影响',
-      e.values.map(t => t ? ({favor:'有利',against:'不利',none:'无影响'})[t] : '未知').join(' / '))
+    // 绑定按稳定 ID 比较。数组顺序变化不会造成假差异，未取值的选项和未知影响也保留。
+    for (const id of c.reasonIds) put('link-'+c.id+'.'+id,'「'+c.label+'」关联理由',reason(id))
+    for (const bit of [0,1] as const) {
+      const slot=c.id+'.'+bit, what='「'+c.label+'」·「'+c.options[bit]+'」'
+      put('option-'+slot,'「'+c.label+'」选项'+(bit+1),c.options[bit])
+      if (c.weeks) put('weeks-'+slot,what+'所需周数',String(c.weeks[bit]))
+      for (const e of c.effects ?? []) {
+        const effect=e.values[bit]
+        put('effect-'+slot+'.'+e.routeId,what+'对「'+route(e.routeId)+'」的影响',
+          effect ? ({favor:'有利',against:'不利',none:'无影响'})[effect] : '未知')
+      }
+    }
   }
   return out
 }

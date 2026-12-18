@@ -13,6 +13,7 @@ export interface DecisionRecord extends Pick<Decision,'config'|'values'|'correct
   nextNumber:number
   researchGrant?:number
   boardGrant?:number
+  currentComparison?:{version:number,grant:number}
   job?:Pick<Job,'runId'|'purpose'|'missing'> & {requestId:string,targetId?:string}
 }
 export interface DecisionChecks {
@@ -41,6 +42,10 @@ async function invalidate(tx:Db, link:Link, s:DecisionRecord, erase:boolean) {
     s.corrections = s.corrections.filter(x => x.conditionId !== id)
     delete s.board
     delete s.research
+    if (s.comparison?.rightId==='current') {
+      delete s.comparison
+      delete s.currentComparison
+    }
   }
   s.scenarios = s.scenarios.filter(scenario => {
     if (!contains(scenario,id)) return true
@@ -145,9 +150,15 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
     return r
   }
   const state:DecisionRecord|undefined = row ? JSON.parse(row.payload) : undefined
+  const grantVersion=grant?.version ?? 0
+  if (state?.comparison?.rightId==='current' &&
+      (state.currentComparison?.version!==version || state.currentComparison.grant!==grantVersion)) {
+    delete state.comparison
+    delete state.currentComparison
+  }
   const runs = transactionRuns(tx,session)
   return {
-    version,state,latest,versions,runs,grantVersion:grant?.version ?? 0,
+    version,state,latest,versions,runs,grantVersion,
     read<T>(query:(db:Db)=>Promise<T>) { return query(tx) },
     writable:() => checks.assertWritable?.(tx,owner_id,matter_id),
     async open(id:string,text:string) {
@@ -178,6 +189,8 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
         .where(e=>e.and({...key,request_id:receipt.requestId})).execute()
     },
     async save(data:DecisionRecord, advance=false) {
+      if (data.comparison?.rightId==='current') data.currentComparison={version:version+Number(advance),grant:grantVersion}
+      else delete data.currentComparison
       const payload=JSON.stringify(data)
       if (Buffer.byteLength(payload)>8_000_000) reject('invalid')
       await q.insertInto('decision_state').values({...key,payload}).onDuplicateKeyUpdate({payload}).execute()
