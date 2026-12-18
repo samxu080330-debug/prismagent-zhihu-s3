@@ -146,3 +146,26 @@ test('原文仅在授权窗口内随单次回执交付，按最早期限收回�
     assert.deepEqual(response.sources[2],local)
   }
 })
+
+test('从首传材料的 v0 事项开始比较，保留材料授权或撤回状态，不覆盖已有原话',async t=>{
+  const f=await fixture(t)
+  for (const revoke of [false,true]) {
+    const m=f.matter()
+    const posted=await m.send({kind:'material_add',text:x.material})
+    if (revoke) await m.send({kind:'material_revoke',id:posted.id})
+    const before=await m.snapshot()
+    assert.equal(before.version,0)
+    assert.deepEqual(before.messages,[])
+    const init={kind:'decision_init',text:x.text,config:x.config,expectedVersion:0,requestId:randomUUID()}
+    const opened=await m.send(init)
+    assert.equal(opened.version,1)
+    assert.deepEqual(await m.send(init),opened)
+    assert.equal((await m.post({...init,requestId:randomUUID(),text:x.revision})).status,409)
+    const after=await m.snapshot()
+    assert.equal(after.version,1)
+    assert.deepEqual(after.materials,before.materials)
+    assert.equal(after.materials.length,revoke?0:1)
+    assert.deepEqual(after.messages,[{id:init.requestId,version:1,text:x.text}])
+    assert.equal(after.extensions.decision.gate.ready,true)
+  }
+})
