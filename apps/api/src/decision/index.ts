@@ -50,7 +50,7 @@ async function snapshot(env:NodeJS.ProcessEnv,ctx:Context,r:DecisionRepository):
     enabled:enabled(env),config,gate:readiness,values,corrections,draft,comparison,research,task,
     scenarios:scenarios.map(x=>canExplain(x)?x:{...x,readOnly:true,explanation:undefined}),
     board,result:config && !readiness.stale?calculate(config,values):[],
-    references:await r.references(),versions:await r.versions(),history:await r.history(),
+    versions:await r.versions(),...await r.directory(),
   }
 }
 function ongoing(r?:RunRecord) {

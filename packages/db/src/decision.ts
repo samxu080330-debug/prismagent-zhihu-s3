@@ -228,21 +228,32 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
       const deleted = await q.deleteFrom('decision_version').where(e=>e.and({...key,version_id:id})).executeTakeFirst()
       if (!deleted.numDeletedRows) reject('not_found')
     },
-    async history() {
+    async directory() {
+      // 目录只给名称。是否具备周数只对明确授权的条件返回，复用同一次来源与权限检查。
+      const links=await q.selectFrom('decision_reference').selectAll().where(e=>e.and({...key,active:1})).execute()
+      const granted=new Map(links.map(reference).map(r=>[JSON.stringify([r.sourceMatterId,r.sourceTopic,r.versionId,r.conditionId]),r]))
       const rows = await q.selectFrom('decision_version').selectAll().where('owner_id','=',owner_id)
         .where('matter_id','!=',matter_id).where('blocked','=',0)
         .orderBy('matter_id').orderBy('topic','desc').orderBy('series_no','desc').execute()
-      const result:History[] = []
+      const history:History[]=[], references:Reference[]=[]
+      const access=new Map<string,boolean>()
       for (const row of rows) {
-        try { await checks.assertReadable?.(tx,owner_id,row.matter_id) } catch { continue }
-        const v = decoded(row)
-        if (standalone(v)) result.push({matterId:row.matter_id,topic:row.topic,versionId:v.id,number:v.number,
-          conditions:v.config.conditions.map(({id,label})=>({id,label}))})
+        const {matter_id:matterId,topic}=row
+        if (!access.has(matterId)) {
+          try { await checks.assertReadable?.(tx,owner_id,matterId); access.set(matterId,true) }
+          catch { access.set(matterId,false) }
+        }
+        if (!access.get(matterId)) continue
+        const v=decoded(row)
+        if (!standalone(v)) continue
+        const conditions=v.config.conditions.map(({id,label,weeks})=>{
+          const ref=granted.get(JSON.stringify([matterId,topic,v.id,id]))
+          if (ref) references.push({...ref,hasWeeks:!!weeks})
+          return {id,label}
+        })
+        history.push({matterId,topic,versionId:v.id,number:v.number,conditions})
       }
-      return result
-    },
-    async references() {
-      return (await q.selectFrom('decision_reference').selectAll().where(e=>e.and({...key,active:1})).execute()).map(reference)
+      return {history,references}
     },
     async grant(r:Reference) {
       await source(r)

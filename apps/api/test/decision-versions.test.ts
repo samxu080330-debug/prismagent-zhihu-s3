@@ -224,3 +224,31 @@ for (const x of scenarios) test(x.id+' · 版本与当前草稿只做对照，�
   assert.equal(rows.length,1)
   assert.equal(JSON.parse(rows[0].payload).draft.stance,x.draft.stance)
 })
+
+test('未授权目录只列条件名；获准后仅提示有无周数，调整目标配置不丢失未用授权',async t=>{
+  const x=scenarios[0]
+  const f=await fixture(t)
+  const source=f.matter(),target=f.matter()
+  const {weekLimit,...rest}=x.config
+  const free={...rest,conditions:rest.conditions.map(({weeks,...c})=>c)}
+  await source.init(x,free)
+  await source.send({kind:'decision_draft',...x.draft})
+  const saved=await source.send({kind:'decision_save'})
+  const opening=await target.init(x,{...x.config,conditions:x.config.conditions.slice(1)})
+  const {history}=await target.view()
+  assert.deepEqual(history[0].conditions,free.conditions.map(({id,label})=>({id,label})))
+  const {id:referenceId}=await target.send({kind:'decision_history_grant',sourceMatterId:source.id,sourceTopic:1,
+    versionId:saved.id,conditionId:free.conditions[0].id})
+  const before=await target.view()
+  assert.deepEqual(before.history,history)
+  assert.equal(before.references[0].hasWeeks,false)
+  const use={kind:'decision_history_use',referenceId}
+  assert.equal((await target.post(use)).status,409)
+  await target.send({kind:'decision_configure',config:{...free,conditions:free.conditions.slice(1),
+    basis:{messageId:opening.requestId,version:1}}})
+  assert.deepEqual((await target.view()).references,before.references)
+  await target.send(use)
+  const after=await target.view()
+  assert.ok(after.references[0].used)
+  assert.ok(after.result.every(r=>!r.weeks))
+})

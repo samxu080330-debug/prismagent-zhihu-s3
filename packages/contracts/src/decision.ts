@@ -55,7 +55,7 @@ export interface Comparison {
   id:string, leftId:string, rightId:string, diffs:Diff[], authorized:boolean, runId?:string
 }
 export interface Reference {
-  id:string, sourceMatterId:string, sourceTopic:number, versionId:string, conditionId:string, used:boolean
+  id:string, sourceMatterId:string, sourceTopic:number, versionId:string, conditionId:string, used:boolean, hasWeeks?:boolean
 }
 export interface History {
   matterId:string, topic:number, versionId:string, number:number, conditions:{id:string,label:string}[]
