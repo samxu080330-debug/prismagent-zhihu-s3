@@ -31,8 +31,8 @@ function watchQuestions() {
 
 async function run(browser, origin, width, height, mobile) {
   const context = await browser.newContext({ viewport: { width, height }, hasTouch: mobile, isMobile: mobile, reducedMotion: 'reduce' })
+  context.setDefaultTimeout(15_000)
   const page = await context.newPage()
-  page.setDefaultTimeout(15_000)
   const errors = []
   page.on('pageerror', error => errors.push(error.message))
   const commands = []
@@ -220,14 +220,15 @@ async function run(browser, origin, width, height, mobile) {
 
   // 12. 只在本地假上游新建的访客中删除，旧聊天标签页不能再写回更正和原话。
   const profile = await context.newPage()
-  await profile.goto(origin + '/#/profile')
-  await profile.getByRole('navigation', { name: '个人中心导航' }).getByRole('button', { name: '个性化设置' }).click()
+  console.log(`Checking workspace cleanup ${width}`)
+  await profile.goto(origin + '/#/profile/data', { waitUntil: 'domcontentloaded' })
   await profile.getByRole('button', { name: '删除在线数据', exact: true }).click()
   const stored = () => Object.keys(localStorage).filter(key => key.startsWith('prism.recall.'))
   assert.ok((await profile.evaluate(stored)).length > 0)
-  const refresh = page.waitForEvent('load')
-  await profile.getByRole('button', { name: '确认删除', exact: true }).click()
-  await refresh
+  await Promise.all([
+    page.waitForEvent('load'),
+    profile.getByRole('button', { name: '确认删除', exact: true }).click(),
+  ])
   assert.deepEqual(await page.evaluate(stored), [])
   assert.deepEqual(errors, [])
   await context.close()
