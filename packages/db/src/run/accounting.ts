@@ -19,7 +19,7 @@ export async function insertBucket(tx: RunTx, key: BucketKey, limit: number) {
 }
 
 export async function lockDaily(
-  tx: RunTx, userId: string, options: StoreOptions, funding: Funding, now: number, originalDay?: string,
+  tx: RunTx, userId: string, options: StoreOptions, funding: Funding, now: number, originalDay?: string, frozenOnly = false,
 ) {
   const daily = newDaily(now, funding, options)
   if (originalDay !== undefined) daily.day = originalDay
@@ -30,6 +30,7 @@ export async function lockDaily(
   for (const k of keys) {
     const layer = k.layer === 'team' ? 'team' : 'user'
     let bucket = await tx.selectFrom('budget_bucket').selectAll().where(e => e.and(k)).forUpdate().executeTakeFirst()
+    if (!bucket && frozenOnly) continue
     if (!bucket) {
       if (originalDay !== undefined) throw new Error('missing_original_budget')
       // READ COMMITTED 下两个新主体可能同时首建日账。唯一键竞争只重开短事务。
@@ -60,7 +61,10 @@ export function decodeAttempt(
     if (!/^\d+$/.test(retry) || !Number.isSafeInteger(Number(retry))) throw new Error('invalid_retry')
     charge.retry = { atMs: Number(retry) }
   }
-  return { charge, guard: JSON.parse(row.guard), startedAt: row.started_at, missingReceipt: reason === 'missing' }
+  return {
+    charge, guard: JSON.parse(row.guard), startedAt: row.started_at,
+    missingReceipt: reason === 'missing', decision: row.decision ?? undefined,
+  }
 }
 
 export async function receiptOwner(tx: RunTx, receipt?: Receipt | null): Promise<AttemptKey | undefined> {
@@ -79,7 +83,7 @@ async function saveAttempt(tx: RunTx, write: LedgerWrite, now: number, paid: num
   if (kind === 'reserve') {
     if (charge.attempt === 1) {
       await tx.insertInto('run_step').values({
-        ...step, logical_key: 'model-' + charge.step, attempts: 1, winner: null, result: null,
+        ...step, logical_key: write.logicalKey ?? 'model-' + charge.step, attempts: 1, winner: null, result: null,
       }).execute()
     } else {
       const row = await tx.updateTable('run_step').set({ attempts: 2 })
@@ -94,12 +98,10 @@ async function saveAttempt(tx: RunTx, write: LedgerWrite, now: number, paid: num
     return
   }
   // 迟到票不改变原业务裁定、结束时间或步骤结果。
-  const retry = typeof charge.retry === 'object' ? charge.retry.atMs : charge.retry
-  const decision = retry === undefined ? write.reason! : write.reason + '/' + retry
   await tx.updateTable('run_attempt').set(e => ({
     settlement: charge.state,
     closed_at: e.fn.coalesce('closed_at', e.val(now)),
-    decision: e.fn.coalesce('decision', e.val(decision)),
+    decision: e.fn.coalesce('decision', e.val(attempt.decision!)),
   })).where(e => e.and(id)).execute()
   if (kind === 'settle') {
     const receipt = charge.receipt!
@@ -116,6 +118,9 @@ async function saveAttempt(tx: RunTx, write: LedgerWrite, now: number, paid: num
     const row = await tx.updateTable('run_step').set({ winner: charge.attempt, result: JSON.stringify(update) })
       .where(e => e.and(step)).where('winner', 'is', null).where('attempts', '=', charge.attempt).executeTakeFirstOrThrow()
     if (row.numUpdatedRows !== 1n) reject('conflict')
+  } else if (write.stepResult !== undefined) {
+    await tx.updateTable('run_step').set({ result: write.stepResult })
+      .where(e => e.and(step)).where('winner', 'is', null).execute()
   }
 }
 

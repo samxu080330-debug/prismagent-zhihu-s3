@@ -1,13 +1,17 @@
 import { randomUUID } from 'node:crypto'
 import { limitsFor, newRunBudget, reserve, settle } from '../budget.ts'
 import type {
-  BeginAttempt, BeginResult, FinishAttempt, FinishResult, Lease, ModelCall, Receipt, RunRecord, RunTarget, Scope, WriteGuard,
+  BeginAttempt, BeginResult, ChatCommit, FinishAttempt, FinishResult, Lease, ModelCall, Receipt,
+  RevokeLedgerInput, RunRecord, RunTarget, Scope, WriteGuard,
 } from '../ports.ts'
 import {
   digest, identifier, nonnegative, pauseLimit, reject, sameScope,
   type ChangeSet, type Driver, type Locked, type RecoverableRunStore, type SavedRun,
 } from './driver.ts'
-import { checkedEffects, sourceIds } from './effects.ts'
+import { checkedEffects, sourceIds, verifyResolvedSources } from './effects.ts'
+
+const auxKeys = ['chat-side','chat-guard-1','chat-rewrite','chat-guard-reverify','chat-guard-2']
+const validReasons = new Set(['invalid','cancelled','expired','stale','failed','reconcile','body_ready','side_valid','guard_pass','guard_reject','rewrite_ready'])
 
 function current(s: Locked, scope: Scope) {
   if (!sameScope(scope, s.scope)) reject('not_found')
@@ -88,7 +92,11 @@ function reserveAttempt(s: Locked, changes: ChangeSet, input: BeginAttempt): Beg
   const r = saved.record
   const { guard, runId, call } = input
   if (!permitted(s, r, guard)) return { kind: 'denied', reason: 'permission' }
-  if (input.step !== r.step) return { kind: 'denied', reason: 'conflict' }
+  const isChat = r.budget.profile.mode === 'chat'
+  const aux = isChat && auxKeys[input.step - 101], direct = isChat && !aux && input.logicalKey === 'chat-direct-' + r.step
+  const logicalKey = aux || (direct ? 'chat-direct-' : 'model-') + r.step
+  if ((!aux && input.step !== r.step) || (input.logicalKey && logicalKey !== input.logicalKey)
+    || (!isChat && input.logicalKey)) return { kind: 'denied', reason: 'conflict' }
   if (s.attempt) {
     const old = s.attempt
     if (digest(call) !== digest(old.charge.call) || old.guard.generation !== guard.generation) {
@@ -99,11 +107,23 @@ function reserveAttempt(s: Locked, changes: ChangeSet, input: BeginAttempt): Beg
   if (s.frozen) return { kind: 'denied', reason: 'frozen' }
   if (call.provider.length > 100 || call.billingAccountRef.length > 128) return { kind: 'denied', reason: 'input' }
   // 补票会把 pending 改为 settled，不得连同“结果不明”的业务裁定一起改掉。
-  if ((s.latestMissingReceipt || r.latest?.state === 'pending') && (r.budget.profile.mode !== 'task' || !r.plan.length)) {
+  if (s.runHasMissingReceipt && (isChat || !r.plan.length)) {
     return { kind: 'denied', reason: 'conflict' }
   }
+  if (isChat) {
+    const decided = (step: number) => s.runAttempts?.get(step+':1')?.decision
+    const side = s.runAttempts?.get('101:1')
+    const tooLate = input.step === 101 && (r.step !== 1 || s.runSteps?.has(102))
+    const wrongPhase = input.step === 102 && (!r.latest || side?.charge.state === 'started') ||
+      input.step === 103 && decided(102) !== 'guard_reject' ||
+      input.step === 104 && decided(103) !== 'rewrite_ready' ||
+      input.step === 105 && decided(102) !== 'guard_pass'
+    if (tooLate || wrongPhase || !aux && s.runSteps?.has(102)) return {kind:'denied',reason:'conflict'}
+  }
+  const latest = aux ? null : r.latest
   const result = reserve({ daily: s.daily!, run: r.budget }, input, call, {
-    nowMs: s.now, activeMs: r.activeMs, latest: r.latest,
+    nowMs: s.now, activeMs: r.activeMs, latest, committedReads: s.committedReads, extraUsed: s.extraUsed,
+    inFlight: s.inFlight, hasMissingReceipt: s.runHasMissingReceipt, logicalKey, minimum: input.minimum,
   })
   if (result.kind !== 'started') return result
   const approved = {
@@ -111,10 +131,10 @@ function reserveAttempt(s: Locked, changes: ChangeSet, input: BeginAttempt): Beg
     grantVersion: r.grantVersion, owner: guard.owner, generation: guard.generation,
   }
   r.budget = result.accounts.run
-  r.latest = result.charge
+  if (input.step === r.step) r.latest = result.charge
   changes.save = saved
   changes.ledger = {
-    kind: 'reserve', daily: result.accounts.daily,
+    kind: 'reserve', daily: result.accounts.daily, logicalKey,
     attempt: { charge: result.charge, guard: approved, startedAt: s.now },
   }
   return { kind: 'started', charge: result.charge, guard: approved }
@@ -127,7 +147,10 @@ function closeAttempt(s: Locked, changes: ChangeSet, input: FinishAttempt): Fini
   const previous = s.attempt.charge
   const { receipt } = input
   // 同时比对发起时的代次和当前持有者。新持有者也不能拿自己的 guard 复活旧尝试。
-  const update = input.kind === 'commit' && !s.frozen && r.step === input.step && r.latest?.attempt === input.attempt
+  // 对话只有已授权读取能在这里推进。所有终答都必须走锁定整轮的 finish。
+  const update = input.kind === 'commit' && !s.frozen && (r.budget.profile.mode !== 'chat' ||
+    !s.runHasMissingReceipt && input.update.actions.every(a => a.kind === 'tool') && r.step <= 4 &&
+    (r.step < 4 || !s.extraUsed) && !s.runSteps?.has(102)) && r.step === input.step && r.latest?.attempt === input.attempt
     && s.attempt.guard.generation === input.guard.generation && s.attempt.guard.expectedVersion === input.guard.expectedVersion
     && permitted(s, r, input.guard) ? input.update : undefined
   const checked = update && checkedEffects(update, r.budget.profile, s.messages ?? new Map())
@@ -145,13 +168,26 @@ function closeAttempt(s: Locked, changes: ChangeSet, input: FinishAttempt): Fini
   }
   r.budget = result.accounts.run
   if (input.step === r.step && r.latest?.attempt === input.attempt) r.latest = charge
+  let reason = !receipt ? 'missing' : input.kind === 'commit' ? !update ? 'stale' : !checked ? 'invalid'
+    : advanced ? 'committed' : 'charge_only' : validReasons.has(input.reason) ? input.reason : 'invalid'
+  let stepResult: string | undefined
+  if (input.kind === 'charge_only' && (reason.endsWith('_ready') || reason.startsWith('guard_') || reason === 'side_valid')) {
+    const start = s.attempt.guard, expected = input.step === 101 ? { ...start, expectedVersion: r.version } : start
+    const roleOK = input.step === 101 ? reason === 'side_valid' : input.step === 103 ? reason === 'rewrite_ready'
+      : [102,104,105].includes(input.step) ? reason.startsWith('guard_') : reason === 'body_ready'
+    if (previous.state !== 'started' || charge.state !== 'settled' || s.frozen || !input.guard || !permitted(s,r,expected)
+      || digest({...input.guard,runId:input.runId}) !== digest(start)) reason = 'stale'
+    else if (!roleOK || input.stepResult !== undefined && !/^[a-f0-9]{64}$/.test(input.stepResult)) reason = 'invalid'
+    else stepResult = input.stepResult
+  }
+  const retryPart = typeof charge.retry === 'object' ? String(charge.retry.atMs) : charge.retry
+  const decision = s.attempt.decision ?? (retryPart === undefined ? reason : reason + '/' + retryPart)
+  if (decision.length > 64) reject('invalid')
   changes.save = saved
   changes.ledger = {
     kind: charge.state === 'settled' ? 'settle' : charge.state === 'pending' ? 'pending' : 'freeze',
-    attempt: { ...s.attempt, charge, missingReceipt: s.attempt.missingReceipt || !receipt },
-    daily: result.accounts.daily, incoming: receipt,
-    reason: !receipt ? 'missing' : input.kind === 'charge_only' ? input.reason : !update ? 'stale' : !checked ? 'invalid'
-      : advanced ? 'committed' : 'charge_only',
+    attempt: { ...s.attempt, charge, decision, missingReceipt: s.attempt.missingReceipt || !receipt },
+    daily: result.accounts.daily, incoming: receipt, reason, stepResult,
   }
   if (!advanced || !checked || !update) return { charge, advanced: false }
   changes.ledger.update = update
@@ -166,6 +202,52 @@ function closeAttempt(s: Locked, changes: ChangeSet, input: FinishAttempt): Fini
   if (next.status !== 'running') stop(saved, next.status)
   if (next.status === 'paused') r.pause = { ...next.pause, sinceMs: s.now }
   return { charge, advanced: true, run: r }
+}
+
+// 只从锁住的尝试推导参与者。调用方不能通过漏报审核步骤解除约束。
+function validateChatCommit(s: Locked, r: RunRecord, cc: ChatCommit) {
+  const { bodyAttempt: body, update, resolvedSources: sources, cursor } = cc
+  const steps = s.runSteps!, messages = s.messages ?? new Map()
+  const checked = checkedEffects(update, r.budget.profile, messages)
+  const end = update.actions.at(-1)
+  if (r.budget.profile.mode !== 'chat' || s.runHasMissingReceipt || r.budget.money.pending || !checked ||
+    body.runId !== r.runId || body.step !== r.step || body.attempt !== r.latest?.attempt || update.next.status !== 'done'
+    || update.actions.length > 2 || update.actions.length === 2 && update.actions[0].kind !== 'propose'
+    || !end || (end.kind !== 'answer' && end.kind !== 'request_permission') || (checked.operations.length && !cursor)
+    || r.budget.actions + update.actions.length > 17 || !verifyResolvedSources(sources, messages, s.ledgerSources ?? new Map())
+    || digest(end.kind === 'answer' ? (end.payload as { cites: string[] }).cites : []) !== digest(sources.map(x => x.objectKey ?? x.id))
+    || Object.entries(cursor?.checkedMessageIds ?? {}).some(([id,v]) => messages.get(id)?.version !== v)) reject('conflict')
+  const stepWinners: { step: number, winner: number, result?: string }[] = []
+  function requireStep(step: number, decision: string, result?: string) {
+    const winner = step === r.step ? body.attempt : 1, st = steps.get(step)
+    const a = s.runAttempts!.get(step + ':' + winner)
+    if (!a || !st || st.winner !== null || a.charge.state !== 'settled' || a.decision !== decision ||
+      a.guard.generation !== r.lease!.generation || (step === 101 ? a.guard.expectedVersion > r.version : a.guard.expectedVersion !== r.version))
+      reject('conflict')
+    stepWinners.push({ step, winner, result })
+    return st.result
+  }
+  let proof = requireStep(body.step, 'body_ready', JSON.stringify(cc))
+  if (cursor) {
+    if (!Number.isSafeInteger(cursor.turn) || cursor.turn <= 0 || typeof cursor.stopAsking !== 'boolean') reject('conflict')
+    requireStep(101, 'side_valid', JSON.stringify({ ...cursor, ops: checked.operations }))
+  } else if (s.runAttempts!.get('101:1')?.decision === 'side_valid') reject('conflict')
+  if (steps.has(103) || steps.has(104)) {
+    const denied = s.runAttempts!.get('102:1')
+    if (steps.has(105) || denied?.decision !== 'guard_reject' || denied.guard.generation !== r.lease!.generation ||
+      denied.guard.expectedVersion !== r.version || denied.charge.state !== 'settled') reject('conflict')
+    const rewrite = requireStep(103, 'rewrite_ready')
+    if (!rewrite || requireStep(104, 'guard_pass') !== digest([rewrite,cc])) reject('conflict')
+    proof = digest(cc)
+  } else if (steps.has(102) || steps.has(105) || !cursor) {
+    proof = requireStep(102, 'guard_pass')
+    if (steps.has(105)) {
+      if (!proof || requireStep(105, 'guard_pass') !== digest([proof, cc])) reject('conflict')
+      proof = digest(cc)
+    }
+  }
+  if (proof !== digest(cc)) reject('conflict')
+  return { stepWinners, opStep: 101, operations: checked.operations }
 }
 
 export function storeFor(driver: Driver): RecoverableRunStore {
@@ -286,19 +368,60 @@ export function storeFor(driver: Driver): RecoverableRunStore {
     },
     cancel: target => end(target, 'cancel'),
     expire: target => end(target, 'expire'),
-    finish(input, status, observation) {
+    finish(input, status, observation, commit) {
       const guard = structuredClone(input)
       const note = { callId: observation.callId, text: observation.text }
-      return driver.execute(guard, (s, changes) => {
+      const chatCommit = commit ? structuredClone(commit) : undefined
+      return driver.execute({
+        ...guard,
+        finish: {
+          sources: chatCommit ? [...new Set([...sourceIds(chatCommit.update, chatCommit.resolvedSources),
+            ...Object.keys(chatCommit.cursor?.checkedMessageIds ?? {})])].sort() : [],
+          ledgerKeys: chatCommit?.resolvedSources.flatMap(x => x.objectKey ? [x.objectKey] : []).sort(),
+        },
+      }, (s, changes) => {
         const saved = load(s, guard.scope)
         const r = saved.record
-        if (!permitted(s, r, guard) || r.latest?.state === 'started' || r.budget.frozen) reject('permission')
-        if (status !== 'failed' && (status !== 'done' || timedOut(r, s.now))) reject('expired')
+        if (!permitted(s, r, guard) || (s.inFlight ?? (r.latest?.state === 'started' ? 1 : 0)) > 0 || r.budget.frozen) reject('permission')
+        if (status === 'done' && (s.frozen || timedOut(r, s.now))) reject(s.frozen ? 'permission' : 'expired')
+        if (status !== 'failed' && status !== 'done' || status === 'done' && r.budget.profile.mode === 'chat' && !chatCommit) reject('invalid')
+        if (chatCommit) {
+          if (status !== 'done') reject('invalid')
+          const committed = validateChatCommit(s, r, chatCommit)
+          r.budget.actions += chatCommit.update.actions.length
+          if (committed.operations.length) r.matterVersion++
+          r.step++
+          r.latest = null
+          changes.chatCommit = committed
+        }
         stop(saved, status)
         r.version++
         r.notes = [...r.notes, note]
         changes.save = saved
         return r
+      })
+    },
+    chatHistory: scope => driver.chatHistory(structuredClone(scope)),
+    revokeLedger(args: RevokeLedgerInput) {
+      const { scope, requestId, targetObjectKey: key, targetRevision: old, expectedMatterVersion: version, action } = structuredClone(args)
+      const hash = digest(['revoke', args]), revision = nonnegative(old) + 1, matterVersion = nonnegative(version) + 1
+      return driver.execute({ scope, requestId: identifier(requestId), revoke: identifier(key) }, (s, changes) => {
+        current(s, scope)
+        if (s.prior) {
+          if (s.prior.digest !== hash) reject('conflict')
+          return { matterVersion, revision }
+        }
+        if (s.matterVersion !== version || s.ledgerHeads?.get(key) !== old || !(action === 'relock' ? s.headKind === 'reopen_refusal'
+          : action === 'withdraw' && ['record_refusal','record_correction'].includes(s.headKind ?? ''))) reject('conflict')
+        const runId = randomUUID(), op = { op: 'revoke_ledger', args: { target_object_key: key, target_revision: old, action, actor: 'user' },
+          effects: [{ part: 'content' as const, mode: 'direct' as const }] }
+        changes.create = true
+        changes.save = { activeSince: null, generation: 0, record: { runId, scope, status: 'done', version: 1, step: 2,
+          origin: { kind: 'event', eventId: requestId }, grantVersion: s.grantVersion ?? 0, matterVersion, activeMs: 0,
+          budget: newRunBudget(runId, { mode: 'chat', funding: 'personal' }), plan: [], notes: [], latest: null } }
+        changes.request = { id: requestId, digest: hash }
+        changes.chatCommit = { opStep: 1, operations: [op], stepWinners: [{ step: 1, winner: 1, result: JSON.stringify({ ops: [op] }) }] }
+        return { matterVersion, revision }
       })
     },
     setGrantVersion(input, expected, next) {

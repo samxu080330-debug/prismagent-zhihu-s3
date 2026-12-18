@@ -157,6 +157,11 @@ export async function sweepTasks(runs: RecoverableRunStore, scope: Scope) {
   const list: { target: RunTarget, state: 'ready' | 'expired' }[] = []
   for (const key of await runs.recoverable(scope)) {
     try {
+      // 旧题运行跳过 get(oldScope) 避免 not_found 且零旧内容泄露；当前题保留 get→expire→ready 信号。
+      if (!sameScope(key.scope, scope)) {
+        if (await expire(runs, key)) list.push({ target: key, state: 'expired' })
+        continue
+      }
       const r = await runs.get(key.scope, key.runId)
       if (r.version !== key.expectedVersion) continue
       const expired = await expire(runs, key)
@@ -167,8 +172,17 @@ export async function sweepTasks(runs: RecoverableRunStore, scope: Scope) {
   // 回收与对账各为一个短事务。执行者可能刚结束运行就中断，下一次扫描补齐第二笔。
   for (const item of await runs.unsettled(scope)) {
     if (item.state !== 'started') continue
-    const r = await runs.get(scope, item.runId)
-    if (r.status === 'failed' || r.status === 'cancelled') await reconcile(runs, r)
+    if (item.reconcilable) {
+      try { await runs.finishAttempt({ runId: item.runId, step: item.step, attempt: item.attempt, receipt: null, kind: 'charge_only', reason: 'reconcile' }) }
+      catch (e) { if (!controlled(e)) throw e }
+      continue
+    }
+    try {
+      const r = await runs.get(scope, item.runId)
+      if (r.status === 'failed' || r.status === 'cancelled') {
+        await runs.finishAttempt({ runId: item.runId, step: item.step, attempt: item.attempt, receipt: null, kind: 'charge_only', reason: 'reconcile' })
+      }
+    } catch (e) { if (!controlled(e)) throw e }
   }
   return list
 }

@@ -54,6 +54,7 @@ export interface AttemptCharge extends AttemptKey {
   state: 'started' | 'pending' | 'settled' | 'frozen'
   retry?: 'stop' | 'cancelled' | { atMs: number } // 业务裁定独立于票据状态，补票不能重开自动重试
   receipt?: Receipt
+  reconcilable?: boolean // 跨题扫描只暴露可冲销状态，不暴露旧题业务内容
 }
 export type BudgetDenial = 'conflict' | 'frozen' | 'time' | 'calls' | 'actions' | 'input' | 'team' | 'user' | 'run'
 
@@ -96,10 +97,21 @@ export interface StepUpdate {
   notes: readonly Observation[]
   next: { status: 'running' | 'done' } | { status: 'paused', pause: Pause }
 }
-export interface BeginAttempt extends AttemptKey {
-  guard: Omit<WriteGuard, 'runId'>
-  call: ModelCall
+export type ChatDecision = 'body_ready' | 'side_valid' | 'guard_pass' | 'guard_reject' | 'rewrite_ready'
+export type ChargeReason = 'invalid' | 'cancelled' | 'expired' | 'stale' | 'failed' | 'reconcile' | ChatDecision
+export interface ResolvedSource {
+  id: string, version: number, quote: string, start: number, end: number
+  objectKey?: string, revision?: number
 }
+export interface ChatCursor { turn: number, checkedMessageIds: Record<string, number>, stopAsking: boolean }
+export interface ChatCommit {
+  bodyAttempt: AttemptKey, cursor?: ChatCursor, update: StepUpdate, resolvedSources: ResolvedSource[]
+}
+export interface RevokeLedgerInput {
+  scope: Scope, requestId: string, expectedMatterVersion: number
+  targetObjectKey: string, targetRevision: number, action: 'withdraw' | 'relock'
+}
+export interface BeginAttempt extends AttemptKey { guard: Omit<WriteGuard, 'runId'>, call: ModelCall, logicalKey?: string, minimum?: number }
 export type BeginResult =
   | { kind: 'started', charge: AttemptCharge, guard: WriteGuard }
   | { kind: 'replay', charge: AttemptCharge } // 不可再次发请求
@@ -108,7 +120,7 @@ export type FinishAttempt = AttemptKey & {
   receipt: Receipt | null // 缺回执不代表免费
 } & (
   | { kind: 'commit', guard: Omit<WriteGuard, 'runId'>, update: StepUpdate }
-  | { kind: 'charge_only', reason: 'invalid' | 'cancelled' | 'expired' | 'stale' | 'failed' | 'reconcile',
+  | { kind: 'charge_only', reason: ChargeReason, guard?: Omit<WriteGuard, 'runId'>, stepResult?: string,
     retry?: 'stop' | 'cancelled' | { delayMs: number } }
 )
 export interface FinishResult { charge: AttemptCharge, advanced: boolean, run?: RunRecord }
@@ -116,6 +128,7 @@ export interface FinishResult { charge: AttemptCharge, advanced: boolean, run?: 
 // 适配器绑定已鉴权的会话。锁序为会话/主体、事项、团队日额、个人日额、运行、步骤/尝试。
 // 转手递增 generation。任务含暂停期，同一事项最多一个。
 export interface RunStore {
+  chatHistory(scope: Scope): Promise<import('./store/driver.ts').HistoryEntry[]>
   create(input: { scope: Scope, matterVersion: number, grantVersion?: number, origin: RunOrigin, profile: RunProfile, plan: readonly string[], protocolHash?: string }): Promise<RunRecord>
   get(scope: Scope, runId: string): Promise<RunRecord>
   claim(target: RunTarget, owner: string, ttlMs: number): Promise<RunRecord>
@@ -126,7 +139,7 @@ export interface RunStore {
   finishAttempt(input: FinishAttempt): Promise<FinishResult>
   resume(target: RunTarget, requestId: string, owner: string, ttlMs: number, replyId?: string): Promise<RunRecord>
   cancel(target: RunTarget): Promise<RunRecord>
-  finish(guard: WriteGuard, status: 'done' | 'failed', result: Observation): Promise<RunRecord>
+  finish(guard: WriteGuard, status: 'done' | 'failed', result: Observation, chatCommit?: ChatCommit): Promise<RunRecord>
 }
 
 // 读取正文统一走 #7 的 read(SourceRef)。仅在同一范围内增加检索能力。

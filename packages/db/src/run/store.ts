@@ -2,7 +2,7 @@ import { sql } from 'kysely'
 import { beijingDay, limitsFor } from '@prism/agent-core'
 import type { AttemptCharge, Scope } from '@prism/agent-core/ports'
 import {
-  identifier, nonnegative, pauseLimit, reject, sameScope, storeFor, type ChangeSet, type Driver,
+  identifier, liveRevision, nonnegative, pauseLimit, reject, sameScope, storeFor, summarizeRun, type ChangeSet, type Driver,
   type Locked, type LockRequest, type SavedRun, type StoreOptions,
 } from '@prism/agent-core/run-store'
 import type { Db } from '../index.ts'
@@ -10,7 +10,7 @@ import { owner, type Session } from '../matter/session.ts'
 import {
   attemptId, balance, decodeAttempt, insertBucket, lockDaily, receiptOwner, runBucket, writeLedger,
 } from './accounting.ts'
-import { lockMessages, writeOperations } from './effects.ts'
+import { lockLedgerHeads, lockMessages, writeOperations } from './effects.ts'
 import type { BucketKey, MatterKey, RunTables, RunTx } from './schema.ts'
 
 const matterKey = (s: Scope) => ({ owner_id: s.userId, matter_id: s.matterId, topic: s.topicRevision })
@@ -98,11 +98,16 @@ async function lock(tx: RunTx, user: string, options: StoreOptions, keys: LockRe
       .limit(1).forUpdate().executeTakeFirst()
     if (row?.version === 1) state.replyPosition = row.position
   }
+  if (keys.revoke && sameScope(scope, state.scope)) {
+    state.ledgerHeads = await lockLedgerHeads(tx, k, [keys.revoke])
+    const head = await tx.selectFrom('ledger_revision').select(['run_id','step_no','op_no'])
+      .where(e => e.and({ ...k, object_key: keys.revoke!, revision: state.ledgerHeads!.get(keys.revoke!) ?? 0 })).forUpdate().executeTakeFirst()
+    if (head) state.headKind = (await tx.selectFrom('matter_op').select('op_kind').where(e => e.and(head)).executeTakeFirst())?.op_kind
+  }
   let dailyKeys: BucketKey[] = []
-  if (!runId || !info) return { state, dailyKeys }
+  if (!runId || !info || keys.revoke) return { state, dailyKeys }
   const a = keys.accounting
   if (a) {
-    if (a.sources?.length && sameScope(state.scope, scope)) state.messages = await lockMessages(tx, k, a.sources)
     let day: string | undefined
     if (a.stage === 'finish') {
       const old = await tx.selectFrom('run_attempt').select('billing_day')
@@ -114,26 +119,59 @@ async function lock(tx: RunTx, user: string, options: StoreOptions, keys: LockRe
     dailyKeys = locked.keys
     state.daily = locked.daily
     state.frozen = locked.frozen
+  } else if (keys.finish) {
+    const dayRows = await tx.selectFrom('run_attempt').select('billing_day').distinct().where('run_id', '=', runId).execute()
+    const days = [...new Set([...dayRows.map(r => r.billing_day), beijingDay(state.now)])].sort()
+    for (const day of days) {
+      const { frozen } = await lockDaily(tx, user, options, info.funding, state.now, day, true)
+      state.frozen ||= frozen
+    }
   }
   const run = await tx.selectFrom('agent_run').selectAll().where('run_id', '=', runId)
     .where(e => e.and(k)).forUpdate().executeTakeFirstOrThrow()
   if (run.funding !== info.funding || run.team_id !== options.teamId) throw retry
   const budget = await tx.selectFrom('budget_bucket').selectAll().where(e => e.and(runBucket(runId, run.funding)))
     .forUpdate().executeTakeFirstOrThrow()
-  const step = await tx.selectFrom('run_step').select(['attempts', 'winner'])
-    .where('run_id', '=', runId).where('step_no', '=', run.step_no).forUpdate().executeTakeFirst()
+  const allChatSteps = !!(a || keys.finish) && run.mode === 'chat'
+  const query = tx.selectFrom('run_step').select(['step_no as step','logical_key as logicalKey','attempts','winner','result'])
+    .where('run_id', '=', runId)
+  const steps = await (allChatSteps ? query : query.where('step_no','=',run.step_no)).orderBy('step_no').forUpdate().execute()
+  const step = steps.find(st => st.step === run.step_no)
   if (step?.winner) throw new Error('inconsistent_step')
-  const latest = step ? await lockAttempt(tx, run, {
-    run_id: runId, step_no: run.step_no, attempt_no: step.attempts === 1 ? 1 : 2,
-  }) : undefined
+  if (allChatSteps) {
+    const calls = await tx.selectFrom('run_attempt').selectAll().where('run_id', '=', runId).orderBy('step_no').orderBy('attempt_no').forUpdate().execute()
+    const receipts = await tx.selectFrom('attempt_receipt').selectAll().where('run_id', '=', runId).forUpdate().execute()
+    Object.assign(state, summarizeRun(steps, calls.map(c => decodeAttempt(c, run.funding,
+      receipts.find(r => r.step_no === c.step_no && r.attempt_no === c.attempt_no)))))
+  }
+  const getAttempt = (n: number, i: 1 | 2) => state.runAttempts ? state.runAttempts.get(n + ':' + i)
+    : lockAttempt(tx, run, { run_id: runId, step_no: n, attempt_no: i })
+  const latest = step && await getAttempt(run.step_no, step.attempts === 1 ? 1 : 2)
   if (step && !latest) throw new Error('missing_latest_attempt')
   state.saved = restore(run, budget, latest?.charge ?? null)
-  state.latestMissingReceipt = latest?.missingReceipt
+  state.runHasMissingReceipt ||= latest?.missingReceipt
   if (a) {
-    state.attempt = latest && latest.charge.step === a.key.step && latest.charge.attempt === a.key.attempt
-      ? latest : await lockAttempt(tx, run, attemptId(a.key))
+    state.attempt = await getAttempt(a.key.step, a.key.attempt)
     if (a.stage === 'finish' && state.attempt?.charge.day !== state.daily!.day) throw retry
     state.claimedBy = await receiptOwner(tx, a.receipt)
+  }
+  const ids = a?.sources ?? keys.finish?.sources
+  if (ids?.length && sameScope(state.scope, scope)) state.messages = await lockMessages(tx, k, ids)
+  if (keys.finish?.ledgerKeys?.length && sameScope(scope, state.scope)) {
+    const heads = await lockLedgerHeads(tx, k, keys.finish.ledgerKeys)
+    state.ledgerSources = new Map()
+    for (const [object_key,head] of heads) {
+      const chain = await tx.selectFrom('ledger_revision as v').leftJoin('op_source as s',join => join
+        .onRef('v.run_id','=','s.run_id').onRef('v.step_no','=','s.step_no').onRef('v.op_no','=','s.op_no'))
+        .select(['v.revision','s.message_id','s.source_version','s.quote','s.start_offset','s.end_offset'])
+        .where('v.owner_id','=',user).where('v.matter_id','=',k.matter_id).where('v.topic','=',k.topic)
+        .where('v.object_key','=',object_key).where('v.revision','<=',head).orderBy('v.revision','desc').forUpdate().execute()
+      const versions = chain.map(v => ({revision:v.revision,source:v.message_id ? {id:v.message_id,version:v.source_version!,
+        quote:v.quote!,start:v.start_offset!,end:v.end_offset!} : undefined}))
+      const messages = await lockMessages(tx,k,[...new Set(versions.flatMap(v=>v.source ? [v.source.id] : []))].sort())
+      const live = liveRevision(object_key,versions,messages)
+      if (live) state.ledgerSources.set(object_key,live)
+    }
   }
   // 等锁可能跨过租约或北京时间零点，不沿用排队前的时钟。
   state.now = await dbNow(tx)
@@ -186,11 +224,24 @@ async function save(
     await writeLedger(tx, write, state.now, state.attempt, dailyKeys, r.budget.money)
     if (write.operations?.length) await writeOperations(tx, k, r, write.attempt.charge.step, write.operations)
   }
+  if (changes.chatCommit) {
+    if (changes.create) await tx.insertInto('run_step').values({ run_id: r.runId, step_no: 1, logical_key: 'revoke-1', attempts: 1, winner: null, result: null }).execute()
+    for (const w of changes.chatCommit.stepWinners) {
+      const updated = await tx.updateTable('run_step')
+        .set({ winner: w.winner, ...(w.result !== undefined && { result: w.result }) })
+        .where('run_id', '=', r.runId).where('step_no', '=', w.step).where('winner', 'is', null)
+        .executeTakeFirstOrThrow()
+      if (updated.numUpdatedRows !== 1n) reject('conflict')
+    }
+    if (changes.chatCommit.operations.length) {
+      await writeOperations(tx, k, r, changes.chatCommit.opStep, changes.chatCommit.operations)
+    }
+  }
   // 写入多个效果也可能耗时。超时则整个事务回滚，用原请求重验，旧票只能走结算。
-  if (write?.kind === 'reserve' || write?.update) {
+  if (write?.kind === 'reserve' || write?.update || changes.chatCommit && !changes.create) {
     const now = await dbNow(tx)
     if (now >= state.saved!.record.lease!.untilMs || now - state.now + r.activeMs >= limitsFor(profile).deadlineMs
-      || (write.kind === 'reserve' && beijingDay(now) !== write.attempt.charge.day)) throw retry
+      || (write?.kind === 'reserve' && beijingDay(now) !== write.attempt.charge.day)) throw retry
   }
 }
 
@@ -231,28 +282,39 @@ export function mysqlRunStore(db: Db, session: Session, input: StoreOptions = {}
         }
       }
     },
+    chatHistory(scope) {
+      return scan(scope, async (tx, k) => (await tx.selectFrom('agent_run as r').innerJoin('run_step as s','r.run_id','s.run_id')
+        .select('s.result').where(e => e.and(k)).where('r.team_id','=',options.teamId).where('r.status','=','done').where('r.mode','=','chat')
+        .where('s.logical_key','in',['chat-side','revoke-1']).where('s.winner','is not',null)
+        .orderBy('r.expected_matter_version').execute()).map(s => JSON.parse(s.result!)))
+    },
     unsettled(scope) {
       return scan(scope, async (tx, k) => {
         const rows = await tx.selectFrom('run_attempt as a').innerJoin('agent_run as r', 'r.run_id', 'a.run_id')
-          .selectAll('a').select('r.funding').where('r.team_id', '=', options.teamId)
-          .where('r.owner_id', '=', k.owner_id).where('r.matter_id', '=', k.matter_id).where('r.topic', '=', k.topic)
+          .selectAll('a').select(['r.funding', 'r.status', 'r.topic']).where('r.team_id', '=', options.teamId)
+          .where('r.owner_id', '=', k.owner_id).where('r.matter_id', '=', k.matter_id)
           .where('a.settlement', 'in', ['started', 'pending'])
           .orderBy('a.started_at').orderBy('a.run_id').orderBy('a.step_no').orderBy('a.attempt_no')
           .execute()
-        return rows.map(row => decodeAttempt(row, row.funding).charge)
+        return rows.map(row => {
+          const charge = decodeAttempt(row, row.funding).charge
+          const reconcilable = row.status === 'failed' || row.status === 'cancelled' || row.topic !== k.topic
+          return reconcilable ? { ...charge, reconcilable: true } : charge
+        })
       })
     },
     recoverable(scope) {
       return scan(scope, async (tx, k) => {
         const now = await dbNow(tx)
-        const rows = await tx.selectFrom('agent_run').select(['run_id', 'version'])
-          .where('team_id', '=', options.teamId).where(e => e.and(k))
+        const rows = await tx.selectFrom('agent_run').select(['run_id', 'version', 'owner_id', 'matter_id', 'topic'])
+          .where('team_id', '=', options.teamId).where('owner_id', '=', k.owner_id).where('matter_id', '=', k.matter_id)
           .where(e => e.or([
-            e.and([e('status', '=', 'running'), e.or([e('lease_until', 'is', null), e('lease_until', '<=', now),
+            e.and([e('topic', '!=', k.topic), e('status', 'in', ['running', 'paused'])]),
+            e.and([e('topic', '=', k.topic), e('status', '=', 'running'), e.or([e('lease_until', 'is', null), e('lease_until', '<=', now),
               sql<boolean>`active_used_ms + ${now} >= active_since + deadline_ms`])]),
-            e.and([e('status', '=', 'paused'), e('paused_at', '<=', now - pauseLimit)]),
+            e.and([e('topic', '=', k.topic), e('status', '=', 'paused'), e('paused_at', '<=', now - pauseLimit)]),
           ])).orderBy('run_id').execute()
-        return rows.map(row => ({ runId: row.run_id, expectedVersion: row.version, scope: { ...scope } }))
+        return rows.map(row => ({ runId: row.run_id, expectedVersion: row.version, scope: scopeOf(row) }))
       })
     },
   }
