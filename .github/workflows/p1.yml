@@ -69,3 +69,34 @@ jobs:
           npm --prefix packages/memory run test:mysql
       - if: always()
         run: docker compose -f apps/compose.yaml down
+
+  decision-pages:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [chromium, webkit]
+    env:
+      MODEL_MODE: fake
+      ZHIHU_MODE: fake
+      ONNXRUNTIME_NODE_INSTALL: skip
+      P2_BROWSER: ${{ matrix.engine }}
+      WRANGLER_SEND_METRICS: 'false'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - name: Install the browser from the locked Playwright release
+        run: ./node_modules/.bin/playwright-core install --with-deps "$P2_BROWSER"
+      - run: npm run db:p1
+      - run: node scripts/build-pages.mjs
+      - name: T13 decision paths on the published build (offline providers)
+        run: npm run test:p2:pages
+      - if: always()
+        run: docker compose -f apps/compose.yaml down --volumes
