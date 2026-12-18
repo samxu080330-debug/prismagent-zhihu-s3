@@ -13,7 +13,7 @@ import {
 } from '@prism/decision'
 import { readMaterial } from '../adapters/materials.ts'
 import { offlineModel } from './model.ts'
-import { withResearch } from './research.ts'
+import { temporarySources, withResearch } from './research.ts'
 import type { TaskContext, Options } from './types.ts'
 
 const clock = {now:Date.now,sleep:(ms:number,signal:AbortSignal)=>delay(ms,undefined,{signal})}
@@ -208,12 +208,6 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       }
     }
     const expiry=new Map<string,number>()
-    function available() {
-      return sources?.map((x):Source=>{
-        if (x.provider==='personal' || x.status!=='original' || (expiry.get(x.id) ?? 0)>Date.now()) return x
-        return {id:x.id,provider:x.provider,version:x.version,runId:x.runId,status:'expired',reason:'网页授权已过期'}
-      })
-    }
     const {runId}=run
     const runs=mysqlRunStore(db,session)
     function check() {
@@ -273,7 +267,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
               })
             break
           }
-          case 'profile': await delegate(profile(requireState(s.config),runId,requireState(claim),available() ?? [])); break
+          case 'profile': await delegate(profile(requireState(s.config),runId,requireState(claim),temporarySources(sources ?? [],expiry).sources)); break
           case 'review': await delegate(review(requireState(s.config),requireState(s.board))); break
           case 'experiment': await delegate(experiment(requireState(s.scenarios.find(x=>x.id===s.job?.targetId)))); break
           case 'changes': await delegate(changes(requireState(s.comparison).diffs)); break
@@ -301,7 +295,7 @@ export function tasks(env:NodeJS.ProcessEnv,options:Options) {
       const status=final.status==='cancelled'?'cancelled':attached?jobView(final,s.job!).status:'stale'
       const receipt:DecisionReceipt={...out,status}
       await repo.resolve(receipt)
-      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') receipt.sources=available()
+      if (attached && !signal.aborted && sources && enabled(env) && env.FEATURE_RETRIEVAL_CHAT==='true') Object.assign(receipt,temporarySources(sources,expiry))
       return {receipt,empty:!final.budget.calls && !final.budget.actions}
     })
     if (receipt.status!=='stale') ctx.publish({type:'decision_result',runId,requestId,status:receipt.status})

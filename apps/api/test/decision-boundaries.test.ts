@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { sql } from 'kysely'
+import { temporarySources } from '../src/decision/research.ts'
 import { accounts, blocker, fixture, provider, quick, scenarios } from '../testing/decisions.ts'
 
 const x=scenarios[0]
@@ -124,4 +125,24 @@ test('热关闭阻止新专家和迟到剖面，旧试算与账目可读',async 
   assert.equal(view.scenarios.length,1)
   assert.equal((await accounts(f.db(),view.task!)).calls,1)
   assert.equal(attempts,1)
+})
+
+test('原文仅在授权窗口内随单次回执交付，按最早期限收回，不留无期限、倒退或过期片段',()=>{
+  const original={runId:'r',status:'original' as const,relation:'uncertain' as const,version:1,quote:'临时片段',start:0,end:4}
+  const local={...original,id:'m',provider:'personal'}
+  const sources=[{...original,id:'x',provider:'alpha'},{...original,id:'y',provider:'beta'},local]
+  const expiry=new Map([['x',70_000],['y',65_000]])
+  assert.equal(temporarySources(sources,expiry,64_900).sourceTtlMs,100)
+  const crossed=temporarySources(sources,expiry,65_000)
+  assert.equal(crossed.sourceTtlMs,5000)
+  assert.equal(crossed.sources[1].status,'expired')
+  for (const response of [temporarySources(sources,expiry,70_001),temporarySources(sources,expiry,0),temporarySources(sources,new Map(),64_900)]) {
+    assert.equal(response.sourceTtlMs,undefined)
+    for (const x of response.sources.slice(0,2)) {
+      assert.equal(x.status,'expired')
+      assert.equal(x.quote,undefined)
+      assert.equal(x.relation,undefined)
+    }
+    assert.deepEqual(response.sources[2],local)
+  }
 })

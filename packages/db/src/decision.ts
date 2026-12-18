@@ -207,7 +207,7 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
       }
     },
     async resolve(receipt:DecisionReceipt) {
-      const {sources,...safe} = receipt
+      const {sources,sourceTtlMs,...safe} = receipt
       await q.updateTable('decision_receipt').set({payload:JSON.stringify(safe)})
         .where(e=>e.and({...key,request_id:receipt.requestId})).execute()
     },
