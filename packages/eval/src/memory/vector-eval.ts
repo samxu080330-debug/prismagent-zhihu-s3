@@ -135,8 +135,6 @@ async function runWorker(dataset: DatasetName, arm: VectorArm, threads: number):
       samples.push(pair(people[index], output))
     }
     const result = metrics(samples)
-    enforce(result)
-    if (arm !== 'file') assert.equal(result.visibilityErrors, 0, '双时间与授权可见集合错误')
     const mean = latencies.reduce((a, b) => a + b, 0) / latencies.length
     return {
       dataset,
@@ -237,6 +235,7 @@ if (import.meta.main) {
       datasets: {},
     }
     const datasetReports: Record<string, unknown> = {}
+    const checks: { arm: VectorArm, result: ReturnType<typeof metrics> }[] = []
     for (const ds of datasets) {
       const armsOut: Record<string, Omit<WorkerPayload, 'samples'>> = {}
       const samplesByArm = {} as Record<VectorArm, Sample[]>
@@ -247,6 +246,7 @@ if (import.meta.main) {
         })
         const parsed = JSON.parse(raw) as WorkerPayload
         const { samples, ...summary } = parsed
+        checks.push({ arm, result: summary.metrics })
         armsOut[arm] = summary
         samplesByArm[arm] = samples
       }
@@ -262,5 +262,10 @@ if (import.meta.main) {
       writeFileSync(target, text, 'utf8')
     }
     process.stdout.write(text)
+    // 一遍回放须能留下所有臂的失败计数。先写脱敏摘要，再以同一零容忍门槛退出。
+    for (const { arm, result } of checks) {
+      enforce(result)
+      if (arm !== 'file') assert.equal(result.visibilityErrors, 0, '双时间与授权可见集合错误')
+    }
   }
 }
