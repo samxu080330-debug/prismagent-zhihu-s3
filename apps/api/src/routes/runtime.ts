@@ -129,7 +129,8 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
         return !!(task && !now.taskMode || memory && !now.memory || (materials?.count || task?.local) && !now.retrieval)
       }
       const make = (lane:'body'|'guard'|'side'|'rewrite'|'task') =>
-        localModel({scope,profile,runId,lane,signal},options,current!.text,run.step,flags.retrieval,disabled)
+        localModel({scope,profile,runId,lane,signal},options,current!.text,run.step,flags.retrieval,disabled,
+          'excerpt' in data ? data.excerpt : undefined)
       const model = make(task ? 'task' : 'body')
       const ports:TaskPorts = {
         ...base,model,modelFor:lane => lane === 'body' ? model : make(lane),read:data.read,

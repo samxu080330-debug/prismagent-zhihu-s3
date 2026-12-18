@@ -9,7 +9,8 @@ const call = (name:string,args:unknown):Script => ({events:[{type:'tool_call',in
   argsJson:JSON.stringify(args)},usage(),{type:'done',stopReason:'tool_calls'}]})
 
 // 仅作本机协议驱动。正常走 D 的收流、校验和记账路径，不评价答案质量。
-function scripted(ctx:ModelContext,req:ModelRequest,current:string,step:number,iteration:number,maySearch:boolean):Script {
+type Excerpt = (ref:string) => string|undefined
+function scripted(ctx:ModelContext,req:ModelRequest,current:string,step:number,iteration:number,maySearch:boolean,excerpt?:Excerpt):Script {
   if (ctx.lane === 'side') return json({boundaries:{corrections:[],refusals:[],reopened:[],stop_asking:false},ops:[]})
   if (ctx.lane === 'guard') {
     const p = JSON.parse(req.messages[0].content)
@@ -39,14 +40,19 @@ function scripted(ctx:ModelContext,req:ModelRequest,current:string,step:number,i
   const available = schema.segments.items.properties.cites.items.enum ?? []
   const cite = available.find(ref => ref.startsWith('s')) ?? available.find(ref => ref.startsWith('u')) ??
     available.findLast(ref => ref.startsWith('m'))
-  const segments = [{cites:cite ? [cite] : [],text:'已标出本轮可核对的依据。'}]
+  // 假上游只复述当前获准窗口里的完整短句。可能带有标记、联系方式或令牌的窗口不回显。
+  const source = cite && excerpt?.(cite)
+  const phrase = source && !/[<>@\\/]|\d(?:[ -]?\d){5}|[a-zA-Z0-9_-]{20,}/u.test(source) &&
+    source.trim().split(/[。；！？\n，]/u,1)[0].trim()
+  const segments = cite && phrase && phrase.length <= 80 && !/[“”「」]/u.test(phrase)
+    ? [{cites:[cite],text:'“'+phrase+'”'}] : []
   if (end.name === 'answer') return call('answer',{segments,next:[]})
   const turn = req.messages.find(m => m.content.startsWith('<turn_state>'))?.content.split('<turn_state>')[1]
   const question = turn && JSON.parse(turn.split('<')[0]).本轮提问事项
   return call('ask_user',{target:schema.target?.enum[0],segments,question:question ?? '还有什么需要补充？'})
 }
 
-export function localModel(ctx:ModelContext, options:ApiOptions, current:string, step:number, maySearch:boolean,disabled:()=>boolean):Model {
+export function localModel(ctx:ModelContext, options:ApiOptions, current:string, step:number, maySearch:boolean,disabled:()=>boolean,excerpt?:Excerpt):Model {
   const model = options.modelFor?.(ctx)
   let iteration = 0
   return {
@@ -60,7 +66,7 @@ export function localModel(ctx:ModelContext, options:ApiOptions, current:string,
         yield {type:'usage',usage:{inputMissTokens:0,inputHitTokens:0,outputTokens:0}}
         throw e
       }
-      const source = model ?? fakeModel([scripted(ctx,req,current,step,iteration++,maySearch)])
+      const source = model ?? fakeModel([scripted(ctx,req,current,step,iteration++,maySearch,excerpt)])
       yield* source.generate(req,signal,first)
     },
     discardReasoning() { model?.discardReasoning() },
