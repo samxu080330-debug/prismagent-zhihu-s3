@@ -65,6 +65,11 @@ export function useMatter(id: string, mode: Mode, reset: DecisionProps['deleted'
       }
     } catch (error) {
       if (lifecycle.signal.aborted || ticket !== serial.current) return current.current
+      if (error instanceof ApiError && [401, 403].includes(error.status)) {
+        invalidate(true)
+        current.current = blank(id)
+        publish(current.current)
+      }
       if (!(error instanceof ApiError) || error.status !== 404) throw error
       if (exists.current) { stop(); reset() }
       else {
@@ -158,7 +163,7 @@ export function useMatter(id: string, mode: Mode, reset: DecisionProps['deleted'
     } catch (error) {
       if (error instanceof ApiError && error.status === 0 && options?.requestId && !lifecycle.signal.aborted && token === epoch.current) retries.set(requestId, body)
       else retries.delete(requestId)
-      if (error instanceof ApiError && [0, 404, 409].includes(error.status)) await refresh().catch(handle)
+      if (error instanceof ApiError && [0, 401, 403, 404, 409, 503].includes(error.status)) await refresh().catch(handle)
       handle(error)
       throw error
     } finally {

@@ -50,6 +50,22 @@ jobs:
       - run: npm run migrate:p1
       - run: npm run test:p1
       - run: npm run test:p1:web
+      - name: 发布页接入同源 Node 与 MySQL（1280 与 375，离线模型）
+        env:
+          P1_DB_PORT: '33084'
+          FEATURE_MEMORY_CHAT: 'true'
+          FEATURE_RETRIEVAL_CHAT: 'true'
+          FEATURE_TASK_MODE: 'true'
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          # Ubuntu 镜像预装 Chrome。自托管机缺失时使用锁文件中的 Playwright 安装 Chromium。
+          if ! test -x "$CHROMIUM_EXECUTABLE"; then
+            ./node_modules/.bin/playwright-core install --with-deps chromium
+            unset CHROMIUM_EXECUTABLE
+          fi
+          npm run migrate:p1
+          node scripts/build-pages.mjs
+          node web/tests/p1-pages.mjs
       - name: Prepare and verify pinned CPU encoder assets for integration tests
         env:
           NODE_USE_ENV_PROXY: '1'
