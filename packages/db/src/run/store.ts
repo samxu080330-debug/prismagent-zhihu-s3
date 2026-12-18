@@ -1,6 +1,6 @@
 import { sql } from 'kysely'
 import { beijingDay, limitsFor } from '@prism/agent-core'
-import type { AttemptCharge, Scope } from '@prism/agent-core/ports'
+import type { AttemptCharge, ResolvedSource, Scope } from '@prism/agent-core/ports'
 import {
   identifier, liveRevision, nonnegative, pauseLimit, reject, sameScope, storeFor, summarizeRun, type ChangeSet, type Driver,
   type Locked, type LockRequest, type SavedRun, type StoreOptions,
@@ -66,7 +66,10 @@ function restore(
 }
 
 // 会话及主体锁由调用方取得。先无锁定位不可变的范围、资金来源、预留日，按序加锁后再做比对。
-async function lock(tx: RunTx, user: string, options: StoreOptions, keys: LockRequest) {
+interface MysqlOptions extends StoreOptions {
+  verifyExternal?(tx: Db, scope: Scope, rows: ResolvedSource[], nowMs: number): Promise<boolean>
+}
+async function lock(tx: RunTx, user: string, options: MysqlOptions, keys: LockRequest, base: Db) {
   let prior: Locked['prior']
   if (keys.requestId) {
     const old = await tx.selectFrom('request_receipt as q').leftJoin('run_request as r', join => join
@@ -174,6 +177,9 @@ async function lock(tx: RunTx, user: string, options: StoreOptions, keys: LockRe
     }
   }
   // 等锁可能跨过租约或北京时间零点，不沿用排队前的时钟。
+  if (keys.finish?.external?.length && sameScope(scope, state.scope)) {
+    state.verifiedExternal = await options.verifyExternal?.(base, scope, keys.finish.external, await dbNow(tx))
+  }
   state.now = await dbNow(tx)
   if (a?.stage === 'begin' && state.daily!.day !== beijingDay(state.now)) throw retry
   return { state, dailyKeys }
@@ -245,14 +251,15 @@ async function save(
   }
 }
 
-export function mysqlRunStore(db: Db, session: Session, input: StoreOptions = {}) {
+export function mysqlRunStore(db: Db, session: Session, input: MysqlOptions = {}) {
   const binding = { tokenHash: session.tokenHash }
   const options = { ...input, teamId: identifier(input.teamId ?? 'team') }
-  function transaction<T>(fn: (tx: RunTx, user: string) => Promise<T>) {
-    return db.transaction().setIsolationLevel('read committed').execute(async trx => {
+  function transaction<T>(fn: (tx: RunTx, user: string, base: Db) => Promise<T>) {
+    const apply = async (trx: Db) => {
       const user = await owner(trx, binding, true)
-      return fn(trx.withTables<RunTables>(), user)
-    })
+      return fn(trx.withTables<RunTables>() as RunTx, user, trx)
+    }
+    return db.isTransaction ? apply(db) : db.transaction().setIsolationLevel('read committed').execute(apply)
   }
   function scan<T>(scope: Scope, fn: (tx: RunTx, k: MatterKey) => Promise<T>) {
     return transaction(async (tx, user) => {
@@ -265,8 +272,8 @@ export function mysqlRunStore(db: Db, session: Session, input: StoreOptions = {}
     async execute(keys, decide) {
       for (let attempt = 0; ; attempt++) {
         try {
-          return await transaction(async (tx, user) => {
-            const { state, dailyKeys } = await lock(tx, user, options, keys)
+          return await transaction(async (tx, user, base) => {
+            const { state, dailyKeys } = await lock(tx, user, options, keys, base)
             const changes: ChangeSet = {}
             const value = decide(state, changes)
             // 未获准的尝试连首次分配的空日账都回滚。
@@ -277,7 +284,7 @@ export function mysqlRunStore(db: Db, session: Session, input: StoreOptions = {}
         } catch (error) {
           if (error instanceof NoWrite) return error.value
           const code = (error as NodeJS.ErrnoException).code
-          if (error !== retry && code !== 'ER_DUP_ENTRY' && code !== 'ER_LOCK_DEADLOCK') throw error
+          if (db.isTransaction || error !== retry && code !== 'ER_DUP_ENTRY' && code !== 'ER_LOCK_DEADLOCK') throw error
           if (attempt >= 2) reject('conflict')
         }
       }

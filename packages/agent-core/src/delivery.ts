@@ -116,7 +116,7 @@ export function closedSegments(raw: string, offset: number, target?: string) {
 
 export function stripMessageRefs(text: string, refs: ReadonlySet<string>): string {
   if (!refs.size) return text
-  return text.replace(/([ \t]*)\[(m\d+)\]([ \t]*)/g, (match, before: string, ref: string, after: string, offset: number, whole: string) => {
+  return text.replace(/([ \t]*)\[([mus]\d+)\]([ \t]*)/g, (match, before: string, ref: string, after: string, offset: number, whole: string) => {
     if (!refs.has(ref)) return match
     const atStart = offset === 0 || whole[offset - 1] === '\n'
     const atEnd = offset + match.length === whole.length || whole[offset + match.length] === '\n'

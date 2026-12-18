@@ -220,7 +220,9 @@ function validateChatCommit(s: Locked, r: RunRecord, cc: ChatCommit) {
     body.runId !== r.runId || body.step !== r.step || body.attempt !== r.latest?.attempt || update.next.status !== 'done'
     || update.actions.length > 2 || update.actions.length === 2 && update.actions[0].kind !== 'propose'
     || !end || (end.kind !== 'answer' && end.kind !== 'request_permission') || (checked.operations.length && !cursor)
-    || r.budget.actions + update.actions.length > 17 || !verifyResolvedSources(sources, messages, s.ledgerSources ?? new Map())
+    || r.budget.actions + update.actions.length > 17 ||
+    !verifyResolvedSources(sources.filter(x => !x.kind), messages, s.ledgerSources ?? new Map()) ||
+    (cc.external?.length && !s.verifiedExternal) || sources.some(x => x.kind && !cc.external?.some(y => digest(x) === digest(y)))
     || digest(end.kind === 'answer' ? (end.payload as { cites: string[] }).cites : []) !== digest(sources.map(x => x.objectKey ?? x.id))
     || Object.entries(cursor?.checkedMessageIds ?? {}).some(([id,v]) => messages.get(id)?.version !== v)) reject('conflict')
   const stepWinners: { step: number, winner: number, result?: string }[] = []
@@ -399,6 +401,7 @@ export function storeFor(driver: Driver): RecoverableRunStore {
       return driver.execute({
         ...guard,
         finish: {
+          external: chatCommit?.external,
           sources: chatCommit ? [...new Set([...sourceIds(chatCommit.update, chatCommit.resolvedSources),
             ...Object.keys(chatCommit.cursor?.checkedMessageIds ?? {})])].sort() : [],
           ledgerKeys: chatCommit?.resolvedSources.flatMap(x => x.objectKey ? [x.objectKey] : []).sort(),

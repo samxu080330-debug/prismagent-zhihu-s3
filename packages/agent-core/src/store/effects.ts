@@ -29,7 +29,7 @@ export function sourceIds(update: StepUpdate, resolved?: readonly ResolvedSource
   try {
     const ids = actionCost(update.actions) ? update.actions.flatMap(a => a.kind === 'propose' ? a.ops.flatMap(op =>
       object(op) && object(op.source) && typeof op.source.id === 'string' ? [op.source.id] : []) : []) : []
-    for (const s of resolved ?? []) ids.push(s.id)
+    for (const s of resolved ?? []) if (!s.kind) ids.push(s.id)
     return [...new Set(ids)].sort()
   } catch {
     return []
