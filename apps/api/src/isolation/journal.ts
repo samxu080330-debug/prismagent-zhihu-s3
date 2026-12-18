@@ -52,12 +52,15 @@ export class DeletionJournal {
   #dir: string
   #file: string
   #head: string
+  #size: number
   #entries = new Map<string, Marker>()
 
   constructor(dir: string, seed: string) {
     this.#dir = dir
     this.#file = join(dir, 'deletions.log')
-    const lines = read(this.#file).split('\n')
+    const contents = read(this.#file)
+    this.#size = Buffer.byteLength(contents)
+    const lines = contents.split('\n')
     if (!valid(seed) || lines.shift() !== seed || lines.pop() !== '') throw new Error('invalid_deletion_log')
     const head = read(join(dir, 'deletions.head'))
     let previous = seed
@@ -88,7 +91,11 @@ export class DeletionJournal {
     }
     if (read(join(this.#dir, 'deletions.head')) !== this.#head) throw new Error('stale_deletion_writer')
     const digest = chain(this.#head, entry)
-    appendFileSync(this.#file, JSON.stringify({ entry, digest }) + '\n', { flush: true, mode: 0o600 })
+    const stat = lstatSync(this.#file)
+    if (!stat.isFile() || stat.mode & 0o077 || stat.size !== this.#size) throw new Error('missing_deletion_record')
+    const line = JSON.stringify({ entry, digest }) + '\n'
+    appendFileSync(this.#file, line, { flush: true, mode: 0o600 })
+    this.#size += Buffer.byteLength(line)
     this.#entries.set(entry.target, entry)
     this.#head = digest
     replace(this.#dir, 'deletions.head', digest)

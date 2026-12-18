@@ -1,7 +1,7 @@
 import { closure } from './erase.ts'
 import { withdraw } from './weights.ts'
 import { sql, type RawBuilder } from 'kysely'
-import { DataError, type Db, type Session } from '@prism/db'
+import { DataError, isolation, checkGate, type Db, type Session } from '@prism/db'
 import { memoryFor, type Invalidate } from './index.ts'
 import { empty, validateBinding, type Binding, type Driver, type State, type Tx } from './store.ts'
 
@@ -127,6 +127,8 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
           .select('p.owner_id').where('s.token_hash', '=', tokenHash).forUpdate().executeTakeFirst()
         if (!owner) throw new DataError('unauthenticated')
         const { owner_id } = owner
+        const gate = isolation(db)
+        if (gate) checkGate(gate,owner_id,scope.matterId,write)
         const scoped = { owner_id, matter_id: scope.matterId, topic: scope.topic }
         const matter = await trx.selectFrom('matter').select('version').where(e => e.and(scoped)).forUpdate().executeTakeFirst()
         if (!matter) throw new DataError('not_found')
@@ -153,6 +155,7 @@ export function mysqlDriver(db: Db, session: Session, binding: Binding): Driver 
           },
         })
         if (before) await persist(trx, key, before, state)
+        if (gate) checkGate(gate,owner_id,scope.matterId,write)
         return structuredClone(result)
       }
       return db.isTransaction ? apply(db) : db.transaction().setIsolationLevel('read committed').execute(apply)

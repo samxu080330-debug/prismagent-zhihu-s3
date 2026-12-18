@@ -59,7 +59,7 @@ export async function archiveAttempts(tx: Db, owner: string, matter: string) {
   const { rows } = await sql<Stored>`select a.*, r.team_id, r.funding,
       t.provider,t.billing_account_ref,t.provider_request_id,t.input_miss,t.input_hit,t.output_tokens,t.paid
     from agent_run r join run_attempt a using(run_id)
-    left join attempt_receipt t using(run_id, step_no, attempt_no)
+    left join attempt_receipt t on a.run_id=t.run_id and a.step_no=t.step_no and a.attempt_no=t.attempt_no
     where r.owner_id=${owner} and r.matter_id=${matter} order by a.billing_day, a.run_id, a.step_no, a.attempt_no`.execute(tx)
   for (const a of rows) {
     const call: ModelCall = JSON.parse(a.model_call)

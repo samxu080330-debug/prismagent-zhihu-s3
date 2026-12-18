@@ -10,6 +10,7 @@ assert.equal(sha256, '688c62794486b3cd5374a66509d7d270e6b0d952b64fdb7137cf804d08
 assert.equal(readFileSync(new URL('isolation.sha256', directory), 'utf8'), sha256 + '  isolation.json\n')
 export type Kind = 'chat' | 'task'
 export const plan = JSON.parse(bytes.toString('utf8')) as {
+  erase: { messages: string[], material: string }
   rate: { sameIpVisitors: number, chatPerVisitor: number, newSessionsPerIp: number, retryAttempts: number }
   load: {
     levels: number[], durationMs: number, interruptAtMs: number, mix: Kind[],

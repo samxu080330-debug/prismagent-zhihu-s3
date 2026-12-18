@@ -52,3 +52,6 @@ export async function checkSchema(db: Db) {
 }
 export { migrateDecision } from '../migrations/decision_001.ts'
 export { withDecision, purgeDecision, decisionData, type DecisionRecord, type DecisionRepository, type DecisionChecks } from './decision.ts'
+export { archiveAttempts } from './isolation/billing.ts'
+export { attachIsolation, checkGate, isolation, touch } from './isolation/runtime.ts'
+export { dependencyKey } from './isolation/transaction.ts'
