@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import type { Controls } from './App'
 import type { Memory, Message, Rights } from './types'
 
@@ -8,11 +8,11 @@ const choices = [
   ['recommend', '允许后续对话主动使用并标出处'], ['cite', '允许本轮引用我选中的条目'],
 ] as const
 
-function Grants({ snapshot, run, pending }: Props) {
+function Grants({ snapshot, run, pending, title }: Props & { title: RefObject<HTMLLegendElement | null> }) {
   const [rights, set] = useState<Rights>(snapshot.rights)
   const changed = choices.some(([k]) => rights[k] !== snapshot.rights[k])
   const revoke = choices.some(([k]) => snapshot.rights[k] && !rights[k])
-  return <fieldset className="p1-box"><legend>使用范围</legend>
+  return <fieldset className="p1-box"><legend ref={title}>使用范围</legend>
     {choices.map(([key, label]) => <label key={key} className="p1-check">
       <input type="checkbox" checked={rights[key]} onChange={e => set({ ...rights, [key]: e.target.checked })} />{label}</label>)}
     <small>摘录和指定引用只在本轮生效。保存摘录需同时允许保留。跨领域使用始终关闭。</small>
@@ -81,6 +81,10 @@ function Excerpt({ source, old, controls, close }: { source: Message; old?: Memo
 }
 
 export function Recall(p: Props) {
+  const heading = useRef<HTMLHeadingElement>(null)
+  const usage = useRef<HTMLLegendElement>(null)
+  const confirmed = useRef<HTMLHeadingElement>(null)
+  useLayoutEffect(() => { heading.current?.focus({ preventScroll: true }) }, [])
   const { snapshot, mode, run, selected, choose, openChat, excerpt } = p
   const { memories, messages, features, boundaries, consentVersion, rights } = snapshot
   const [sourceId, pick] = useState(excerpt)
@@ -91,16 +95,22 @@ export function Recall(p: Props) {
   const source = messages.find(m => m.id === sourceId)
   const write = mode === 'normal'
   const canSave = features.memory && rights.excerpt && rights.retain
+  function closeExcerpt() {
+    pick(undefined)
+    correct(undefined)
+    usage.current?.scrollIntoView({ block: 'start' })
+    confirmed.current?.focus()
+  }
   return <div className="p1-panel">
-    <h1>我记住了什么</h1>
+    <h1 ref={heading} tabIndex={-1}>我记住了什么</h1>
     {!!boundaries.length && <section><h2>对话边界</h2>{boundaries.map(b =>
       <div className="p1-line" key={b.targetObjectKey}><q>{b.quote}</q>
         {write && <button onClick={() => run('revoke_ledger', { targetObjectKey: b.targetObjectKey,
           targetRevision: b.targetRevision, action: b.action })}>{b.action === 'relock' ? '恢复拒谈' : '撤销这条记录'}</button>}
       </div>)}</section>}
     {!features.memory && <p>{snapshot.version ? '记忆功能暂未开启。' : '发出第一条消息后，可以查看这个事项的可用权限。'}</p>}
-    {write && features.memory && <Grants key={consentVersion + '.' + messages.at(-1)?.id} {...p} />}
-    <section><h2>已确认的记忆</h2>
+    {write && features.memory && <Grants key={consentVersion + '.' + messages.at(-1)?.id} {...p} title={usage} />}
+    <section><h2 ref={confirmed} tabIndex={-1}>已确认的记忆</h2>
       {!memories.length && <p>目前没有可查看的记忆。</p>}
       {memories.map(item => <div key={item.id} className="p1-box">
         <p><q>{item.exactSpan.quote}</q></p>
@@ -137,7 +147,7 @@ export function Recall(p: Props) {
         {messages.map((m, i) => <option key={m.id} value={m.id}>{i + 1}. {m.text.slice(0, 48)}</option>)}
       </select></label>
       {canSave && source && (!correction || old) && <Excerpt key={[source.id, source.version, correction, consentVersion].join('.')}
-        source={source} old={old} controls={p} close={() => { pick(undefined); correct(undefined) }} />}
+        source={source} old={old} controls={p} close={closeExcerpt} />}
     </section>}
   </div>
 }

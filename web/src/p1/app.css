@@ -26,7 +26,7 @@ html:has(.p1-app), body:has(.p1-app) { overflow: hidden; scrollbar-gutter: auto 
   width: min(100%, 1440px); margin: 0 auto; padding-inline: clamp(16px, 4vw, 60px);
 }
 .p1-layout > nav { padding: 44px 0; display: flex; flex-direction: column; gap: 8px; overflow: auto }
-.p1-layout > main { min-width: 0; min-height: 0; overflow: auto; scrollbar-gutter: stable }
+.p1-layout > main { min-width: 0; min-height: 0; overflow: auto; scrollbar-gutter: stable; scroll-padding-block: 12px }
 .p1-app :where(button:not(.prism-cite)) {
   cursor: pointer; display: inline-flex; gap: 7px; align-items: center; justify-content: center;
   border-radius: 9px; border: 1px solid var(--primary-line); padding: 6px 14px; min-height: 39px;
@@ -58,6 +58,8 @@ html:has(.p1-app), body:has(.p1-app) { overflow: hidden; scrollbar-gutter: auto 
 .p1-box > * + * { margin-block-start: 10px }
 .p1-box :is(ul,ol), .p1-reply ul { padding-inline-start: 22px }
 .p1-box legend { padding: 1px 10px; font-size: 19px; color: var(--primary-deep) }
+.p1-box legend + .p1-check input { scroll-margin-block-start: 4rem }
+.p1-panel :is(h1,h2)[tabindex]:focus-visible { outline-offset: 0 }
 .p1-line { justify-content: space-between }
 .p1-line > label { flex: 1; min-width: 120px }
 .p1-check { display: flex; gap: 9px; align-items: center; cursor: pointer }
@@ -95,6 +97,7 @@ html:has(.p1-app), body:has(.p1-app) { overflow: hidden; scrollbar-gutter: auto 
   .p1-box, .p1-line { padding: 12px }
   .p1-chat { padding: 0 1px 10px }
   .p1-tools button { min-height: 44px; min-width: 44px; padding-inline: 2px }
+  .p1-reply .prism-cite { min-width: 44px; min-height: 44px; border-radius: 22px; font-size: 14px }
   .p1-reply .prism-cite::after { display: none }
   .p1-thread { padding: 14px 5px }
   .p1-input { padding: 6px; gap: 4px }

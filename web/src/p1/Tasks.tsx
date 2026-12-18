@@ -79,7 +79,7 @@ export function Tasks(p: Props) {
         {step.actions.includes('read_source') ? ' · 已读取材料' : ''}
         {step.changeReason ? ' · ' + step.changeReason : ''}</small>)}
       {!!t.diffFields?.length && <p>已变化的设置 · {t.diffFields.join('、')}</p>}
-      <small>上限 {money(t.budget.limit)} · 预留 {money(t.budget.reserved)} · 待核 {money(t.budget.pending)} · 已结算 {money(t.budget.settled)}</small>
+      <small>模拟计费，不实际扣款。上限 {money(t.budget.limit)} · 预留 {money(t.budget.reserved)} · 待核 {money(t.budget.pending)} · 已结算 {money(t.budget.settled)}</small>
       {t.report && <>
         <p>{t.report.summary}</p>
         {t.report.findings.map((finding, i) => <p key={i}>{finding.text}
