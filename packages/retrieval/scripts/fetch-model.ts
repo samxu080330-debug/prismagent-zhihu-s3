@@ -13,7 +13,7 @@ export async function fetchModel(options: { dir?: string, verifyOnly?: boolean }
   mkdirSync(folder, { recursive: true })
   const files: Record<string, string> = {}
   for (const asset of BGE_ASSETS) {
-    const dest = join(folder, asset.file)
+    const dest = assertOutsideCheckout(join(folder, asset.file))
     if (existsSync(dest)) {
       const actual = await sha256File(dest)
       if (actual !== asset.sha256) throw new Error(`cached_sha256_mismatch:${asset.file}:${actual}`)

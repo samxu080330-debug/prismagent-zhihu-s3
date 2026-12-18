@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -14,6 +14,8 @@ test('编码器版本包含模型修订号，模型目录校验拒绝仓库内�
   assert.throws(() => assertOutsideCheckout(process.cwd()), /model_dir_must_be_outside_checkout/)
   const dir = mkdtempSync(join(tmpdir(), 'prism-onnx-check-'))
   try {
+    symlinkSync(process.cwd(), join(dir, 'via-link'), 'junction')
+    assert.throws(() => assertOutsideCheckout(join(dir, 'via-link', 'not-made')), /model_dir_must_be_outside_checkout/)
     await assert.rejects(() => verifyModelDir(dir), /missing_model_asset/)
     writeFileSync(join(dir, 'tokenizer.json'), '{}', 'utf8')
     writeFileSync(join(dir, 'model_quantized.onnx'), 'bad', 'utf8')

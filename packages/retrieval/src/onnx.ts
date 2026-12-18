@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
-import { createReadStream, existsSync } from 'node:fs'
+import { createReadStream, existsSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import * as ort from 'onnxruntime-node'
+import type { Tensor } from 'onnxruntime-node'
 import { BertWordPieceTokenizer } from './tokenizer.ts'
 import { uint, unit, type Encoder } from './types.ts'
 
@@ -32,9 +32,14 @@ const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../..')
 
 export function assertOutsideCheckout(dir: string): string {
   const resolved = resolve(dir)
-  const rel = relative(repoRoot, resolved)
-  if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
-    throw new Error('model_dir_must_be_outside_checkout')
+  // 目标目录可能还未创建。检查已存在的最近祖先，避免经软链接把模型写回仓库。
+  let ancestor = resolved
+  while (!existsSync(ancestor) && dirname(ancestor) !== ancestor) ancestor = dirname(ancestor)
+  for (const path of [resolved, realpathSync(ancestor)]) {
+    const rel = relative(repoRoot, path)
+    if (!isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + sep)) {
+      throw new Error('model_dir_must_be_outside_checkout')
+    }
   }
   return resolved
 }
@@ -53,7 +58,7 @@ export async function verifyModelDir(folder = defaultModelDir()): Promise<{ fold
   const resolved = assertOutsideCheckout(folder)
   const files: Record<string, string> = {}
   for (const asset of BGE_ASSETS) {
-    const dest = join(resolved, asset.file)
+    const dest = assertOutsideCheckout(join(resolved, asset.file))
     if (!existsSync(dest)) throw new Error('missing_model_asset:' + asset.file)
     const actual = await sha256File(dest)
     if (actual !== asset.sha256) throw new Error(`sha256_mismatch:${asset.file}:${actual}`)
@@ -83,6 +88,8 @@ export async function onnxEncoder(options: OnnxEncoderOptions = {}): Promise<Onn
   const maxLength = uint(options.maxLength ?? 512, 8, 512)
   const { folder, files } = await verifyModelDir(options.modelDir)
   const tokenizer = BertWordPieceTokenizer.fromFile(files['tokenizer.json'], maxLength)
+  // 词法检索及默认记忆路径无需初始化原生库。
+  const ort = await import('onnxruntime-node')
   const session = await ort.InferenceSession.create(files['model_quantized.onnx'], {
     executionProviders: ['cpu'],
     intraOpNumThreads: threads,
@@ -106,7 +113,7 @@ export async function onnxEncoder(options: OnnxEncoderOptions = {}): Promise<Onn
     if (!texts.length) return []
     const batch = tokenizer.encodeBatch(texts)
     const dims = [batch.batchSize, batch.seqLen]
-    const feeds: Record<string, ort.Tensor> = {}
+    const feeds: Record<string, Tensor> = {}
     if (inputNames.has('input_ids')) feeds.input_ids = new ort.Tensor('int64', batch.inputIds, dims)
     if (inputNames.has('attention_mask')) feeds.attention_mask = new ort.Tensor('int64', batch.attentionMask, dims)
     if (inputNames.has('token_type_ids')) feeds.token_type_ids = new ort.Tensor('int64', batch.tokenTypeIds, dims)
@@ -134,7 +141,8 @@ export async function onnxEncoder(options: OnnxEncoderOptions = {}): Promise<Onn
   }
 
   const encoder: Encoder = {
-    version: BGE_ENCODER_VERSION,
+    version: maxLength === 512 && batchSize === 8 ? BGE_ENCODER_VERSION :
+      `${BGE_ENCODER_VERSION}/max-${maxLength}/batch-${batchSize}`,
     dimensions: BGE_DIMENSIONS,
     async query(text: string) {
       return (await infer([BGE_QUERY_PREFIX + text]))[0]

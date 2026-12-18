@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { localEncoder } from '../manual/local.ts'
 import { BGE_QUERY_PREFIX, defaultModelDir, dot, onnxEncoder } from '../src/index.ts'
 
@@ -70,6 +70,10 @@ export const PARITY_SENTENCES: readonly string[] = [
 const python = process.env.PYTHON ?? 'python3'
 const modelDir = process.env.PRISM_MODEL_DIR_EXACT ?? defaultModelDir()
 
+function cosine(a: Float32Array, b: Float32Array) {
+  return dot(a, b) / (Math.hypot(...a) * Math.hypot(...b))
+}
+
 const pyTokScript = `
 import json, sys
 from tokenizers import Tokenizer
@@ -84,63 +88,71 @@ for s in sentences:
 print(json.dumps(out))
 `
 
-const handle = await onnxEncoder({ modelDir, threads: 2 })
-try {
-  // 1. Token-by-token parity on all 60 sentences
-  const raw = execFileSync(python, ['-c', pyTokScript, join(modelDir, 'tokenizer.json')], {
-    input: JSON.stringify(PARITY_SENTENCES),
-    encoding: 'utf8',
-    maxBuffer: 32 * 1024 * 1024,
-  })
-  const pyTokens = JSON.parse(raw) as { ids: number[], mask: number[], type_ids: number[] }[]
-  assert.equal(pyTokens.length, PARITY_SENTENCES.length)
-  const mismatches: { index: number, text: string, nodeIds: number[], pyIds: number[] }[] = []
-  for (let i = 0; i < PARITY_SENTENCES.length; i++) {
-    const text = PARITY_SENTENCES[i]
-    const nodeIds = handle.tokenizer.encode(text)
-    const pyIds = pyTokens[i].ids
-    const same = nodeIds.length === pyIds.length && nodeIds.every((id, j) => id === pyIds[j])
-    if (!same) mismatches.push({ index: i, text: text.slice(0, 80), nodeIds, pyIds })
-  }
-  console.log(JSON.stringify({
-    stage: 'tokenizer',
-    total: PARITY_SENTENCES.length,
-    matched: PARITY_SENTENCES.length - mismatches.length,
-    mismatches: mismatches.slice(0, 10),
-  }, null, 2))
-  assert.equal(mismatches.length, 0, `tokenizer mismatches: ${mismatches.length}`)
-
-  // 2. Vector cosine similarity vs manual/local.ts (Python onnx_cpu.py)
-  const pyEnc = await localEncoder(2)
+if (import.meta.main) {
+  const handle = await onnxEncoder({ modelDir, threads: 2 })
+  process.env.PYTHON = python
+  process.env.PRISM_RETRIEVAL_CACHE ??= dirname(dirname(modelDir))
+  process.env.PRISM_RETRIEVAL_OFFLINE = '1'
   try {
-    const queries = PARITY_SENTENCES.slice(0, 15).filter(Boolean)
-    const docs = PARITY_SENTENCES.slice(15, 35).filter(Boolean)
-    const nodeDocs = await handle.encoder.documents(docs)
-    const pyDocs = await pyEnc.encoder.documents(docs)
-    const docCos = nodeDocs.map((v, i) => dot(v, pyDocs[i]))
-    const queryCos: number[] = []
-    for (const q of queries) {
-      const nv = await handle.encoder.query(q)
-      const pv = await pyEnc.encoder.query(q)
-      queryCos.push(dot(nv, pv))
+    // 1. Token-by-token parity on all 60 sentences
+    const raw = execFileSync(python, ['-c', pyTokScript, join(modelDir, 'tokenizer.json')], {
+      input: JSON.stringify(PARITY_SENTENCES),
+      encoding: 'utf8',
+      maxBuffer: 32 * 1024 * 1024,
+    })
+    const pyTokens = JSON.parse(raw) as { ids: number[], mask: number[], type_ids: number[] }[]
+    assert.equal(pyTokens.length, PARITY_SENTENCES.length)
+    const mismatches: { index: number, text: string, nodeIds: number[], pyIds: number[] }[] = []
+    for (let i = 0; i < PARITY_SENTENCES.length; i++) {
+      const text = PARITY_SENTENCES[i]
+      const input = handle.tokenizer.encodeBatch([text])
+      const nodeIds = input.ids[0]
+      assert.deepEqual(Array.from(input.attentionMask, Number), pyTokens[i].mask)
+      assert.deepEqual(Array.from(input.tokenTypeIds, Number), pyTokens[i].type_ids)
+      const pyIds = pyTokens[i].ids
+      const same = nodeIds.length === pyIds.length && nodeIds.every((id, j) => id === pyIds[j])
+      if (!same) mismatches.push({ index: i, text: text.slice(0, 80), nodeIds, pyIds })
     }
-    const all = [...queryCos, ...docCos]
-    const summary = {
-      stage: 'vectors',
-      queries: queries.length,
-      documents: docs.length,
-      minCosine: Math.min(...all),
-      meanCosine: all.reduce((a, b) => a + b, 0) / all.length,
-      maxCosine: Math.max(...all),
-      minQueryCosine: Math.min(...queryCos),
-      minDocCosine: Math.min(...docCos),
-      pyStats: pyEnc.stats(),
+    console.log(JSON.stringify({
+      stage: 'tokenizer',
+      total: PARITY_SENTENCES.length,
+      matched: PARITY_SENTENCES.length - mismatches.length,
+      mismatches: mismatches.slice(0, 10),
+    }, null, 2))
+    assert.equal(mismatches.length, 0, `tokenizer mismatches: ${mismatches.length}`)
+
+    // 2. Vector cosine similarity vs manual/local.ts (Python onnx_cpu.py)
+    const pyEnc = await localEncoder(2)
+    try {
+      const queries = PARITY_SENTENCES.slice(0, 15).filter(Boolean)
+      const docs = PARITY_SENTENCES.slice(15)
+      const nodeDocs = await handle.encoder.documents(docs)
+      const pyDocs = await pyEnc.encoder.documents(docs)
+      const docCos = nodeDocs.map((v, i) => cosine(v, pyDocs[i]))
+      const queryCos: number[] = []
+      for (const q of queries) {
+        const nv = await handle.encoder.query(q)
+        const pv = await pyEnc.encoder.query(q)
+        queryCos.push(cosine(nv, pv))
+      }
+      const all = [...queryCos, ...docCos]
+      const summary = {
+        stage: 'vectors',
+        queries: queries.length,
+        documents: docs.length,
+        minCosine: Math.min(...all),
+        meanCosine: all.reduce((a, b) => a + b, 0) / all.length,
+        maxCosine: Math.max(...all),
+        minQueryCosine: Math.min(...queryCos),
+        minDocCosine: Math.min(...docCos),
+        pyStats: pyEnc.stats(),
+      }
+      console.log(JSON.stringify(summary, null, 2))
+      assert.ok(summary.minCosine >= 0.999, `cosine too low: ${summary.minCosine}`)
+    } finally {
+      await pyEnc.close()
     }
-    console.log(JSON.stringify(summary, null, 2))
-    assert.ok(summary.minCosine >= 0.999, `cosine too low: ${summary.minCosine}`)
   } finally {
-    await pyEnc.close()
+    await handle.close()
   }
-} finally {
-  await handle.close()
 }

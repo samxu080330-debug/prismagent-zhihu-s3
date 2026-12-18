@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { createMemoryRanker, type Invalidate, type Ranker } from '../../../memory/src/index.ts'
@@ -97,9 +97,11 @@ function totals(sample: Sample) {
 async function runWorker(dataset: DatasetName, arm: VectorArm, threads: number): Promise<WorkerPayload> {
   const people = loadDataset(dataset)
   const timelines = people.map(blind)
-  const dir = mkdtempSync(join(tmpdir(), 'prism-mem-vec-'))
+  const root = join(homedir(), '.prismagent', 'g-verify')
+  mkdirSync(root, { recursive: true, mode: 0o700 })
   const needsModel = arm === 'memory-vector' || arm === 'memory-rrf'
   const handle = needsModel ? await onnxEncoder({ threads }) : null
+  const dir = mkdtempSync(join(root, 'prism-mem-vec-'))
   const dummyEncoder = {
     version: 'lexical-only',
     dimensions: 1,
