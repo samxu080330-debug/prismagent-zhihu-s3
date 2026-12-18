@@ -16,6 +16,7 @@ jobs:
     env:
       MODEL_MODE: fake
       ZHIHU_MODE: fake
+      ONNXRUNTIME_NODE_INSTALL: skip
       CHROMIUM_EXECUTABLE: /usr/bin/google-chrome
     steps:
       - uses: actions/checkout@v7.0.1
@@ -30,6 +31,9 @@ jobs:
         run: |
           npm --prefix packages/eval run check
           npm --prefix packages/eval test
+          npm --prefix packages/memory run check
+          npm --prefix packages/memory test
+          node --test "packages/eval/src/memory/*.test.ts"
           npm --prefix packages/eval run replay -- --ci
       - run: npm run build:p1
       - run: npm run test:core
