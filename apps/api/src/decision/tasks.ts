@@ -65,11 +65,22 @@ type Start = Extract<DecisionCommand,{kind:'decision_run'|'decision_resume'}>
 export interface Work {
   run:RunRecord, roles:Role[], approval?:Research, pause?:boolean
 }
+// 尝试限流前先挡掉未满足的前置条件；新任务落库时在本人锁内重验。
+export function preflight(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepository,c:Extract<Start,{kind:'decision_run'}>) {
+  const s=requireState(repo.state)
+  const status=gate(scope,requireState(s.config),repo.latest)
+  requireState(repo.version===c.expectedVersion && !status.stale)
+  const approval='research' in c ? c.research:undefined
+  requireFeature(env,!!approval)
+  if (c.purpose==='profile') requireState(status.ready)
+  if (c.purpose==='experiment') requireState(s.scenarios.some(x=>x.id===c.scenarioId && !x.readOnly && x.result.some(r=>r.lines.length)))
+  if (c.purpose==='changes') requireState(s.comparison?.id===c.comparisonId && s.comparison.diffs.length)
+  return approval
+}
+
 export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepository,s:DecisionRecord,c:Start):Promise<Work> {
-  const config = requireState(s.config)
-  const status = gate(scope,config,repo.latest)
-  requireState(!status.stale)
   if (c.kind==='decision_resume') {
+    const status = gate(scope,requireState(s.config),repo.latest)
     const job=requireState(s.job)
     const run=await repo.runs.get(scope,c.runId)
     const roles=rolesFor(job.purpose,run.plan.length===3)
@@ -82,11 +93,7 @@ export async function start(env:NodeJS.ProcessEnv,scope:Scope,repo:DecisionRepos
     job.requestId=c.requestId
     return {run:await repo.runs.resume(target(run),c.requestId,randomUUID(),lease),roles}
   }
-  const approval='research' in c ? c.research:undefined
-  requireFeature(env,!!approval)
-  if (c.purpose==='profile') requireState(status.ready)
-  if (c.purpose==='experiment') requireState(s.scenarios.some(x=>x.id===c.scenarioId && !x.readOnly && x.result.some(r=>r.lines.length)))
-  if (c.purpose==='changes') requireState(s.comparison?.id===c.comparisonId && s.comparison.diffs.length)
+  const approval=preflight(env,scope,repo,c)
   if (approval) for (const {id,version} of approval.materials) {
     if (!await repo.read(tx=>readMaterial(tx,scope,id,version))) throw new Error('permission')
   }
@@ -119,16 +126,25 @@ function apply(s:DecisionRecord,run:RunRecord,value:Output) {
   const job = requireState(s.job)
   switch (value.kind) {
     case 'research':
+      // 新调研只替换用过上一组材料的剖面。纯本人问答的剖面与本次授权无关。
+      if (s.boardGrant!==undefined && s.board?.runId!==run.runId) {
+        delete s.board
+        delete s.boardGrant
+      }
       s.researchGrant=run.grantVersion
       s.research=value.sources.map(({quote,...src})=>{
         if (src.status!=='original') job.missing.push(src.reason ?? '缺少原文')
-        if (src.status==='original' && src.provider!=='personal') return {...src,status:'expired',reason:'临时网页原文已过期'}
+        if (src.status==='original' && src.provider!=='personal') return {...src,relation:undefined,status:'expired',reason:'临时网页原文已过期'}
         return src
       })
       break
     case 'profile':
     case 'review':
       s.board=value.board
+      if (value.kind==='profile') {
+        if (s.research?.some(x=>x.runId===run.runId && (x.status==='original' || x.status==='expired'))) s.boardGrant=run.grantVersion
+        else delete s.boardGrant
+      }
       if (value.kind==='review') job.missing.push(...value.board.missing)
       break
     case 'experiment': {

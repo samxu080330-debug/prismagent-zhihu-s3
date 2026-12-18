@@ -15,6 +15,7 @@ function revoke(s:DecisionRecord,id:string) {
   }
   if (s.board?.runId===id) {
     delete s.board
+    delete s.boardGrant
     found=true
   }
   if (s.comparison?.runId===id) {
@@ -48,6 +49,7 @@ export async function manual(repo:DecisionRepository,s:DecisionRecord,c:Manual,s
   if (c.kind==='decision_configure') {
     requireState(!gate(scope,c.config,repo.latest).stale)
     configure(s,c.config)
+    delete s.boardGrant
     delete s.researchGrant
     return
   }
@@ -106,11 +108,12 @@ export async function manual(repo:DecisionRepository,s:DecisionRecord,c:Manual,s
         ...(config.weekLimit!==undefined && {weeks:condition.weeks})})
       s.values.push({conditionId:c.referenceId,referenceId:c.referenceId,verified:null,value:value.verified ?? value.value})
       delete s.board
+      delete s.boardGrant
       break
     }
     case 'decision_history_revoke': await repo.revoke(c.referenceId,s); break
     case 'decision_node':
-      requireState(status.ready && (s.researchGrant===undefined || s.researchGrant===repo.grantVersion))
+      requireState(status.ready && (s.boardGrant===undefined || s.boardGrant===repo.grantVersion))
       annotate(s,c)
       break
     case 'decision_revoke': revoke(s,c.runId); break
