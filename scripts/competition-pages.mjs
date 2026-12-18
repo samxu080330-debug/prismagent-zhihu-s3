@@ -122,7 +122,7 @@ function recallEdits(ui) {
   return ui
 }
 
-export function connect(ui, adapter, mobile = false) {
+export function connect(ui, adapter, mobile = false, p1) {
   ui = wireEvidenceComparison(ui)
   if (!mobile) {
     const emptyJourney = 'if(!matches.length)return H("p",{className:"phase5-empty",role:"status"},query.trim()?"没有匹配的已保存判断。":"还没有保存的判断。");'
@@ -750,7 +750,16 @@ export function connect(ui, adapter, mobile = false) {
   if (!mobile) ui = updateDesktopReview(ui)
   ui = recallEdits(ui)
 
-  return `import {blindReviewKey,blindVerificationLimit,labVerificationNotes,readBlindVerification,writeBlindVerification,recordedLeaning,savedJudgmentTitle,defaultLabConditionIds,routeConditionSuggestions,routeLabVariables,LabScenarioWorkspace,LabVariableMetadata,ModelSettings,setCompetitionReact,ExplanationDetails,LabResultExplanation,ChangeComparison,createCompetitionClient,observeWorkspace,commandRevision,labGuide,uid,onlineDataPanel,useExperimentRecords,waitForReview,waitForMatterSeq,exampleWeeks,filterQuestionOptions,boardLimitText,canGenerateBoard,hasCurrentBoard,missingCoreSlots,progress,isPending,layerOf,pendingSlotOf,evidenceRelation,evidenceLimitation,EVIDENCE_FOLD,EvidenceComparison,savedEvidenceComparison,BoardWaitLayer,lockedLayers,LOCK_HINT,presentLabConditions,RouteLedger,ConditionLedger,LedgerCompareTable,LedgerNotebookReasons,LedgerReasonEdit,TopicBasisBanner,TopicChangeChoices,duplicateScenarioNotice,ReviseAnswer,withThinking,V2LabVariables,V2LabFillValues,V2LabPlans,RecallAnswer,RecallMissing,RecallText,RecallValue,canRevise,recordRevision} from "./${adapter}";\nsetCompetitionReact(()=>y);const competition=createCompetitionClient();
+  // 新接口只在独立入口加载。旧页不发新会话请求，内测页不初始化旧访客。
+  if (p1) ui = replaceOnce(ui, '(0,w.jsx)(Ti,{api:competition})',
+    `p1Entry ? (await import("./${p1.script}")).mount(y) : (0,w.jsx)(Ti,{api:competition})`)
+  const boot = p1 ? `
+const p1Route=()=>location.hash==="#/p1"||location.hash.startsWith("#/p1/");
+const p1Entry=p1Route();
+window.addEventListener("hashchange",()=>{if(p1Entry!==p1Route())location.reload()});
+if(p1Entry)document.head.append(Object.assign(document.createElement("link"),{rel:"stylesheet",href:"./v21/${p1.css}"}));
+const competition=p1Entry?null:createCompetitionClient();` : 'const competition=createCompetitionClient();'
+  return `import {blindReviewKey,blindVerificationLimit,labVerificationNotes,readBlindVerification,writeBlindVerification,recordedLeaning,savedJudgmentTitle,defaultLabConditionIds,routeConditionSuggestions,routeLabVariables,LabScenarioWorkspace,LabVariableMetadata,ModelSettings,setCompetitionReact,ExplanationDetails,LabResultExplanation,ChangeComparison,createCompetitionClient,observeWorkspace,commandRevision,labGuide,uid,onlineDataPanel,useExperimentRecords,waitForReview,waitForMatterSeq,exampleWeeks,filterQuestionOptions,boardLimitText,canGenerateBoard,hasCurrentBoard,missingCoreSlots,progress,isPending,layerOf,pendingSlotOf,evidenceRelation,evidenceLimitation,EVIDENCE_FOLD,EvidenceComparison,savedEvidenceComparison,BoardWaitLayer,lockedLayers,LOCK_HINT,presentLabConditions,RouteLedger,ConditionLedger,LedgerCompareTable,LedgerNotebookReasons,LedgerReasonEdit,TopicBasisBanner,TopicChangeChoices,duplicateScenarioNotice,ReviseAnswer,withThinking,V2LabVariables,V2LabFillValues,V2LabPlans,RecallAnswer,RecallMissing,RecallText,RecallValue,canRevise,recordRevision} from "./${adapter}";\nsetCompetitionReact(()=>y);${boot}
 function filteredReviewData(matter) {
   const data=matter.geoV2?.annotations?.[reviewKey]?.review ?? {};
   if(!data.premises?.length) return data;
@@ -811,22 +820,32 @@ export async function buildCompetitionPages(root, output) {
   if (digest(original) !== approved) throw Error('Unrecognized competition design')
   const dir = join(output,'v21')
   await mkdir(dir,{recursive:true})
-  const bundle = await build({configFile:false,define:{'process.env.NODE_ENV':JSON.stringify('production')},plugins:[{
-    name:'artwork-react-hooks',
-    enforce:'pre',
-    transform(code,id) {
-      if (!/web\/src\/ui\/(explanations|Dialog|labScenario)\.tsx$/.test(id)) return
-      return code.replace(/from ['"]react['"]/g, 'from "./competitionReact"')
-    },
-  }],root:join(root,'web'),logLevel:'error',
-    build:{target:'safari16.4',lib:{entry:join(root,'web/src/api/competition.ts'),formats:['es'],fileName:'adapter'},write:false,minify:true}})
+  const compile = async entry => {
+    const bundle = await build({configFile:false,define:{'process.env.NODE_ENV':JSON.stringify('production')},plugins:[{
+      name:'artwork-react-hooks',
+      enforce:'pre',
+      transform(code,id) {
+        if (/web\/src\/p1\/.*\.tsx?$/.test(id)) return code.replace(/from ['"]react['"]/g,
+          'from ' + JSON.stringify(join(root, 'web/src/ui/competitionReact.ts')))
+        if (!/web\/src\/ui\/(explanations|Dialog|labScenario)\.tsx$/.test(id)) return
+        return code.replace(/from ['"]react['"]/g, 'from "./competitionReact"')
+      },
+    }],root:join(root,'web'),logLevel:'error',
+      build:{target:'safari16.4',lib:{entry:join(root,'web/src',entry),formats:['es'],fileName:'adapter'},write:false,minify:true}})
+    return (Array.isArray(bundle) ? bundle[0] : bundle).output
+  }
   const assets = new Map()
   function put(bytes, ext) {
     const name = digest(bytes).slice(0,20)+'.'+ext
     assets.set(name,bytes)
     return name
   }
-  const chunks = (Array.isArray(bundle) ? bundle[0] : bundle).output
+  const chunks = await compile('api/competition.ts')
+  const workspace = await compile('p1/entry.tsx')
+  const p1 = {
+    script: put(workspace.find(chunk => chunk.type === 'chunk' && chunk.isEntry).code, 'js'),
+    css: put(workspace.find(chunk => chunk.type === 'asset' && chunk.fileName.endsWith('.css')).source, 'css'),
+  }
   const adapter = put(chunks.find(chunk=>chunk.type==='chunk'&&chunk.isEntry).code,'js')
   const river = await readFile(join(root, 'web/artwork/river-voyage.html'), 'utf8')
   const desktopArtwork = original.toString()
@@ -841,7 +860,7 @@ export async function buildCompetitionPages(root, output) {
     mobileSource = replaceOnce(mobileSource, '<link id="'+id+'" rel="stylesheet" href="./'+file+'">',
       '<style id="'+id+'">'+css+'</style>')
   }
-  const points = uiChars(desktopSource + mobileSource + chunks.map(chunk => chunk.code ?? '').join(''))
+  const points = uiChars(desktopSource + mobileSource + [...chunks, ...workspace].map(chunk => chunk.code ?? '').join(''))
   const desktop = compileArtwork(await withUiFontSubsets(desktopSource, points), put)
   const mobile = compileArtwork(await withUiFontSubsets(mobileSource, points), put)
   const loader = put(await readFile(join(root, 'scripts/competition-home.js')), 'js')
@@ -854,7 +873,7 @@ export async function buildCompetitionPages(root, output) {
   const labScenarioCss = put(await readFile(join(root, 'web/src/ui/labScenario.css')), 'css')
   const recallCss = put(await readFile(join(root, 'web/src/ui/recall.css')), 'css')
   const template = (name, design) => {
-    const source = connect(design.ui, adapter, name === 'mobile')
+    const source = connect(design.ui, adapter, name === 'mobile', p1)
     const checked = spawnSync(process.execPath, ['--input-type=module','--check'],
       { input:source, encoding:'utf8', windowsHide:true })
     if (checked.error) throw checked.error
