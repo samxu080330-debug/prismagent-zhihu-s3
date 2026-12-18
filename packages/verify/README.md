@@ -48,7 +48,7 @@
 
 ## 5. 复现协议
 
-从仓库根目录用 Node 24 执行。CI 只跑类型检查、单测与冻结完整性验证。
+以下记录 `d78c16f7` 的运行方法。正式评分已完成，不用此留出集验收后续修复。从仓库根目录用 Node 24 执行。CI 只跑类型检查、单测与冻结完整性验证。
 
 ```sh
 npm ci
@@ -70,3 +70,5 @@ npm --silent --prefix packages/verify run eval
 `src/index.ts` 导出 `ClaimChecker` 与异步函数 `claimChecker`。由上游先分离事实与偏好，每次只传一条主张所在的 `segment: { text, cites: string[] }`、获准的 `evidences: { ref, sourceId, version, currentVersion?, text, quote? }[]` 和 `signal`。文本是已授权的原文片段，省略 `quote` 时使用整个片段。上游须在调用前复验来源权限、真实当前版本和原话定位，输出前再次查撤权。核查器没有读取权威库、写账或外发的能力。
 
 端口只返回 `verdict` 和可选的正文 `flaggedSpans`，其中 `non_factual` 映射到 `preference`。空白、重复引用、证据重号、无效版本或显式版本不一致返回 `insufficient`。已取消请求直接抛出取消原因。偏好识别优先执行，混合句可能把后半句事实也当成偏好，不能据此将整段交付认定为事实已核实。
+
+[查看冻结测试结果、失败例与进阶档盲审设计](RESULTS.md)
