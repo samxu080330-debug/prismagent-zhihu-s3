@@ -95,8 +95,9 @@ it('AT-REVISE 回到第 2 题改答：原位更新，第 3 题的回答保留，
   expect(after.dialogue.map(d => d.answer)).toEqual(['回答一', '改答二', '回答三'])
   // 新任务的提示词带上改后的回答与保留的回答，不再出现旧文字。
   const lastPrompt = prompts.at(-1)!
-  expect(lastPrompt).toContain('改答二')
-  expect(lastPrompt).toContain('回答三')
+  expect(lastPrompt).toContain(`"utteranceId":"${target.id}"`)
+  expect(lastPrompt).toContain(`<ai_said turn="2">第二问？</ai_said>\n<user_said id="${target.id}" turn="2">改答二</user_said>`)
+  expect(lastPrompt).toContain(`<ai_said turn="3">第三问？</ai_said>\n<user_said id="${kept.id}" turn="3">回答三</user_said>`)
   expect(lastPrompt).not.toContain('回答二')
   // 放行旧流后，被改答作废的旧任务按退役收尾。
   release4.resolve()
