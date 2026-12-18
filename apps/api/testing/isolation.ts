@@ -32,13 +32,19 @@ export async function directory(db: Db) {
 }
 
 export async function isolated(t: TestContext) {
+  const result = await rehearsal()
+  t.after(result.close)
+  return result
+}
+
+export async function rehearsal() {
   const env = {
     ...process.env, P1_DB_NAME:'prism_p1_beta_ci', P2_ISOLATED:'true',
     P2_ORIGIN:origin, P2_LEGACY_ORIGIN:'https://example.test', P2_TRUSTED_PROXY:'127.0.0.1',
     P2_CONTROL_FILE:'', P2_JOURNAL_DIR:'',
   }
   const db = connect(env), peer = connect(env)
-  t.after(async () => { await Promise.all([db.destroy(),peer.destroy()]) })
+  const close=async () => { await Promise.all([db.destroy(),peer.destroy()]) }
   const database = await migrateIsolation(db)
   const dir = await directory(db)
   const tokens = [invite(),invite(),invite()]
@@ -53,5 +59,5 @@ export async function isolated(t: TestContext) {
     renameSync(temp,env.P2_CONTROL_FILE)
   }
   control()
-  return { db,peer,env,database,dir,tokens,control }
+  return { db,peer,env,database,dir,tokens,control,close }
 }

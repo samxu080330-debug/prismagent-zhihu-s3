@@ -31,5 +31,10 @@ export function touch(tx: Db, owner: string, matter: string) {
   return sql`insert into isolation_activity (owner_id,matter_id,active_at)
     select owner_id,matter_id,cast(unix_timestamp(current_timestamp(3))*1000 as unsigned)
     from matter where owner_id=${owner} and matter_id=${matter}
-    on duplicate key update active_at=cast(unix_timestamp(current_timestamp(3))*1000 as unsigned)`.execute(tx)
+    on duplicate key update scope_revision=scope_revision+1,active_at=cast(unix_timestamp(current_timestamp(3))*1000 as unsigned)`.execute(tx)
+}
+
+export function bumpScope(tx:Db,owner:string,matter:string) {
+  return sql`update isolation_activity set scope_revision=scope_revision+1
+    where owner_id=${owner} and matter_id=${matter}`.execute(tx)
 }

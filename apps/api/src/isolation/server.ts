@@ -7,6 +7,7 @@ import { features, type ApiOptions, type ModelContext } from '../routes/types.ts
 import { access, issue, member, readControl, requireProxy, type BetaConfig, type Membership } from './access.ts'
 import { Admission, deny, header } from './admission.ts'
 import { ratePersistence } from './journal.ts'
+import { rotateBackups } from './rotation.ts'
 import { lifecycle } from './lifecycle.ts'
 import { privacy, traces, type Snapshot } from './privacy.ts'
 
@@ -70,7 +71,7 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
   const admission = new Admission({check:ready,persistence:ratePersistence(journalDir),sample:options.metrics?.slot})
   const canRead = (owner: string,matter: string) => permitted(owner,false) && !life.gate.sealed(owner,matter)
   const canPublish = (scope: Scope) =>
-    permitted(scope.userId,true) && !life.gate.sealed(scope.userId,scope.matterId)
+    permitted(scope.userId,true) && !life.pending(scope.userId) && !life.gate.sealed(scope.userId,scope.matterId)
 
   async function open(req: IncomingMessage, res: ServerResponse, snapshot: Snapshot): Promise<Session | 'handled'> {
     res.setHeader('Referrer-Policy','no-referrer')
@@ -106,11 +107,12 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
         res.writeHead(204).end()
         return 'handled'
       }
-      const {requestId,expectedVersion,confirm} = body
-      if (Object.keys(body).length !== 3 || confirm !== true || typeof requestId !== 'string' ||
+      const {requestId,expectedVersion,expectedScopeRevision,confirm} = body
+      if (Object.keys(body).length !== 4 || confirm !== true || typeof expectedScopeRevision !== 'number' ||
+          !Number.isSafeInteger(expectedScopeRevision) || expectedScopeRevision < 1 || typeof requestId !== 'string' ||
           !/^(?!__prism_)[\w-]{1,64}$/.test(requestId) || typeof expectedVersion !== 'number' ||
           !Number.isSafeInteger(expectedVersion) || expectedVersion < 0) deny(400,'invalid')
-      const done = await life.erase(key,{requestId,expectedVersion,confirm})
+      const done = await life.erase(key,{requestId,expectedVersion,expectedScopeRevision,confirm})
       res.writeHead(done ? 204 : 202).end()
       return 'handled'
     }
@@ -166,6 +168,7 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
         admission.sweep()
         for (const item of observers) if (!canRead(item.scope.userId,item.scope.matterId)) item.stop()
         await life.sweep()
+        if (env.P2_BACKUP_DIR) rotateBackups(env.P2_BACKUP_DIR,journalDir)
       },
     },
   }

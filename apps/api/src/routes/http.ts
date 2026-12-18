@@ -118,6 +118,7 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:
       if (action === 'events') return subscribe(ctx,req,res,valid)
       const result = command ? await service.submit(ctx,req,command) : task ?
         await service.inspect(ctx,task) : await service.snapshot(ctx)
+      if (boundary) await options.safety?.check?.(db,scope)
       if (valid && !valid()) fail(404,'not_found')
       json(res,200,result)
     } catch (error) {

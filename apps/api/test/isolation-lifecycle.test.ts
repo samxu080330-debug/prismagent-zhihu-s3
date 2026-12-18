@@ -19,7 +19,11 @@ import { begin, bill, commit, firstMessage, guard, input, only, report, start, t
 import { plan } from '../testing/pressure.ts'
 import { isolated } from '../testing/isolation.ts'
 
-const erase = (expectedVersion = 1) => ({ requestId: randomUUID(), expectedVersion, confirm: true as const })
+async function erase(db:Db,key:{owner:string,matter:string},expectedVersion=1) {
+  const {rows:[row]}=await sql<{scope_revision:number}>`select scope_revision from isolation_activity
+    where owner_id=${key.owner} and matter_id=${key.matter}`.execute(db)
+  return {requestId:randomUUID(),expectedVersion,expectedScopeRevision:row.scope_revision,confirm:true as const}
+}
 const free = { writable: () => true, invalidate: () => {} }
 const day = 86_400_000
 async function visitor(db: Db) {
@@ -88,9 +92,9 @@ test('MySQL deletion seals across readers, retries after crash, clears derived c
   const download = JSON.stringify(await privacy(db,key,life,true))
   assert.ok(download.includes(plan.erase.material) && download.includes(plan.erase.messages[0]))
   assert.ok(!download.includes(session.tokenHash) && !download.includes(owner))
-  await assert.rejects(life.erase(key,erase(0)), { code:'conflict' })
+  await assert.rejects(life.erase(key,await erase(db,key,0)), { code:'conflict' })
   assert.ok(await readMatter(db,session,matter))
-  const command = erase()
+  const command = await erase(db,key)
   assert.equal(await life.erase(key,command),false)
   assert.ok(evicted.includes(matter) && evicted.includes(added.ids[0]) && evicted.includes(control.key.matter))
   await assert.rejects(readMatter(db,session,matter),{code:'not_found'})
@@ -104,7 +108,7 @@ test('MySQL deletion seals across readers, retries after crash, clears derived c
   assert.equal((await readMatter(db,other.session,matter)).messages[0].text,'另一位访客的原话')
   const restarted = await lifecycle(peer,database,dir,free)
   assert.equal(await restarted.erase(key,command),true)
-  await assert.rejects(restarted.erase(key,erase()),{code:'not_found'})
+  await assert.rejects(restarted.erase(key,{...command,requestId:randomUUID()}),{code:'not_found'})
   await assert.rejects(readMatter(peer,session,matter),{code:'not_found'})
   await assert.rejects(changeMatter(peer,session,'reopen',{kind:'open',matterId:matter,messageId:'m',text:'bad'}))
   assert.equal(await readMaterial(peer,scope,'manifest',1),null)
@@ -234,7 +238,7 @@ test('an independently restored evaluation store cannot revive deleted samples',
   const samples = () => sql`select * from prism_p1_beta_ci_evaluation.approved_sample where target=${target}`.execute(db)
   const {rows:[copy]} = await samples()
   assert.ok(copy)
-  assert.equal(await life.erase(key,erase()),true)
+  assert.equal(await life.erase(key,await erase(db,key)),true)
   assert.equal((await samples()).rows.length,0)
   const restore = () => sql`insert into prism_p1_beta_ci_evaluation.approved_sample
     values(${sql.join(Object.values(copy))})`.execute(db)
@@ -255,12 +259,50 @@ test('an interrupted seal holds all related copies until its own recovery comple
   } })
   const {open,session} = await visitor(db)
   const a = await open(), b = await open(), safe = await open()
-  const command = erase()
+  const command = await erase(db,a.key)
   assert.equal(await life.erase(a.key,command),false)
   await assert.rejects(readMatter(db,session,safe.key.matter),{code:'not_found'})
-  assert.equal(await life.erase(b.key,erase()),true)
+  assert.equal(await life.erase(b.key,await erase(db,b.key)),true)
   await assert.rejects(readMatter(db,session,safe.key.matter),{code:'not_found'})
   await life.sweep()
   assert.equal(await life.erase(a.key,command),true)
   assert.equal((await readMatter(db,session,safe.key.matter)).version,1)
+})
+
+test('deleted MCP searches keep only anonymous meters, including claims delivered after erasure',async t=>{
+  const {db,peer,database,dir}=await isolated(t)
+  const life=await lifecycle(db,database,dir,free)
+  const {owner,session,open}=await visitor(db)
+  const {key,scope}=await open()
+  const store=mysqlRunStore(db,session,{teamId:owner})
+  const initial=await store.create({...input(scope),taskPin:{
+    v:2,archiveFormat:1,promptVersion:'task-2',capabilityVersion:'decision-v1',toolsDigest:'2'.repeat(64),
+    toolsVersion:1,modelId:'offline',effort:'high',tier:'quick',pricingVersion:'v',approvedCostLimit:100,
+    protocolHash:'1'.repeat(64),readTools:['search','read_source'],
+  }})
+  const run=await store.claim(target(initial),'holder',30_000)
+  const charge=(step:number)=>({guard:guard(run),runId:run.runId,step,attempt:1 as const,minimum:40,
+    call:{provider:'mcp',billingAccountRef:owner,inputTokens:0,inputLimit:0,maxTokens:0,
+      quote:{version:'v',period:'offline',miss:0,hit:0,output:0},tool:{name:'search' as const,maxCostMicros:40}}})
+  const pay=(step:number)=>({provider:'mcp',billingAccountRef:owner,providerRequestId:owner+'-'+step,
+    toolCostMicros:31,usage:{inputMissTokens:0,inputHitTokens:0,outputTokens:0}})
+  const [a,b]=[charge(201),charge(202)]
+  assert.equal((await store.beginAttempt(a)).kind,'started')
+  assert.equal((await store.beginAttempt(b)).kind,'started')
+  await store.finishAttempt(only(a,pay(201)))
+  await store.finishAttempt(only(b,null))
+  assert.equal(await life.erase(key,await erase(db,key)),true)
+  await lifecycle(peer,database,dir,free)
+  const later=mysqlRunStore(peer,session,{teamId:owner})
+  const payments=await Promise.all([later.finishAttempt(only(a,pay(201))),
+    store.finishAttempt(only(b,pay(202))),later.finishAttempt(only(b,pay(202)))])
+  assert.ok(payments.every(result=>!result.advanced && result.charge.state==='settled'))
+  const {rows}=await sql<{paid:number}>`select * from isolation_bill
+    where anonymous_id in (${digest([run.runId,201,1])},${digest([run.runId,202,1])})`.execute(db)
+  assert.deepEqual(rows.map(row=>row.paid),[31,31])
+  for (const blocked of [owner,key.matter,run.runId]) assert.ok(!JSON.stringify(rows).includes(blocked))
+  const {rows:active}=await sql`select 1 from attempt_receipt where run_id=${run.runId}
+    union all select 1 from attempt_hold where run_id=${run.runId}
+    union all select 1 from run_attempt where run_id=${run.runId}`.execute(db)
+  assert.equal(active.length,0)
 })

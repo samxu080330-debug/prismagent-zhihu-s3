@@ -1,7 +1,7 @@
 import { sql } from 'kysely'
 import type { ResolvedSource } from '@prism/agent-core'
 import { digest, type ChangeSet, type Locked, type LockRequest } from '@prism/agent-core/run-store'
-import { checkGate, type Isolation } from './runtime.ts'
+import { bumpScope, checkGate, type Isolation } from './runtime.ts'
 import type { Db } from '../index.ts'
 import { invoiceTaken } from './billing.ts'
 
@@ -52,6 +52,8 @@ export async function beforeCommit(
         on duplicate key update target=target`.execute(tx)
     }
   }
+  if (write?.kind==='reserve' || write?.update || changes.chatCommit || changes.grantVersion!==undefined ||
+      record && record.status!==state.saved?.record.status) await bumpScope(tx,userId,matterId)
   const financialOnly = keys.accounting?.stage === 'finish' && !write?.update
   if (!financialOnly && (changes.save || changes.grantVersion !== undefined)) {
     checkGate(gate,userId,matterId,record?.status !== 'cancelled' && record?.status !== 'failed')
