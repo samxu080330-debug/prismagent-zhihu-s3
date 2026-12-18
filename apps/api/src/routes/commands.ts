@@ -274,7 +274,7 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
   function submit(ctx:Context,request:CommandContext['request'],command:Command) {
     const controller = new AbortController()
     const input:CommandContext = {...ctx,request,command,reserve,signal:controller.signal,publish:e=>emit(ctx,e)}
-    const key = ctx.scope.userId+'/'+command.requestId, hash = requestDigest(input)
+    const key = ctx.scope.userId+'/'+command.requestId, hash = ctx.scope.topicRevision+'/'+requestDigest(input)
     const pending = inflight.get(key)
     if (pending) {
       if (pending.hash !== hash) fail(409,'conflict')

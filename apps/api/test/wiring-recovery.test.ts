@@ -173,3 +173,19 @@ test('已完成报告热关仍只读，事项版本推进后只显示状态和�
   assert.equal(hidden.progress,undefined)
   assert.deepEqual(hidden.plan,[])
 })
+
+test('发布前的最新存储快照已失效时，不能用刚生成的旧结果覆盖遮蔽',async t=>{
+  const {taskView} = await import('../src/routes/runtime.ts')
+  const f = await fixture(t)
+  await f.send(first)
+  const {run,runs,scope} = await seeded(f,false)
+  await runs.setGrantVersion(scope,run.grantVersion,run.grantVersion+1)
+  const latest = await runs.get(scope,run.runId)
+  const after = taskView(latest,{status:'done',steps:1,plan:run.plan,progress:[{step:1,actions:['report']}],
+    report:{summary:'已过期的报告',findings:[],open_questions:[]}})
+  assert.equal(after.status,'stale')
+  assert.equal(after.report,undefined)
+  assert.equal(after.progress,undefined)
+  assert.deepEqual(after.plan,[])
+  await runs.expire({scope,runId:run.runId,expectedVersion:run.version})
+})
