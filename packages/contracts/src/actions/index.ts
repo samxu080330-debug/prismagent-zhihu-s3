@@ -92,6 +92,7 @@ export const parameters = {
   }),
   delegate: obj({ expert: lit('research'), goal: text, inputs: refs(1) }),
   read_source: obj({ ref: text }),
+  search_materials: obj({ query: str({pattern:'\\S',maxLength:256}) }),
   locate_quote: quote,
 }
 
@@ -102,7 +103,7 @@ export const actionSchema = union([
   call('answer'), call('ask_user'), call('request_permission'), call('propose'),
   call('plan'), call('report'), call('delegate'),
 ])
-export const readSchema = union([call('read_source'), call('locate_quote')])
+export const readSchema = union([call('read_source'), call('locate_quote'), call('search_materials')])
 export type Action = Static<typeof actionSchema>
 export type ReadCall = Static<typeof readSchema>
 export type ToolCall = Action | ReadCall

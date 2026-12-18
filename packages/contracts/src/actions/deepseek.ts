@@ -18,6 +18,7 @@ export function chatEndTools(opts: { mode: 'ask' | 'stop' | 'independent', targe
 type Name = ToolCall['name']
 const wire = {
   ...parameters,
+  search_materials: obj({ query:text }),
   answer: obj({ cites: arr(text), text, next }),
   request_permission: obj({ request: permission }),
   plan: obj({ steps, change: union([obj({ kind: lit('initial') }), obj({ kind: lit('revision'), change_reason: text })]) }),
@@ -59,6 +60,7 @@ const descriptions: Record<Name, string> = {
   report: '任务结束。标明依据、核实程度和遗留疑问。',
   delegate: '提出调研意图，inputs 只使用本次给出的材料代号。',
   read_source: '读取一个当前许可的来源。ref 必须是本次代号。',
+  search_materials: '在本轮授权的本地材料中按关键词查找，query 为 1 至 256 个字。仅结果中的 s 代号可作材料引用。',
   locate_quote: '在指定代号的原文里精确定位一段唯一的连续引文。',
 }
 

@@ -85,3 +85,17 @@ test('旧运行恢复前仍核对禁用表，终止观察不可伪造第二张�
   assert.equal((await recoverTask(target(resumed), 'third', ports, input)).status, 'stale')
   assert.equal(sent.length, 1)
 })
+
+test('旧 task-spec 仍校验禁用表与现价，未通过时不会先领取任务', async () => {
+  for (const mode of ['blocked','price']) {
+    const f = await taskFixture([script(pause),script(report)])
+    assert.equal((await runTask(f.run,f.ports,f.input)).status,'paused')
+    const before = await f.get()
+    if (mode === 'blocked') f.ports.blockedVersions = ['task-1']
+    else f.ports.pricing = {quote:() => ({version:'peak',period:'now',miss:5000,hit:0,output:5000})}
+    f.ports.runs = {...f.ports.runs, async resume(){throw new Error('unexpected_claim')}}
+    const result = await resumeTask(target(before),'yes','next',f.ports,f.input)
+    assert.equal(result.status,mode === 'blocked' ? 'stale' : 'migration_required')
+    assert.equal(f.sent.length,1)
+  }
+})

@@ -4,7 +4,7 @@ import { ApiError } from '../../lib/errors'
 import { uuidv7 } from '../../lib/ids'
 import { eventMessage, eventPatch, type CommandContext, type CommandResult } from '../b1/core/command'
 import { currentReasons } from './pending-change'
-import { FAILED_TURN_TEXT, saveAnswerSlot } from './checklist'
+import { dropAnswerFromBackground, FAILED_TURN_TEXT, saveAnswerSlot } from './checklist'
 import { projectDialogue, projectKnown, projectKnownNotes, projectMatter } from '../b1/core/projection'
 import { resetMatterEvents } from '../b1/core/events'
 
@@ -113,9 +113,12 @@ export function reviseAnswer(context: CommandContext): CommandResult {
       WHERE message_id=?`, now, String(item.message_id))
     retired.push(String(item.message_id))
   }
+  // 先按来源撤掉这条回答在三项背景里的内容，其他回答的内容保留；A1 结合新回答重新记。
+  dropAnswerFromBackground(sql, matterId, messageId, now)
   sql.exec('UPDATE message SET kind=?,text=?,updated_at=? WHERE message_id=?', skip ? 'skip' : 'answer', text, now, messageId)
   if (skip) {
-    sql.exec(`DELETE FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND source_message_id=?`, matterId, messageId)
+    sql.exec(`DELETE FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND source_message_id=?
+      AND slot NOT IN ('limit','deadline','experience')`, matterId, messageId)
     sql.exec(`UPDATE strata_node SET status='irrelevant',is_picked=0,revision=revision+1,updated_at=?
       WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND source_message_id=? AND status<>'irrelevant'`, now, matterId, messageId)
   } else if (slot) {

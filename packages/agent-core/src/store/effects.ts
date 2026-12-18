@@ -29,7 +29,7 @@ export function sourceIds(update: StepUpdate, resolved?: readonly ResolvedSource
   try {
     const ids = actionCost(update.actions) ? update.actions.flatMap(a => a.kind === 'propose' ? a.ops.flatMap(op =>
       object(op) && object(op.source) && typeof op.source.id === 'string' ? [op.source.id] : []) : []) : []
-    for (const s of resolved ?? []) ids.push(s.id)
+    for (const s of resolved ?? []) if (!s.kind) ids.push(s.id)
     return [...new Set(ids)].sort()
   } catch {
     return []
@@ -115,7 +115,8 @@ export function checkedEffects(update: StepUpdate, profile: RunProfile, messages
         if (regular.length) calls.push({ name: 'propose', args: { ops: regular } })
       } else if (action.kind === 'tool') {
         if (!only(action, 'kind', 'name', 'args', 'callId') || !action.callId.trim()
-          || (action.name !== 'read_source' && action.name !== 'locate_quote')) return null
+          || (action.name !== 'read_source' && action.name !== 'locate_quote' &&
+            !(action.name === 'search_materials' && profile.mode === 'chat'))) return null
         calls.push({ name: action.name, args: action.args })
       } else {
         if (!only(action, 'kind', 'payload') || action.kind === 'delegate') return null

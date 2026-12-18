@@ -38,10 +38,11 @@ export interface OperationRecord {
 export interface LockRequest {
   replyId?: string, scope?: Scope, runId?: string, requestId?: string
   accounting?: { stage: 'begin' | 'finish', key: AttemptKey, receipt?: Receipt | null, sources?: string[] }
-  finish?: { sources?: string[], ledgerKeys?: string[] }
+  finish?: { sources?: string[], ledgerKeys?: string[], external?: ResolvedSource[] }
   revoke?: string
 }
 export interface Locked {
+  verifiedExternal?: boolean
   replyPosition?: number, scope: Scope, matterVersion: number, grantVersion?: number, active?: string
   prior?: { runId: string, digest: string }, now: number, saved?: SavedRun, attempt?: StoredAttempt
   committedReads?: number, extraUsed?: boolean
