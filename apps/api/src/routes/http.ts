@@ -6,7 +6,7 @@ import type { Boundary } from '../isolation/server.ts'
 import { sessionFor } from '../session/index.ts'
 import { commands } from './commands.ts'
 import { userId } from './store.ts'
-import { fail, type ApiOptions, type Command, type Context, type Event } from './types.ts'
+import { fail, features, type ApiOptions, type Command, type Context, type Event } from './types.ts'
 
 async function body(req:IncomingMessage,turn:boolean) {
   if (req.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') fail(400,'invalid')
@@ -35,7 +35,7 @@ function json(res:ServerResponse,status:number,result:unknown) {
   res.writeHead(status,{'Content-Type':'application/json; charset=utf-8'}).end(JSON.stringify(result))
 }
 function rejected(res:ServerResponse,err:unknown) {
-  const e = err as Error & {statusCode?:number,retryAfter?:number,task?:unknown}
+  const e = (err instanceof Error ? err : new Error('unavailable')) as Error & {statusCode?:number,retryAfter?:number,task?:unknown}
   const known:Record<string,number> = {invalid:400,unauthenticated:401,permission:403,not_found:404,conflict:409,
     expired:409,stale:409,stale_version:409,source_unavailable:409,grant_mismatch:409,stale_index:409}
   const status = e?.statusCode ?? (e instanceof RangeError ? 400 : Object.hasOwn(known,e?.message) ? known[e.message] : 503)
@@ -77,6 +77,10 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:
     })
   }
   const service = commands(db,env,options,emit)
+  function createSession(req:IncomingMessage) {
+    const local = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]+)?$/.test(options.origin ?? 'http://'+req.headers.host)
+    return sessionFor(db,req.headers.cookie,!local,true,()=>service.newSession?.(req))
+  }
   async function handle(req:IncomingMessage,res:ServerResponse) {
     res.setHeader('Cache-Control','no-store')
     res.setHeader('X-Content-Type-Options','nosniff')
@@ -89,18 +93,20 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:
       if (!boundary && req.method === 'POST' && req.url === '/api/p1/session') {
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) fail(400,'invalid')
         if (options.safety?.allow && !await options.safety.allow(req)) fail(403,'permission')
-        const {setCookie} = await sessionFor(db,req.headers.cookie,false)
+        const {setCookie} = await createSession(req)
         if (setCookie) res.setHeader('Set-Cookie',setCookie)
         res.writeHead(204).end()
         return
       }
       const match = /^\/api\/p1\/matters\/([\w-]{1,64})(?:\/(commands|turns|events|task\/([\w-]{1,64})))?$/.exec(req.url ?? '')
-      if (!match) fail(404,'not_found')
-      const [,matterId,action,task] = match
+      const flags = req.url === '/api/p1/features'
+      if (!match && !flags) fail(404,'not_found')
+      const [,matterId,action,task] = match ?? []
       const post = action === 'commands' || action === 'turns'
       if (req.method !== (post ? 'POST' : 'GET')) fail(404,'not_found')
       const session = verified ?? (await sessionFor(db,req.headers.cookie,false,false)).session
       if (options.safety?.allow && !await options.safety.allow(req,session)) fail(403,'permission')
+      if (flags) return json(res,200,features(env))
       const owner = await userId(db,session)
       const command = post && await body(req,action === 'turns')
       const current = await db.selectFrom('matter').select('topic').where('owner_id','=',owner).where('matter_id','=',matterId).executeTakeFirst()
@@ -120,19 +126,21 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:
     }
   }
   let pending:Promise<void>|undefined
-  function sweep() {
-    return pending ??= (boundary ? boundary.context(service.sweep) : service.sweep()).finally(()=>{pending=undefined})
+  function sweep(background=false) {
+    const run = () => service.sweep(background)
+    return pending ??= (boundary ? boundary.context(run) : run()).finally(()=>{pending=undefined})
   }
   const interval = options.sweepMs === 0 ? undefined : setInterval(()=>{
     void sweep().catch(()=>console.error('任务回收失败，下次扫描重试'))
   },options.sweepMs ?? 60_000).unref()
   return {handle:boundary ? (req:IncomingMessage,res:ServerResponse)=>boundary.context(()=>handle(req,res)) : handle,
-    sweep,async close() {
-    stopped = true
-    clearInterval(interval)
-    for (const set of clients.values()) for (const res of set) res.end()
-    service.close()
-    boundary?.close()
-    await pending?.catch(()=>{})
-  }}
+    sweep,session:createSession,async close() {
+      stopped = true
+      clearInterval(interval)
+      for (const set of clients.values()) for (const res of set) res.end()
+      const closing = service.close()
+      boundary?.close()
+      await closing
+      await pending?.catch(()=>{})
+    }}
 }

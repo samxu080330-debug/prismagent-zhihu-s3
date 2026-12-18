@@ -42,6 +42,7 @@ export async function authorize(tx:Db,ctx:CommandContext,opening=false,ignoreVer
   if (!matter) {
     if (!opening || c.topic !== 1 || c.expectedVersion !== 0) throw new DataError('not_found')
   } else if (matter.topic !== s.topicRevision || !ignoreVersion && matter.version !== c.expectedVersion) throw new DataError('conflict')
+  return matter
 }
 export async function acknowledge(tx:Db,ctx:CommandContext,runId?:string) {
   const {scope:s,command:c} = ctx
@@ -63,9 +64,13 @@ export async function writeMessage(tx:Db,ctx:CommandContext) {
   const {command:c,scope:{matterId},session} = ctx
   const message = {matterId,messageId:c.requestId,text:text(c.text)}
   const version = {topic:c.topic,expectedVersion:c.expectedVersion}
+  if (c.kind === 'edit' && (typeof c.messageId !== 'string' || !Number.isSafeInteger(c.sourceVersion) ||
+    (c.sourceVersion as number) < 1)) fail(400,'invalid')
+  const existing = c.expectedVersion > 0 || await tx.selectFrom('matter').select('version')
+    .where(e=>e.and(key(ctx.scope))).executeTakeFirst()
   return changeMatter(tx,session,internal('message',c.requestId), c.kind === 'edit' ?
-    {...message,...version,kind:'edit',messageId:identifier(String(c.messageId)),sourceVersion:Number(c.sourceVersion)}
-    : c.expectedVersion ? {...message,...version,kind:'append'} : {...message,kind:'open'})
+    {...message,...version,kind:'edit',messageId:identifier(c.messageId as string),sourceVersion:c.sourceVersion as number}
+    : existing ? {...message,...version,kind:'append'} : {...message,kind:'open'})
 }
 export const read = ({db,session,scope}:Context) => readMatter(db,session,scope.matterId)
 export async function runFor(ctx:CommandContext) {

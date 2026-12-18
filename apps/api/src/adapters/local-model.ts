@@ -46,13 +46,20 @@ function scripted(ctx:ModelContext,req:ModelRequest,current:string,step:number,i
   return call('ask_user',{target:schema.target?.enum[0],segments,question:question ?? '还有什么需要补充？'})
 }
 
-export function localModel(ctx:ModelContext, options:ApiOptions, current:string, step:number, maySearch:boolean):Model {
+export function localModel(ctx:ModelContext, options:ApiOptions, current:string, step:number, maySearch:boolean,disabled:()=>boolean):Model {
   const model = options.modelFor?.(ctx)
   let iteration = 0
   return {
     async *generate(req,signal,first) {
-      await options.beforeModel?.({...ctx,signal})
-      signal.throwIfAborted()
+      try {
+        await options.beforeModel?.({...ctx,signal})
+        signal.throwIfAborted()
+        if (disabled()) throw new Error('stale_authority')
+      } catch (e) {
+        // 本机模拟上游尚未调用，退回本次全部预留。
+        yield {type:'usage',usage:{inputMissTokens:0,inputHitTokens:0,outputTokens:0}}
+        throw e
+      }
       const source = model ?? fakeModel([scripted(ctx,req,current,step,iteration++,maySearch)])
       yield* source.generate(req,signal,first)
     },

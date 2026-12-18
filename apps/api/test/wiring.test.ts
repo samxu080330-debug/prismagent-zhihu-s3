@@ -1,40 +1,6 @@
 import assert from 'node:assert/strict'
-import { randomUUID } from 'node:crypto'
-import { test, type TestContext } from 'node:test'
-import { migrateMemory } from '@prism/memory/mysql'
-import { migrateRetrieval } from '@prism/retrieval'
-import { connect } from '@prism/db'
-import { startApi } from '../src/start.ts'
-import type { ApiOptions } from '../src/routes/types.ts'
-
-async function fixture(t:TestContext,options:ApiOptions={},enabled=true) {
-  const env = {...process.env,FEATURE_MEMORY_CHAT:String(enabled),FEATURE_RETRIEVAL_CHAT:String(enabled),FEATURE_TASK_MODE:String(enabled)}
-  const db = connect()
-  try { await migrateMemory(db); await migrateRetrieval(db) } finally { await db.destroy() }
-  const server = await startApi(env,0,options)
-  t.after(server.close)
-  const base = server.origin + '/api/p1', matterId = randomUUID()
-  const root = base + '/matters/' + matterId
-  const session = async () => {
-    const response = await fetch(base+'/session',{method:'POST'})
-    assert.equal(response.status,204)
-    return response.headers.get('set-cookie')!.split(';')[0]
-  }
-  const cookie = await session()
-  const get = (path='',as=cookie) => fetch(root+path,{headers:{cookie:as}})
-  const snapshot = async () => { const r = await get(); assert.equal(r.status,200); return r.json() }
-  const post = (input:object,as=cookie) => fetch(root+'/commands',{method:'POST',
-    headers:{cookie:as,'content-type':'application/json'},body:JSON.stringify({requestId:randomUUID(),topic:1,...input})})
-  const send = async (input:object) => {
-    const r = await post(input)
-    const body = await r.json()
-    assert.equal(r.status,200,JSON.stringify(body))
-    return body
-  }
-  return {server,root,env,cookie,session,get,snapshot,post,send}
-}
-const first = {kind:'chat',text:'我喜欢清晨',expectedVersion:0,requestId:'start'}
-const job = {kind:'task_start',tier:'quick',funding:'team',plan:['核资料','写报告'],approvedCostLimit:300_000,expectedVersion:1}
+import { test } from 'node:test'
+import { first, fixture, grant, job, rights, save } from '../testing/wiring.ts'
 
 test('真实 API 与 MySQL 同源、访客隔离、幂等重放、默认开关及任务关闭',async t => {
   const {root,cookie,send,get,post,snapshot,session} = await fixture(t,{},false)
@@ -80,10 +46,6 @@ test('任务核准后读材料、暂停、恢复、只读和限流；深档拒�
   assert.equal((await (await get('/task/'+pending.runId)).json()).report.summary,result.report.summary)
 })
 
-const rights = {retain:true,excerpt:true,recommend:true,cite:true,crossDomain:false}
-const grant = {kind:'memory_grant',expectedConsentVersion:0,rights,expectedVersion:1}
-const save = {kind:'memory_save',expectedConsentVersion:1,messageId:'start',sourceVersion:1,quote:first.text,expectedVersion:1}
-
 test('回读按当前授权重建所有引用，撤权后重放与 GET 都剔除派生回答',async t => {
   const {send,snapshot} = await fixture(t)
   await send(first)
@@ -106,4 +68,25 @@ test('回读按当前授权重建所有引用，撤权后重放与 GET 都剔除
   const after = await snapshot()
   assert.deepEqual(after.materials,[])
   assert.equal(after.answers.length,1)
+})
+
+test('已鉴权特性与首传材料，空事项不伪造本人消息，首轮从版本零接入',async t=>{
+  const {base,cookie,send,snapshot,post} = await fixture(t)
+  const path = base+'/features'
+  assert.equal((await fetch(path)).status,401)
+  assert.deepEqual(await (await fetch(path,{headers:{cookie}})).json(),{memory:true,retrieval:true,taskMode:true})
+  const content = '图书馆清晨开放。'+'甲'.repeat(502)
+  const upload = {kind:'material_add',text:content,expectedVersion:0,requestId:'paper'}
+  const [added,twice] = await Promise.all([send(upload),send(upload)])
+  assert.deepEqual(twice,added)
+  assert.deepEqual(await send(upload),added)
+  assert.equal(added.id,'paper')
+  const empty = await snapshot()
+  assert.equal(empty.version,0)
+  assert.deepEqual(empty.messages,[])
+  assert.deepEqual(empty.materials,[added])
+  assert.equal((await post({...job,expectedVersion:0})).status,400)
+  const answer = await send({...first,text:'图书馆'})
+  assert.equal(answer.citations[0].messageId,'paper')
+  assert.equal((await snapshot()).messages.length,1)
 })

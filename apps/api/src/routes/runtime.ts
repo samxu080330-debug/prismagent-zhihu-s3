@@ -27,6 +27,7 @@ export function taskView(run:RunRecord,result?:TaskOutcome) {
   const pause = result?.pause
   return {runId:run.runId,runVersion:run.version,tier:profile.tier,funding:profile.funding,budget:money,
     plan:run.plan,steps:run.step-1,status:run.status === 'failed' ? 'partial' : run.status,...result,
+    notice:result?.status === 'stale' ? '事项、授权或可用版本已变化，旧任务内容不可读取。' : undefined,
     pause:pause && {action:pause.action,payload:pause.payload}}
 }
 export interface Execution extends Context {
@@ -59,7 +60,9 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
   const circuit = modelCircuit(clock)
   const base = {clock,circuit,trace:{emit(){}},pricing:{quote:()=>quote},blockedVersions:options.blockedVersions}
 
-  async function inspect(ctx:Context,runId:string) {
+  async function inspect(ctx:Context,runId:string):Promise<ReturnType<typeof taskView>> {
+    if (!ctx.db.isTransaction) return ctx.db.transaction().setIsolationLevel('read committed')
+      .execute(tx=>inspect({...ctx,db:tx},runId))
     const {db,scope,session} = ctx, runs = mysqlRunStore(db,session)
     const run = await runs.get(scope,runId)
     if (run.budget.profile.mode !== 'task' || options.ownsTask?.(run)) throw new DataError('not_found')
@@ -73,14 +76,33 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
     const result = await restoreTask(scope,runId,ports,inputFor(matter.messages.at(-1)?.id ?? ''))
     if (!features(env).retrieval && result.progress?.some(p=>p.actions.includes('read_source')))
       return taskView(run,{status:'stale',steps:0,plan:[]})
-    if (result.status === 'stale' && run.status === 'running' && run.plan.length) return taskView(run)
-    return taskView(run,result)
+    if (result.status !== 'stale') return taskView(run,result)
+    const current = await runs.get(scope,runId)
+    return current.status === 'running' && current.plan.length ? taskView(current) : taskView(current,result)
+  }
+
+  // 队列拒绝和热关闭都不能遗留可被定时扫描再次启动的任务。只停止当前租约，
+  // 不碰已经交给其他执行者或已成功落库的运行。
+  async function closeOwned(ctx:Context,runId:string,owner?:string) {
+    const runs = mysqlRunStore(ctx.db,ctx.session)
+    const r = await runs.get(ctx.scope,runId), lease = r.lease
+    if (!lease || lease.owner !== owner || r.status !== 'running') return
+    const key = {scope:r.scope,runId,expectedVersion:r.version}
+    try {
+      await runs.finish({...key,owner,generation:lease.generation,matterVersion:r.matterVersion,grantVersion:r.grantVersion},
+        'failed',{callId:'partial',text:'interrupted'})
+    } catch (err) {
+      if (!(err instanceof Error && ['permission','conflict','expired'].includes(err.message))) throw err
+      try { await runs.cancel(key) }
+      catch (e) { if (!(e instanceof Error && e.message === 'conflict')) throw e }
+    }
   }
 
   async function execute(ctx:Execution, start:'chat'|'task'|'recover',settings:{
     ignoreMemory?:boolean,selected?:{memoryIds:string[],expectedConsentVersion:number}, originals?:Original[],
   }={}) {
     const {db,session,scope,run,signal,requestId} = ctx, {runId,budget:{profile}} = run
+    const owner = start === 'recover' ? randomUUID() : run.lease?.owner
     const flags = features(env), matter = await read(ctx)
     const current = matter.messages.at(-1)
     if (!current || matter.version !== run.matterVersion || matter.topic !== scope.topicRevision) throw new DataError('conflict')
@@ -102,8 +124,12 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
       const {runs} = data
       const allowed = [...(task?.local || materials?.count ? ['read_source','locate_quote'] : []),
         ...(materials?.count ? ['search_materials'] : [])]
+      const disabled = () => {
+        const now = features(env)
+        return !!(task && !now.taskMode || memory && !now.memory || (materials?.count || task?.local) && !now.retrieval)
+      }
       const make = (lane:'body'|'guard'|'side'|'rewrite'|'task') =>
-        localModel({scope,profile,runId,lane,signal},options,current!.text,run.step,flags.retrieval)
+        localModel({scope,profile,runId,lane,signal},options,current!.text,run.step,flags.retrieval,disabled)
       const model = make(task ? 'task' : 'body')
       const ports:TaskPorts = {
         ...base,model,modelFor:lane => lane === 'body' ? model : make(lane),read:data.read,
@@ -119,14 +145,13 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
         runs:{
           ...runs,
           async beginAttempt(a) {
-            if (task && !features(env).taskMode) return {kind:'denied',reason:'permission'}
+            if (disabled()) return {kind:'denied',reason:'permission'}
             const key = a.step+':'+a.attempt
             let release
             try {
               release = await reserve({scope,profile,runId,signal,step:a.step,attempt:a.attempt})
               await options.safety?.check?.(db,scope)
-              const now = features(env)
-              if (signal.aborted || task && !now.taskMode || memory && !now.memory || (materials?.count || task?.local) && !now.retrieval) { release(); return {kind:'denied',reason:'permission'} }
+              if (signal.aborted || disabled()) { release(); return {kind:'denied',reason:'permission'} }
               const result = await runs.beginAttempt(a)
               if (result.kind === 'started') live.set(key,release)
               else release()
@@ -155,10 +180,11 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
       }
       if (task) {
         const t:TaskInput = {...input,signal,publish(e) { if (e.type === 'plan') publish({type:'task_plan',plan:e.goals}) }}
-        const result = start === 'recover' ? await recoverTask({scope,runId,expectedVersion:run.version},randomUUID(),ports,t)
+        const result = start === 'recover' ? await recoverTask({scope,runId,expectedVersion:run.version},owner!,ports,t)
           : await runTask(run,ports,t)
         if (denied) throw denied
-        const view = taskView(await runs.get(scope,runId),result)
+        if (result.status === 'stale') await closeOwned(ctx,runId,owner)
+        const view = result.status === 'stale' && disabled() ? await inspect(ctx,runId) : taskView(await runs.get(scope,runId),result)
         publish({type:'task_'+view.status,task:view})
         return view
       }
@@ -176,7 +202,10 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
     try {
       return flags.retrieval && start === 'chat' ?
         await withMaterials(db,scope,signal,settings.originals ?? [],go) : await go()
+    } catch (err) {
+      if (start === 'recover') await closeOwned(ctx,runId,owner)
+      throw err
     } finally { for (const release of live.values()) release() }
   }
-  return {inspect,execute}
+  return {inspect,execute,closeOwned}
 }

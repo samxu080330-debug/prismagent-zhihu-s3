@@ -6,7 +6,7 @@ import { useMatter } from './useMatter'
 import { Chat } from './Chat'
 import { Materials, Recall } from './Recall'
 import { Tasks } from './Tasks'
-import type { Message, Permission } from './types'
+import type { Permission } from './types'
 
 type Panel = 'chat' | 'recall' | 'materials' | 'task' | 'decision' | 'privacy'
 export type Controls = DecisionProps & {
@@ -31,7 +31,7 @@ export function App({ Access = Session, ...slots }: Slots) {
   const [revision, setRevision] = useState(0)
   const [notice, notify] = useState('')
   const reset: DecisionProps['deleted'] = status => {
-    notify(status === 'sealed' ? '事项已封存，后台正在清理。' : '该事项已不可用，已清除本页内容。')
+    notify(status === 'sealed' ? '事项已封存，后台正在清理。' : status === 'deleted' ? '事项已删除。' : '该事项已不可用，已清除本页内容。')
     setRoute({ id: crypto.randomUUID(), page: 'chat' })
   }
   useEffect(() => {
@@ -42,7 +42,7 @@ export function App({ Access = Session, ...slots }: Slots) {
   return <div className="p1-app"><Access revision={revision} startSession={startSession}>
     {(mode, isolated, features) => <>
       {notice && <div className="p1-status" role="status">{notice} <button onClick={() => notify('')}>知道了</button></div>}
-      <Workspace reset={reset} features={features} key={route.id} {...slots} {...route} mode={mode} isolated={isolated}
+      <Workspace reset={reset} features={features} key={route.id + mode} {...slots} {...route} mode={mode} isolated={isolated}
       recheckAccess={() => setRevision(n => n + 1)} navigate={setRoute} /></>}
   </Access></div>
 }
@@ -52,9 +52,9 @@ function Workspace({ Decision, Privacy, id, page, mode, isolated, features, rech
   reset: DecisionProps['deleted']
   navigate: (route: ReturnType<typeof readRoute>) => void
 }) {
-  const { snapshot, command, progress, pending, refresh, ready, deleted, problem, setProblem } = useMatter(id, mode, reset, recheckAccess)
+  const { snapshot, command, run, retry, temporary, progress, pending, refresh, ready, deleted, problem, setProblem } = useMatter(id, mode, reset, recheckAccess)
   const [draft, setDraft] = useState('')
-  const [excerpt, setExcerpt] = useState<Message>()
+  const [excerpt, setExcerpt] = useState<string>()
   const [selected, choose] = useState<string[]>([])
   const [request, setRequest] = useState<Permission>()
   const { memory, retrieval, taskMode } = snapshot.features
@@ -70,11 +70,12 @@ function Workspace({ Decision, Privacy, id, page, mode, isolated, features, rech
     if (ready) history.replaceState(null, '', '#/p1/' + id + '/' + panel)
   }, [id, panel, ready])
   useEffect(() => { choose([]) }, [snapshot.consentVersion, snapshot.topic, snapshot.messages.at(-1)?.id])
+  useEffect(() => { if (!ready) { setRequest(undefined); choose([]) } }, [ready])
   const controls: Controls = {
     snapshot, command, pending, progress, refresh, mode, isolated, recheckAccess, deleted,
     openChat: text => { if (text !== undefined) setDraft(text); go('chat') },
     openMaterial: () => go('materials'), openDecision: () => go('decision'), openPrivacy: () => go('privacy'),
-    run: (kind, fields, done) => { void command(kind, fields).then(done, () => {}) },
+    run,
     grant: permission => {
       setRequest(permission)
       go(({ start_task: 'task', search: 'materials', use_memory: 'recall', read_history: 'decision' } as const)[permission.purpose])
@@ -86,14 +87,16 @@ function Workspace({ Decision, Privacy, id, page, mode, isolated, features, rech
         <G name="plus" />新事项</button></header>
     {problem && <div className="p1-status" role="alert">{problem} <button onClick={() =>
       void refresh().then(() => setProblem(''), () => location.reload())}>刷新</button></div>}
+    {retry && mode === 'normal' && <div className="p1-status">请求结果尚未确认。
+      <button onClick={retry.send}>按原请求重试</button> <button onClick={retry.dismiss}>放弃重试</button></div>}
     {mode === 'readonly' && <p className="p1-status">当前只读，可回看已有内容或取消在途任务。</p>}
-    {!ready ? !problem && <p role="status" className="p1-status">正在读取事项…</p> : <div className="p1-layout">
+    {!ready ? !problem && <p role="status" className="p1-status">正在读取事项…</p> : <div className="p1-layout" data-matter-id={id}>
       <nav aria-label="事项导航">{links.map(([name, icon, label]) => <button type="button" key={name}
         aria-current={name === panel ? 'page' : undefined} onClick={() => go(name)}><G name={icon} />{label}</button>)}</nav>
       <main key={panel}>
-        {panel === 'chat' && <Chat {...controls} draft={draft} setDraft={setDraft} selected={selected} choose={choose}
+        {panel === 'chat' && <Chat {...controls} temporary={temporary} waiting={retry?.kind === 'chat'} draft={draft} setDraft={setDraft} selected={selected} choose={choose}
           canDecide={canDecide} openTask={taskMode ? () => go('task') : undefined}
-          excerpt={message => { setExcerpt(message); go('recall') }} />}
+          excerpt={message => { setExcerpt(message.id); go('recall') }} />}
         {panel === 'recall' && <Recall {...controls} excerpt={memory ? excerpt : undefined} selected={selected} choose={choose} />}
         {panel === 'materials' && <Materials {...controls} />}
         {panel === 'task' && <Tasks {...controls} request={request?.purpose === 'start_task' ? request : undefined} />}
