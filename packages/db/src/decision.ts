@@ -15,7 +15,7 @@ export interface DecisionRecord extends Pick<Decision,'config'|'values'|'correct
   researchGrant?:number
   boardGrant?:number
   currentComparison?:{version:number,grant:number}
-  job?:Pick<Job,'runId'|'purpose'|'missing'> & {requestId:string,targetId?:string}
+  job?:Pick<Job,'runId'|'purpose'|'missing'> & {requestId:string,targetId?:string,pause?:boolean}
 }
 export interface DecisionChecks {
   assertReadable?(tx:Db,ownerId:string,matterId:string):Promise<void>

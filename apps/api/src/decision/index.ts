@@ -1,7 +1,6 @@
-import { sql } from 'kysely'
-import { sweepTasks, type RunRecord } from '@prism/agent-core'
+import type { RunRecord } from '@prism/agent-core'
 import type { Decision, DecisionCommand, DecisionReceipt, Source } from '@prism/contracts/decision'
-import { mysqlRunStore, withDecision, type Db, type DecisionRecord, type DecisionRepository } from '@prism/db'
+import { withDecision, type DecisionRecord, type DecisionRepository } from '@prism/db'
 import { blank, calculate, gate, parseDecision, requireState } from '@prism/decision'
 import { claimChecker } from '@prism/verify'
 import { readMaterial } from '../adapters/materials.ts'
@@ -104,31 +103,8 @@ export function decisionOptions(env:NodeJS.ProcessEnv,options:Options={}) {
     return work ? worker.execute(ctx,work,out):out
   }
 
-  // 超时后没有在内存中保留授权原文，不在重启时重新发起外部请求。显式暂停可按原计划续审。
-  async function sweep(db:Db) {
-    const {rows}=await sql<{tokenHash:string,userId:string,matterId:string,topicRevision:number}>`
-      select distinct g.token_hash tokenHash,d.owner_id userId,d.matter_id matterId,d.topic topicRevision
-      from decision_state d join guest_session g using(owner_id)
-      join agent_run r using(owner_id,matter_id,topic) where r.mode='task' and r.status='running'
-      and (r.lease_until is null or r.lease_until<=unix_timestamp(current_timestamp(3))*1000)`.execute(db)
-    for (const {tokenHash,...scope} of rows) {
-      const runs=mysqlRunStore(db,{tokenHash})
-      for (const {target,state} of await sweepTasks(runs,scope)) {
-        if (state!=='ready') continue
-        try {
-          const run=await runs.get(scope,target.runId)
-          if (ownsTask(run)) {
-            await runs.expire(target,'blocked_version')
-            await sweepTasks(runs,scope)
-          }
-        } catch (error) {
-          if (!(error instanceof Error && ['conflict','not_found','permission'].includes(error.message))) throw error
-        }
-      }
-    }
-  }
   return {
-    command,ownsTask,sweep,abort:worker.abort,
+    command,ownsTask,recoverTask:worker.recover,abort:worker.abort,
     replay:(ctx:CommandContext)=>access(ctx,async r=>{
       const c=parse(ctx), old=await previous(r,c,ctx)
       if (!old && c.kind==='decision_run') preflight(env,ctx.scope,r,c)

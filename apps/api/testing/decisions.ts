@@ -66,7 +66,12 @@ export async function fixture(t:TestContext,overrides:Options={},extra:ApiOption
       init:(x:Case,config:Config=x.config)=>send({kind:'decision_init',text:x.text,config}),
     }
   }
-  return {env,session,matter,db:()=>api.db,restart:async()=>{await api.close();api=await open()},sweep:()=>api.sweep()}
+  const peer=async()=>{
+    const second=await open()
+    t.after(()=>second.close())
+    return second
+  }
+  return {env,session,matter,peer,db:()=>api.db,restart:async()=>{await api.close();api=await open()},sweep:()=>api.sweep()}
 }
 
 export async function accounts(db:Db,job:Job) {

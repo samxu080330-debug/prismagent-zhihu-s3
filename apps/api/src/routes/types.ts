@@ -9,6 +9,7 @@ export interface Context { db:Db, session:Session, scope:Scope }
 export interface CommandContext extends Context {
   command:Command, request:IncomingMessage, signal:AbortSignal, publish(event:Event):void, reserve:Reserve
 }
+export type TaskContext=Context & Pick<CommandContext,'signal'|'publish'|'reserve'>
 type Attempt = {scope:Scope,profile:RunProfile,runId:string,signal:AbortSignal}
 export type Reserve = (input:Attempt & {step:number,attempt:number}) => Promise<() => void>
 export type ModelContext = Attempt & {lane:'body'|'guard'|'side'|'rewrite'|'task'}
@@ -30,6 +31,7 @@ export interface ApiOptions {
   command?(ctx:CommandContext):Promise<unknown>
   snapshot?(ctx:Context):Promise<Record<string,unknown>>
   ownsTask?(run:RunRecord):boolean
+  recoverTask?(ctx:TaskContext,run:RunRecord):Promise<void>
   claimChecker?:ClaimChecker
   originals?(ctx:Context & {signal:AbortSignal,permission:unknown}):Promise<Original[]>
   modelFor?(ctx:ModelContext):Model|undefined
