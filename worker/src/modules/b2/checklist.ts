@@ -126,15 +126,19 @@ export function dropAnswerFromBackground(sql: SqlExecutor, matterId: string, mes
       continue
     }
     const parts = backgroundParts(sql, matterId, row)
-    if (parts.some(p => p.sources.includes(null))) review = true
-    if (!parts.some(p => p.sources.includes(messageId))) continue
-    const keep = parts.map(p => ({ ...p, sources: p.sources.filter(id => id !== messageId) })).filter(p => p.sources.length)
+    // 旧库可能只剩一个合并值。没有证据的段不能继续作为已确认的信息交给 A1。
+    // 对话仍按原规则保留，另一条有独立来源的同文回答也仍然有效。
+    const uncertain = parts.some(p => p.sources.includes(null))
+    if (uncertain) review = true
+    if (!uncertain && !parts.some(p => p.sources.includes(messageId))) continue
+    const keep = parts.map(p => ({ ...p, sources: p.sources.filter(id => id !== null && id !== messageId) }))
+      .filter(p => p.sources.length)
     if (keep.length) sql.exec(`UPDATE checklist_item SET value_text=?,source_message_id=?,background_sources_json=?,updated_at=? ${where}`,
       keep.map(p => p.text).join('；'), keep.at(-1)!.sources.at(-1) ?? null,
       JSON.stringify(keep.map(p => p.sources)), now, matterId, row.slot)
     else sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
   }
-  return review ? '部分旧背景已无法核对出处，请在「我记住了什么」中复核，必要时撤回。' : undefined
+  return review ? '部分旧背景已无法核对出处，已从清单移除。请复核对话，必要时重新补充。' : undefined
 }
 
 /** 仅累积 A1 补充的三项背景；明确标记没有或不确定时仍整体更新。 */

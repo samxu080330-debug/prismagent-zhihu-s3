@@ -1,4 +1,5 @@
 import { uniqueKeys } from './check-actions.ts'
+import type { Segment } from '@prism/contracts/actions'
 import type { ContentKind } from '@prism/model'
 import type { ChatChoice } from './chat-context.ts'
 import type { UnboundReference } from './project.ts'
@@ -67,33 +68,84 @@ function attributed(before: string, after: string) {
   const prop = hypo || /(?:建议|不妨|请|提醒)(?:你|您)|(?:你|您)(?:也|还|现在|到时|明天|今晚)?(?:可以|可|不妨|最好|应该|需要|要不要|准备|打算|记得|试着|直接|不如)/.test(clause)
   return !prop && /(?:你|您|用户|本人)[^，,。！？；;：“”「」\n]{0,16}?(?:说|提到|提及|写|讲|表示|回答|回复|问|谈到|强调|指出|告诉我|描述|称|原话|原文|原句|表述|用词|留言|发来|确认)(?:过|了|道|的是|的|是|为|如下|这句|一句|这么说){0,3}\s*[，,:：]?\s*$/.test(left) ||
     /(?:原话|原文|逐字引用|引用原句)(?:是|为|如下)?\s*[:：]?\s*$/.test(left) ||
-    /^(?:这句(?:话)?|这段(?:话)?)?[，,]?\s*(?:这|那)?(?:就|正)?是(?:你|您|用户|本人).{0,8}(?:原话|原文|说过|写的|说的|提到的)/.test(right)
+    /^(?:这句(?:话)?|这段(?:话)?)?[，,。.!！?？]?\s*(?:这|那)?(?:就|正)?是(?:你|您|用户|本人).{0,8}(?:原话|原文|说过|写的|说的|提到的)/.test(right)
 }
 
-export function quotations(text: string) {
-  const values: string[] = [], stack: { close: string, from: number }[] = []
-  let broken = false, last = -1
+// 先收齐并列的完整引号，再从整组两侧判断归因，兼顾前置说明和后置署名。
+function scanQuotations(text: string) {
+  type Span = {from:number, end:number, value:string}
+  const groups: {from:number, end:number, spans:Span[]}[] = [], stack: { close: string, from: number }[] = []
+  let broken = false
   for (let i = 0; i < text.length; i++) {
     const c = text[i]
     if (apostrophe(text, i)) continue
     if (c === stack.at(-1)?.close) {
       const q = stack.pop()!
       if (!stack.length) {
-        const before = text.slice(0, q.from - 1)
-        if (attributed(before, text.slice(i + 1)) || last >= 0 && /^(?:[、，, \t]|和|及|还有|以及|并且|或)*$/.test(before.slice(last))) {
-          values.push(text.slice(q.from, i))
-          last = i + 1
-        }
+        const span = {from:q.from-1,end:i+1,value:text.slice(q.from,i)}, group = groups.at(-1)
+        if (group && /^(?:[、，, \t]|和|及|还有|以及|并且|或)*$/.test(text.slice(group.end,span.from))) {
+          group.spans.push(span)
+          group.end = span.end
+        } else groups.push({from:span.from,end:span.end,spans:[span]})
       }
     } else if (Object.hasOwn(pairs, c)) stack.push({ close: pairs[c], from: i + 1 })
     else if (endQuote.has(c) && attributed(text.slice(0, i), text.slice(i + 1))) broken = true
   }
-  return { values, broken: broken || stack.some(q => attributed(text.slice(0, q.from - 1), '')), unclosed: stack.length > 0 }
+  return { groups, broken: broken || stack.some(q => attributed(text.slice(0, q.from - 1), '')), unclosed: stack.length > 0 }
+}
+
+export function quotations(text: string) {
+  const {groups,broken,unclosed} = scanQuotations(text)
+  const values = groups.flatMap(g => attributed(text.slice(0,g.from),text.slice(g.end)) ? g.spans.map(q => q.value) : [])
+  return {values,broken,unclosed}
 }
 
 export function hasInvalidQuote(text: string, originals: readonly string[]) {
   const q = quotations(text)
   return q.broken || q.values.some(v => !v.trim() || !originals.some(o => o.includes(v)))
+}
+
+// 跨段引号闭合后才核对。每条引文须完整命中相交段的一条证据，每个署名来源也必须有对应引文。
+// 不指定出处时仍走 G5 本人原话检查，不推测代号。无引号的转述只校验引用资格。
+export function quotedSourcesMatch(segments: readonly Segment[], sources: ReadonlyMap<string,{quote:string,kind?:string}>,
+  quoteParts: ReadonlyMap<Segment,Segment[]>) {
+  const external = [...sources.values()].filter(s => s.kind)
+  if (!external.length && !segments.some(s => s.cites.length)) return true
+  const text = segments.map(s => s.text).join('')
+  const parts = segments.flatMap(s => quoteParts.get(s) ?? [s])
+  if (parts.map(p => p.text).join('') !== text) return false
+  const quotes = scanQuotations(text).groups.flatMap(group => {
+    const evidence = new Set<string>()
+    return group.spans.map(q => ({...q,group,evidence,cited:false,matched:false}))
+  })
+  if (!quotes.length) return true
+  let end = 0
+  for (const part of parts) {
+    const start = end
+    end += part.text.length
+    // 材料和记忆的引文须在原段明确列出命中窗口。不能借邻段或其它获准来源署名。
+    if (external.length && quotes.some(q => q.from < end && q.end > start && q.value.trim() &&
+      external.some(e => e.quote.includes(q.value)) && !part.cites.some(ref => sources.get(ref)?.quote.includes(q.value)))) return false
+    if (!part.cites.length) continue
+    const local = quotes.filter(q => {
+      // “你说：”或“这是你的原话”也可独占一段。仅在该段参与归因时检查它的署名。
+      if (q.group.from >= end) return attributed(text.slice(0,q.group.from),'') && !attributed(text.slice(end,q.group.from),'')
+      if (q.group.end <= start) return attributed('',text.slice(q.group.end)) && !attributed('',text.slice(q.group.end,start))
+      return q.from < end && q.end > start
+    })
+    if (!local.length) continue
+    for (const q of local) q.cited = true
+    for (const ref of part.cites) {
+      const source = sources.get(ref)
+      if (!source) return false
+      const hits = local.filter(q => q.value.trim() && source.quote.includes(q.value))
+      if (!hits.length) return false
+      for (const q of hits) { q.matched = true; q.evidence.add(source.quote) }
+    }
+  }
+  // 同一归因下的并列引文可分段列出处，未单列的引文仍受该组约束，已单列的不能借用同组其他段。
+  return quotes.every(q => q.cited ? q.matched :
+    !q.evidence.size || !!q.value.trim() && [...q.evidence].some(source => source.includes(q.value)))
 }
 
 // 只有可以补上外层 ]} 得到唯一合法根对象的前缀才闭段。字符串中的 } 和嵌套对象不能伪造段尾。
