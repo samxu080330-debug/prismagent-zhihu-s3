@@ -39,6 +39,7 @@
     "@prism/memory": "file:packages/memory",
     "@prism/model": "file:packages/model",
     "@prism/retrieval": "file:packages/retrieval",
+    "@prism/search-mcp": "file:packages/search-mcp",
     "@prism/tools": "file:packages/tools",
     "@prism/web": "file:apps/web",
     "@types/node": "24.19.4",
