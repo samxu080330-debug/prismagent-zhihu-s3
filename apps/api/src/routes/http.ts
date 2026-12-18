@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { uniqueKeys } from '@prism/agent-core'
 import { digest, identifier } from '@prism/agent-core/run-store'
 import type { Db } from '@prism/db'
+import type { Boundary } from '../isolation/server.ts'
 import { sessionFor } from '../session/index.ts'
 import { commands } from './commands.ts'
 import { userId } from './store.ts'
@@ -44,10 +45,11 @@ function rejected(res:ServerResponse,err:unknown) {
   json(res,status,{error,...(error === 'migration_required' && {task:e.task})})
 }
 const stream = ({scope,session}:Context) => digest([scope,session.tokenHash])
-export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
+export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,boundary?:Boundary) {
   const clients = new Map<string,Set<ServerResponse>>()
   let seq = 0, stopped = false
   function emit(ctx:Context,event:Event,only?:ServerResponse) {
+    if (boundary && !boundary.canPublish(ctx.scope)) return
     const receivers = only ? [only] : clients.get(stream(ctx))
     if (!receivers) return
     const payload = JSON.stringify({...event,matterId:ctx.scope.matterId,seq:++seq})
@@ -56,7 +58,7 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       else if (!res.destroyed) res.write('id: '+seq+'\ndata: '+payload+'\n\n')
     }
   }
-  function subscribe(ctx:Context,req:IncomingMessage,res:ServerResponse) {
+  function subscribe(ctx:Context,req:IncomingMessage,res:ServerResponse,current?:()=>boolean) {
     const key = stream(ctx)
     const set = clients.get(key) ?? new Set<ServerResponse>()
     set.add(res)
@@ -64,7 +66,10 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
     res.writeHead(200,{'Content-Type':'text/event-stream; charset=utf-8','X-Accel-Buffering':'no'})
     res.write(': connected\n\n')
     if (req.headers['last-event-id']) emit(ctx,{type:'refresh'},res)
-    const keep = setInterval(()=>res.write(': alive\n\n'),15_000).unref()
+    const keep = setInterval(()=>{
+      if (current && !current()) res.end()
+      else res.write(': alive\n\n')
+    },15_000).unref()
     res.on('close',()=>{
       clearInterval(keep)
       set.delete(res)
@@ -79,7 +84,9 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       if (stopped) fail(503,'unavailable')
       const site = req.headers['sec-fetch-site'], origin = req.headers.origin
       if (site && site !== 'same-origin' && site !== 'none' || origin && origin !== (options.origin ?? 'http://'+req.headers.host)) fail(403,'permission')
-      if (req.method === 'POST' && req.url === '/api/p1/session') {
+      const verified = await boundary?.open(req,res)
+      if (verified === 'handled') return
+      if (!boundary && req.method === 'POST' && req.url === '/api/p1/session') {
         if (req.headers['transfer-encoding'] || Number(req.headers['content-length'] ?? 0) !== 0) fail(400,'invalid')
         if (options.safety?.allow && !await options.safety.allow(req)) fail(403,'permission')
         const {setCookie} = await sessionFor(db,req.headers.cookie,false)
@@ -92,7 +99,7 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       const [,matterId,action,task] = match
       const post = action === 'commands' || action === 'turns'
       if (req.method !== (post ? 'POST' : 'GET')) fail(404,'not_found')
-      const {session} = await sessionFor(db,req.headers.cookie,false,false)
+      const session = verified ?? (await sessionFor(db,req.headers.cookie,false,false)).session
       if (options.safety?.allow && !await options.safety.allow(req,session)) fail(403,'permission')
       const owner = await userId(db,session)
       const command = post && await body(req,action === 'turns')
@@ -101,9 +108,11 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
       const ctx = {db,scope,session}
       await options.safety?.check?.(db,scope)
       if (command && command.topic !== undefined && command.topic !== scope.topicRevision) fail(409,'conflict')
-      if (action === 'events') return subscribe(ctx,req,res)
+      const valid = boundary?.observe(scope,res,action === 'events',service.abort)
+      if (action === 'events') return subscribe(ctx,req,res,valid)
       const result = command ? await service.submit(ctx,req,command) : task ?
         await service.inspect(ctx,task) : await service.snapshot(ctx)
+      if (valid && !valid()) fail(404,'not_found')
       json(res,200,result)
     } catch (error) {
       req.resume()
@@ -112,16 +121,18 @@ export function routes(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions) {
   }
   let pending:Promise<void>|undefined
   function sweep() {
-    return pending ??= service.sweep().finally(()=>{pending=undefined})
+    return pending ??= (boundary ? boundary.context(service.sweep) : service.sweep()).finally(()=>{pending=undefined})
   }
   const interval = options.sweepMs === 0 ? undefined : setInterval(()=>{
     void sweep().catch(()=>console.error('任务回收失败，下次扫描重试'))
   },options.sweepMs ?? 60_000).unref()
-  return {handle,sweep,async close() {
+  return {handle:boundary ? (req:IncomingMessage,res:ServerResponse)=>boundary.context(()=>handle(req,res)) : handle,
+    sweep,async close() {
     stopped = true
     clearInterval(interval)
     for (const set of clients.values()) for (const res of set) res.end()
     service.close()
+    boundary?.close()
     await pending?.catch(()=>{})
   }}
 }

@@ -7,6 +7,7 @@ import type { DecisionTables } from '../migrations/decision_001.ts'
 import type { Db } from './index.ts'
 import { DataError, owner, type Session } from './matter/session.ts'
 import type { RunTables, MatterKey } from './run/schema.ts'
+import { checkGate, isolation, touch } from './isolation/runtime.ts'
 import { transactionRuns } from './run/store.ts'
 
 export interface DecisionRecord extends Pick<Decision,'config'|'values'|'corrections'|'draft'|'board'|'research'|'scenarios'|'comparison'> {
@@ -170,6 +171,11 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
         await q.insertInto('request_receipt').values({...match,digest:command_hash,version:receipt.version}).execute()
       }
       await q.insertInto('decision_receipt').values({...match,command_hash,payload:JSON.stringify(receipt)}).execute()
+      const gate = isolation(tx)
+      if (gate) {
+        await touch(tx,owner_id,matter_id)
+        checkGate(gate,owner_id,matter_id,c.kind!=='decision_cancel')
+      }
     },
     async resolve(receipt:DecisionReceipt) {
       const {sources,...safe} = receipt

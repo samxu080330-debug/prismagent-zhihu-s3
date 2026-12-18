@@ -20,6 +20,8 @@ export interface Safety {
   sweep?(db:Db):Promise<void>
 }
 export interface ApiOptions {
+  metrics?:{ acquire?(ms:number):void, slot?(sample:import('../isolation/admission.ts').SlotSample):void }
+  decision?:import('../decision/types.ts').Options
   safety?:Safety
   sweep?(db:Db):Promise<void>
   origin?:string
