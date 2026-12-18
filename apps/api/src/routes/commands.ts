@@ -5,7 +5,7 @@ import { identifier } from '@prism/agent-core/run-store'
 import { DataError, mysqlRunStore, type Db, type Session } from '@prism/db'
 import { denied } from '@prism/memory'
 import { eraseExternal, invalidateMemory, memoryBinding, memoryCommand, recallMemory, type MemoryCommand, type Selection } from '../adapters/memory.ts'
-import { listMaterials, materialCommand, type MaterialCommand } from '../adapters/materials.ts'
+import { listMaterials, revokedMaterials, materialCommand, type MaterialCommand } from '../adapters/materials.ts'
 import { boundaries, history } from './history.ts'
 import { basicLimits } from './limits.ts'
 import { runtime, inputFor, quote, taskView } from './runtime.ts'
@@ -96,6 +96,7 @@ export function commands(db:Db,env:NodeJS.ProcessEnv,options:ApiOptions,emit:(ct
       return {matterId:matter.matterId,topic:matter.topic,version:matter.version,messages:matter.messages,answers,
         extensions:await options.snapshot?.(local),boundaries:await boundaries(local,matter),features:flags,memories,rights,consentVersion,
         materials:flags.retrieval ? await listMaterials(tx,scope) : [],tasks,
+        revokedMaterials:flags.retrieval ? await revokedMaterials(tx,scope) : [],
         activeTask:tasks.find(t=>['running','paused','migration_required'].includes(t.status)) ?? null}
     }
     return ctx.db.isTransaction ? apply(ctx.db) : transaction(ctx.db).execute(apply)
