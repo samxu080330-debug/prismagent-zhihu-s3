@@ -44,6 +44,8 @@ export type Boundary = Awaited<ReturnType<typeof isolate>>
 // are installed together before the first socket can accept a visitor.
 export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig, options: ApiOptions) {
   const { database, controlFile, journalDir } = config
+  await sql`select scope_revision from isolation_activity limit 0`.execute(db)
+  await sql`select pending_micros,frozen_exposure_micros from isolation_closeout limit 0`.execute(db)
   const { rows } = await sql<Actor>`select owner_id ownerId,invite,release_id version from isolation_member`.execute(db)
   const actors = new Map(rows.map(a => [a.ownerId,a]))
   const observers = new Set<Observer>()
@@ -68,8 +70,8 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
     ctx.signal.throwIfAborted()
     checkGate(life.gate,ctx.scope.userId,ctx.scope.matterId,true)
   }
-  const admission = new Admission({check:ready,persistence:ratePersistence(journalDir),sample:options.metrics?.slot})
-  const canRead = (owner: string,matter: string) => permitted(owner,false) && !life.gate.sealed(owner,matter)
+  const admission = new Admission({check:ready,persistence:ratePersistence(journalDir,actors.size!==0),sample:options.metrics?.slot})
+  const canRead = (owner: string,matter: string) => permitted(owner,false) && !life.pending(owner) && !life.gate.sealed(owner,matter)
   const canPublish = (scope: Scope) =>
     permitted(scope.userId,true) && !life.pending(scope.userId) && !life.gate.sealed(scope.userId,scope.matterId)
 
@@ -151,15 +153,17 @@ export async function isolate(db: Db, env: NodeJS.ProcessEnv, config: BetaConfig
     ...options,
     ...decisionOptions(env,{...options.decision,assertReadable:life.readable,assertWritable:life.writable}),
     origin:config.origin,
-    async beforeModel(ctx) {
+    beforeModel:options.beforeModel && (async ctx=>{
+      await options.beforeModel!(ctx)
       ready(ctx)
-      await options.beforeModel?.(ctx)
-      ready(ctx)
-    },
+    }),
     safety:{
       async check(tx,scope) { await life.readable(tx,scope.userId,scope.matterId) },
       async beforeCommand({scope,request,command}) {
-        if (cancellations.has(command.kind)) return
+        if (cancellations.has(command.kind)) {
+          if (!permitted(scope.userId,false)) deny(403,'access_revoked')
+          return
+        }
         checkGate(life.gate,scope.userId,scope.matterId,true)
         return admission.command(scope.userId,requireProxy(request,config),command.kind)
       },

@@ -7,7 +7,7 @@ import type { DecisionTables } from '../migrations/decision_001.ts'
 import type { Db } from './index.ts'
 import { DataError, owner, type Session } from './matter/session.ts'
 import type { RunTables, MatterKey } from './run/schema.ts'
-import { checkGate, isolation, touch } from './isolation/runtime.ts'
+import { bumpHistorySources, bumpScope, checkGate, isolation, touch } from './isolation/runtime.ts'
 import { transactionRuns } from './run/store.ts'
 
 export interface DecisionRecord extends Pick<Decision,'config'|'values'|'corrections'|'draft'|'board'|'research'|'scenarios'|'comparison'> {
@@ -78,6 +78,7 @@ async function eraseCopies(tx:Db, owner_id:string, source_matter_id:string, vers
     const row = await q.selectFrom('decision_state').select('payload').where(e=>e.and(key)).forUpdate().executeTakeFirstOrThrow()
     const s:DecisionRecord = JSON.parse(row.payload)
     await invalidate(tx,link,s,true)
+    if (isolation(tx)) await bumpScope(tx,owner_id,link.matter_id)
     await q.updateTable('decision_state').set({payload:JSON.stringify(s)}).where(e=>e.and(key)).execute()
     await q.updateTable('matter').set(e=>({version:e('version','+',1)})).where(e=>e.and(key)).execute()
   }
@@ -202,6 +203,12 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
       const gate = isolation(tx)
       if (gate) {
         await touch(tx,owner_id,matter_id)
+        if (c.kind==='decision_history_grant') await bumpScope(tx,owner_id,c.sourceMatterId)
+        if (c.kind==='decision_history_revoke' || c.kind==='decision_history_use') {
+          await bumpHistorySources(tx,owner_id,matter_id,c.referenceId)
+        }
+        if (['decision_save','decision_freeze','decision_delete_version','decision_archive',
+          'decision_compare','decision_classify'].includes(c.kind)) await bumpHistorySources(tx,owner_id,matter_id)
         checkGate(gate,owner_id,matter_id,c.kind!=='decision_cancel')
         if (c.kind==='decision_delete_version') await gate.remember?.(tx,owner_id,matter_id,topic,'version',c.versionId)
       }

@@ -24,15 +24,17 @@ function replace(dir: string, name: string, text: string) {
   try { fsyncSync(descriptor) } finally { closeSync(descriptor) }
 }
 
-export function ratePersistence(dir: string) {
-  const path = join(dir, 'rate.key')
-  if (!existsSync(path)) replace(dir, 'rate.key', random())
-  const key = read(path)
+export function ratePersistence(dir: string, established=false) {
+  const path=join(dir,'rate.key'), state=join(dir,'rate.windows')
+  const keyPresent=existsSync(path), dataPresent=existsSync(state)
+  if ((!keyPresent && dataPresent) || established && (!keyPresent || !dataPresent)) throw new Error('missing_rate_snapshot')
+  if (!keyPresent) replace(dir,'rate.key',random())
+  if (!dataPresent) replace(dir,'rate.windows','[]')
+  const key=read(path)
   if (!valid(key)) throw new Error('invalid_rate_key')
-  const state = join(dir, 'rate.windows')
   return {
     key: Buffer.from(key, 'hex'),
-    load: () => existsSync(state) ? read(state) : '[]',
+    load: () => read(state),
     save: (data: string) => replace(dir, 'rate.windows', data),
   }
 }

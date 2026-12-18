@@ -30,11 +30,11 @@ export function clientIp(req: IncomingMessage, trustedProxy?: string) {
 
 const minute = 60_000
 const hour = 60 * minute
-type Window = { stamps: number[], interval: number }
+type Window = { stamps: number[], interval: number, launching?: number }
 type Rule = [string, number, number]
-type Release = () => void
+type Release = (() => void) & { dispatch?: () => void | (() => void) }
 export type Reservation = {
-  scope: Scope, profile: RunProfile, runId: string, step: number, attempt: number, signal: AbortSignal
+  scope: Scope, profile: RunProfile, runId: string, step: number, attempt: number, signal: AbortSignal, tool?:boolean
 }
 type Waiter = {
   request: Reservation, queued: number, deadline: number,
@@ -73,13 +73,26 @@ export class Admission {
     this.#save = options.persistence?.save
     if (options.persistence) {
       this.#windows = new Map(JSON.parse(options.persistence.load()))
+      let uncertain=false
       for (const [key, item] of this.#windows) {
         if (!/^[0-9a-f]{64}$/.test(key) || ![minute, hour].includes(item.interval) ||
             !Array.isArray(item.stamps) || item.stamps.some(n => !Number.isSafeInteger(n))) {
           throw new Error('invalid_rate_snapshot')
         }
+        if (item.launching!==undefined) {
+          if (key!==this.#digest('dispatch') || !Number.isSafeInteger(item.launching) ||
+              item.launching<1 || item.launching>4 || item.stamps.length+item.launching>60) {
+            throw new Error('invalid_rate_snapshot')
+          }
+          // The worker could have died immediately after a send. Charge an
+          // unconfirmed exit conservatively for a minute from this restart.
+          item.stamps.push(...Array<number>(item.launching).fill(this.#now()))
+          delete item.launching
+          uncertain=true
+        }
       }
       this.sweep()
+      if (uncertain) this.#save?.(JSON.stringify([...this.#windows]))
     }
   }
 
@@ -93,7 +106,7 @@ export class Admission {
     for (const [key, window] of this.#windows) {
       if (window.stamps[0] <= now - window.interval) changed = true
       while (window.stamps.length && window.stamps[0] <= now - window.interval) window.stamps.shift()
-      if (!window.stamps.length) this.#windows.delete(key)
+      if (!window.stamps.length && !window.launching) this.#windows.delete(key)
     }
     if (changed) this.#save?.(JSON.stringify([...this.#windows]))
     this.#drain()
@@ -116,6 +129,39 @@ export class Admission {
       this.#windows.set(key, window)
     }
     this.#save?.(JSON.stringify([...this.#windows]))
+  }
+
+  // Admission is before the budget transaction. The actual model exit has
+  // its own rolling window because SQL latency can reorder or bunch sends.
+  // Persist an in-progress launch before entering the model, then timestamp
+  // it synchronously after the model starts, before awaiting any response.
+  #dispatch(request:Reservation) {
+    const verify=()=>{
+      request.signal.throwIfAborted()
+      if (this.#closed) deny(503,'read_only')
+      this.#check?.(request)
+    }
+    verify()
+    const now=this.#now(), key=this.#digest('dispatch')
+    const current:Window=this.#windows.get(key) ?? {stamps:[],interval:minute}
+    const stamps=current.stamps
+    while (stamps.length && stamps[0]<=now-minute) stamps.shift()
+    if (stamps.length+(current.launching ?? 0)>=60) {
+      deny(429,'rate_limited',Math.ceil(((stamps[0] ?? now)+minute-now)/1000))
+    }
+    this.#windows.set(key,current)
+    current.launching=(current.launching ?? 0)+1
+    const complete=(sent:boolean)=>{
+      if (current.launching===1) delete current.launching
+      else current.launching=(current.launching ?? 1)-1
+      if (sent) stamps.push(this.#now())
+      if (!this.#closed) this.#save?.(JSON.stringify([...this.#windows]))
+    }
+    try {
+      this.#save?.(JSON.stringify([...this.#windows]))
+      verify()
+    } catch (error) { complete(false); throw error }
+    return once(()=>complete(true))
   }
 
   session(ip: string) {
@@ -190,17 +236,25 @@ export class Admission {
       if (index < 0) break
       const [waiter] = this.#queue.splice(index, 1)
       waiter.dispose()
-      try { this.#admit(['model', 60, minute]) }
+      try { if (!waiter.request.tool) this.#admit(['model', 60, minute]) }
       catch (error) { waiter.reject(error); continue }
       this.#active++
       if (task(waiter)) this.#tasks++
       try { this.#sample?.({ mode: waiter.request.profile.mode, waitMs: now - waiter.queued, ...this.occupancy }) }
       catch { /* A metrics consumer cannot own or leak a slot. */ }
-      waiter.resolve(once(() => {
+      let released=false, used=false
+      const release:Release=once(() => {
+        released=true
         this.#active--
         if (task(waiter)) this.#tasks--
         this.#drain()
-      }))
+      })
+      if (!waiter.request.tool) release.dispatch=()=>{
+        if (released || used) deny(409,'conflict')
+        used=true
+        return this.#dispatch(waiter.request)
+      }
+      waiter.resolve(release)
     }
   }
 

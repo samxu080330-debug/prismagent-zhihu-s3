@@ -4,6 +4,7 @@ import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { sql } from 'kysely'
 import { hash } from '../src/isolation/access.ts'
+import { withMaterials } from '../src/adapters/materials.ts'
 import { startApi } from '../src/start.ts'
 import type { ApiOptions } from '../src/routes/types.ts'
 import { base, command, enter, http, pathFor, stream, task } from '../testing/beta-http.ts'
@@ -227,8 +228,16 @@ test('revoked and expired materials disappear from the live snapshot, export, re
   await send(command('material_delete',2,{id:upload.requestId}))
   await send(command('material_add',2,{text:material}))
   assert.ok(JSON.stringify((await get('/export')).body).includes(material))
+  const damaged='不应导出的错误原文'
   await sql`update retrieval_source d join retrieval_scope s using(scope_id)
-    set d.recorded_at=${Date.now()-8*86_400_000} where s.matter_id=${matter}`.execute(db)
+    set d.original_text=${damaged} where s.matter_id=${matter}`.execute(db)
+  assert.ok(!JSON.stringify((await get('/export')).body).includes(damaged))
+  await sql`update retrieval_source d join retrieval_scope s using(scope_id)
+    set d.original_text=${material},d.valid_to=null,d.recorded_at=${Date.now()-7*86_400_000}
+    where s.matter_id=${matter}`.execute(db)
+  // An old backup can lack valid_to. No sweep has executed yet.
+  assert.ok(!JSON.stringify((await get('/export')).body).includes(material))
+  assert.equal((await get()).body.materials.length,0)
   await server.sweep()
   assert.ok(!JSON.stringify((await get('/export')).body).includes(material))
   assert.equal((await get()).body.materials.length,0)
@@ -360,4 +369,101 @@ test('a second upload at matter version zero requires reconfirmation and replay 
   assert.equal((await post(confirmed,'/delete')).status,204)
   assert.equal((await post(confirmed,'/delete')).status,204)
   assert.equal((await get('/privacy')).status,404)
+})
+
+test('sharing, revocation and erasure invalidate both confirmations but not an unrelated matter',async t=>{
+  const {host,owner,tokens}=await fixture(t)
+  const other=await enter(host,tokens[1],ip())
+  async function setup(i:number,id=randomUUID() as string,visitor=owner) {
+    const matter=pathFor(id),scene=scenes[i]
+    const privacy=async()=> {
+      const response=await http(host,matter+'/privacy',visitor)
+      assert.equal(response.status,200)
+      return response.body as {version:number,scopeRevision:number,counts:{references:number}}
+    }
+    let version=0
+    async function send(kind:string,fields:Record<string,unknown>={}) {
+      const body=command('decision_'+kind,version,fields)
+      const repeat=async()=>http(host,matter+'/commands',{...visitor,body})
+      const reply=await repeat()
+      assert.equal(reply.status,200,reply.body?.error)
+      version=reply.body.version
+      return {repeat,id:reply.body.id as string}
+    }
+    const remove=async (s:Awaited<ReturnType<typeof privacy>>)=> (await http(host,matter+'/delete',{...visitor,
+      body:{requestId:randomUUID(),expectedVersion:s.version,expectedScopeRevision:s.scopeRevision,confirm:true}})).status
+    await send('init',{text:scene.text,config:scene.config})
+    await send('value',{conditionId:scene.config.conditions[0].id,value:0})
+    await send('draft',scene.draft)
+    const saved=await send('save')
+    return {id,privacy,send,remove,versionId:saved.id}
+  }
+  const source=await setup(0), a=await setup(1), b=await setup(1)
+  const unrelated=await setup(1), peer=await setup(0,source.id,other)
+  const safe=await unrelated.privacy(), otherSafe=await peer.privacy()
+  const grant={sourceMatterId:source.id,sourceTopic:1,versionId:source.versionId,
+    conditionId:scenes[0].config.conditions[0].id}
+  const old=await source.privacy()
+  const link=await a.send('history_grant',grant)
+  const after=await source.privacy(), first=await a.privacy()
+  assert.equal(after.counts.references,1)
+  assert.equal(after.version,old.version)
+  assert.ok(after.scopeRevision>old.scopeRevision)
+  assert.equal((await link.repeat()).status,200)
+  assert.deepEqual(await source.privacy(),after)
+  assert.equal(await source.remove(old),409)
+  const revoke=await a.send('history_revoke',{referenceId:link.id})
+  const revoked=await source.privacy()
+  assert.ok(revoked.scopeRevision>after.scopeRevision)
+  assert.equal(await source.remove(after),409)
+  assert.equal(await a.remove(first),409)
+  assert.equal((await revoke.repeat()).status,200)
+  assert.deepEqual(await source.privacy(),revoked)
+  assert.equal(await a.remove(await a.privacy()),204)
+  const removed=await source.privacy()
+  assert.equal(removed.counts.references,0)
+  assert.equal(await source.remove(revoked),409)
+  const used=await b.send('history_grant',grant)
+  await b.send('history_use',{referenceId:used.id})
+  const target=await b.privacy()
+  assert.equal(await source.remove(await source.privacy()),204)
+  const remaining=await b.privacy()
+  assert.equal(remaining.counts.references,0)
+  assert.ok(remaining.scopeRevision>target.scopeRevision)
+  assert.equal(await b.remove(target),409)
+  assert.deepEqual(await unrelated.privacy(),safe)
+  assert.deepEqual(await peer.privacy(),otherSafe)
+})
+
+test('a legacy material expiring during a turn is excluded from a mixed search and export before sweeping',async t=>{
+  const {server,send,get,matter}=await fixture(t)
+  const old=command('material_add',0,{text:'见习排班可查往期记录。'})
+  const fresh=command('material_add',0,{text:'见习排班请看本期公告。'})
+  await send(old)
+  await send(fresh)
+  const db=server.db
+  const {rows:[scope]}=await sql<{matterId:string,userId:string,topicRevision:number}>`
+    select owner_id userId,matter_id matterId,topic topicRevision from matter where matter_id=${matter}`.execute(db)
+  const controller=new AbortController()
+  const temporary='见习排班仅供这次查阅。'
+  const card=await withMaterials(db,scope,controller.signal,[{kind:'web',id:'temp',version:1,text:temporary}],async m=>{
+    assert.equal(m.count,3)
+    await sql`update retrieval_source set valid_to=null,recorded_at=${Date.now()-7*86_400_000}
+      where source_id=${old.requestId}`.execute(db)
+    const result=await m.searchMaterials('见习排班')
+    const texts=result.hits.map(h=>h.excerpt)
+    assert.ok(texts.includes(temporary))
+    assert.ok(texts.includes('见习排班请看本期公告。'))
+    assert.ok(!JSON.stringify(result).includes('往期记录'))
+    controller.abort()
+    await assert.rejects(m.searchMaterials('见习排班'))
+    return m
+  })
+  assert.equal(card.rows.length,0)
+  await assert.rejects(card.searchMaterials('见习排班'))
+  const file=(await get('/export')).body
+  assert.deepEqual(file.materials.map((m:{id:string})=>m.id),[fresh.requestId])
+  assert.ok(!JSON.stringify(file).includes(temporary))
+  const {rows}=await sql`select 1 from retrieval_source where original_text=${temporary}`.execute(db)
+  assert.equal(rows.length,0)
 })

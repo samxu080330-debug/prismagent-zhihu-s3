@@ -63,5 +63,5 @@ export async function checkSchema(db: Db) {
 export { migrateDecision } from '../migrations/decision_001.ts'
 export { withDecision, purgeDecision, purgeDecisionVersion, decisionData, type DecisionRecord, type DecisionRepository, type DecisionChecks } from './decision.ts'
 export { archiveAttempts } from './isolation/billing.ts'
-export { attachIsolation, checkGate, isolation, touch, bumpScope, type ErasedPart } from './isolation/runtime.ts'
+export { attachIsolation, checkGate, isolation, touch, bumpScope, bumpHistorySources, type ErasedPart } from './isolation/runtime.ts'
 export { dependencyKey } from './isolation/transaction.ts'

@@ -1,5 +1,5 @@
 import { sql } from 'kysely'
-import { archiveAttempts, dependencyKey, purgeDecision, type Db } from '@prism/db'
+import { archiveAttempts, bumpHistorySources, dependencyKey, purgeDecision, type Db } from '@prism/db'
 import { purgeMemory } from '@prism/memory/mysql'
 import { targetKey } from './journal.ts'
 
@@ -29,7 +29,10 @@ export async function forgetDerived(tx: Db, owner: string, targets: string[]) {
   await sql`update agent_run set plan='[]',notes='[]',pause=null where run_id in (${sql.join(ids)})`.execute(tx)
   await sql`update run_step set result=null,winner=null where run_id in (${sql.join(ids)})`.execute(tx)
   await sql`delete from isolation_dependency where run_id in (${sql.join(ids)})`.execute(tx)
-  return [...new Set(rows.map(r => r.matter_id))]
+  const affected=[...new Set(rows.map(r=>r.matter_id))]
+  await sql`update isolation_activity set scope_revision=scope_revision+1 where owner_id=${owner}
+    and matter_id in (${sql.join(affected)})`.execute(tx)
+  return affected
 }
 
 // Called under the principal and matter locks in the seal transaction.
@@ -43,12 +46,16 @@ export async function seal(tx: Db, key: Matter) {
   await cancel(tx, rows.map(r => r.run_id))
   const { rows: references } = await sql<{ matter_id:string }>`select distinct matter_id from decision_reference
     where owner_id=${owner} and source_matter_id=${matter}`.execute(tx)
+  await bumpHistorySources(tx,owner,matter)
   await purgeDecision(tx, owner, matter)
-  const removed = await purgeMemory(tx, owner, matter)
+  const copies=new Set<string>()
+  const removed = await purgeMemory(tx, owner, matter,copies)
   const targets = removed.map(id => dependencyKey(owner,matter,{ kind: 'memory',id:'memory:' + id })!)
   const linked = await forgetDerived(tx, owner, targets)
-  const affected = [...new Set([...linked,...references.map(r => r.matter_id)])].filter(id => id !== matter)
+  const affected = [...new Set([...linked,...copies,...references.map(r => r.matter_id)])].filter(id => id !== matter)
   if (affected.length) {
+    await sql`update isolation_activity set scope_revision=scope_revision+1 where owner_id=${owner}
+      and matter_id in (${sql.join(affected)})`.execute(tx)
     await sql`update agent_grant set version=version+1 where owner_id=${owner}
       and matter_id in (${sql.join(affected)})`.execute(tx)
   }

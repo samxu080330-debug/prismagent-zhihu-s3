@@ -3,6 +3,7 @@ import { sql } from 'kysely'
 import { bumpScope, touch, attachIsolation, checkGate, DataError, dependencyKey, type Db } from '@prism/db'
 import { cleanOrphans, evaluation, forgetDerived, purge, seal, verifyDeletion, type Matter } from './purge.ts'
 import { hash } from './access.ts'
+import { expireAnonymous, expireBuckets, expireRun } from './closeout.ts'
 import { items } from './items.ts'
 import { openJournal, targetKey, type Marker } from './journal.ts'
 
@@ -208,26 +209,14 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
   // A visitor can keep a matter active for more than 90 days. Expiry of the
   // original receipt and its holds must not depend on eventual matter erasure.
   async function expireBills(before:number) {
-    const {rows}=await sql<Matter & {id:string}>`select r.owner_id owner,r.matter_id matter,r.run_id id
-      from agent_run r join run_attempt a using(run_id)
-      where r.status in ('done','cancelled','failed')
-      group by r.owner_id,r.matter_id,r.run_id having max(a.started_at)<=${before}`.execute(db)
+    const {rows}=await sql<Matter & {id:string}>`select distinct r.owner_id owner,r.matter_id matter,r.run_id id
+      from agent_run r join run_attempt a using(run_id) where a.started_at<=${before}`.execute(db)
     for (const row of rows) await transaction(async tx=>{
-      if (!await lock(tx,row)) return
-      const key=sql`run_id=${row.id}`
-      const {rows:[run]}=await sql<{step_no:number}>`select step_no from agent_run where ${key}
-        and status in ('done','cancelled','failed') for update`.execute(tx)
-      if (!run) return
-      for (const table of ['budget_event','attempt_hold','attempt_conflict','attempt_receipt','run_attempt']) {
-        await sql`delete from ${sql.table(table)} where ${key}`.execute(tx)
-      }
-      // Archived answers and approved ledger revisions are user data.
-      // Drop only the terminal attempt's uncommitted placeholder.
-      await sql`delete from run_step where ${key} and step_no=${run.step_no} and winner is null
-        and not exists(select 1 from matter_op where ${key} and step_no=${run.step_no})`.execute(tx)
-      await sql`update budget_bucket set settled=0,reserved=0,pending=0,frozen=0,version=version+1
-        where layer='run' and subject_key=${row.id}`.execute(tx)
+      if (await lock(tx,row)) await expireRun(tx,row,before)
     })
+    while (await transaction(tx=>expireAnonymous(tx,before))) { /* process the next bounded batch */ }
+    await sql`delete from isolation_invoice where at_ms<=${before}`.execute(db)
+    await expireBuckets(db,date(before))
   }
 
   async function sweep() {
@@ -249,10 +238,6 @@ export async function lifecycle(db: Db, database: string, dir: string, options: 
     await sql`delete from ${evaluation(database)} where at_ms<=${now() - day * retention.evaluationDays}`.execute(db)
     const billing = now() - day * retention.billingDays
     await expireBills(billing)
-    await sql`delete from isolation_bill where priced_at<=${billing}`.execute(db)
-    await sql`delete from isolation_invoice where at_ms<=${billing}`.execute(db)
-    await sql`delete b from budget_bucket b left join attempt_hold h
-      using(layer,payer,subject_key,period) where h.run_id is null and b.layer<>'run' and b.period<${date(billing)}`.execute(db)
     const pending = await sql`select 1 from isolation_tombstone where reviewed_at is null and created_at<=${now()-day} limit 1`.execute(db)
     if (pending.rows.length) throw new Error('erasure_review_overdue')
   }

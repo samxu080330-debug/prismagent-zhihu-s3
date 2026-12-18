@@ -1,5 +1,5 @@
 import { sql } from 'kysely'
-import { DataError, dependencyKey, purgeDecisionVersion, type Db, type ErasedPart } from '@prism/db'
+import { bumpScope, DataError, dependencyKey, purgeDecisionVersion, type Db, type ErasedPart } from '@prism/db'
 import { replayMemoryDeletion } from '@prism/memory/mysql'
 import { hash } from './access.ts'
 import { type DeletionJournal, type Item, type Marker, objectHash, targetKey } from './journal.ts'
@@ -69,12 +69,16 @@ export function items(journal:DeletionJournal,now:()=>number) {
     if (kind==='source') await forgetDerived(tx,owner,[source(key,id)])
     if (kind==='fact' || kind==='sharing') await forgetDerived(tx,owner,[memory(key,id)])
     await complete(tx,entry)
-    journal.append(entry)
-    // Cleared only after a separate read observes the committed transaction.
-    pending.set(target,owner)
+    // An fsync can succeed even when the head replacement then fails.
+    // Block publication until a separate read sees the commit or replay.
+    try { journal.append(entry) }
+    finally { if (journal.get(target)) pending.set(target,owner) }
   }
   async function replay(tx:Db,key:Matter|undefined,entry:Marker) {
-    if (key && entry.part) await restoreItem(tx,key,entry.part,entry.target,entry.createdAt)
+    if (key && entry.part) {
+      await restoreItem(tx,key,entry.part,entry.target,entry.createdAt)
+      await bumpScope(tx,key.owner,key.matter)
+    }
     await complete(tx,entry)
   }
   return {remember,confirm,replay,pending:(owner:string)=>[...pending.values()].includes(owner)}
