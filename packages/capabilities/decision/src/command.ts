@@ -73,6 +73,7 @@ export function parseDecision(raw:unknown):DecisionCommand {
   const result = schema.safeParse(raw)
   if (!result.success) throw new Error('invalid')
   const x = result.data
+  if (x.requestId.startsWith('__prism_')) throw new Error('invalid')
   if (x.kind === 'decision_run') {
     if (x.tier === 'deep' && x.funding !== 'personal' ||
         x.approvedCostLimit > limitsFor({mode:'task',tier:x.tier,funding:x.funding} as Parameters<typeof limitsFor>[0]).costMicroCny)
