@@ -52,30 +52,60 @@ function mergeBackground(sql: SqlExecutor, matterId: string, note: A1Chat['notes
   return { value: merged || value, carriedFrom: hasCarried ? Number(prior.carried_from_topic_revision) : null }
 }
 
-// 比较时忽略空白与标点；短片段只认整段相同，避免「没有」之类误删别的回答。
-const plain = (text: string) => text.replace(/[\s\p{P}]/gu, '')
-function fromAnswer(part: string, answer: string) {
-  const a = plain(part), b = plain(answer)
-  return a === b || a.length >= 4 && b.includes(a) || b.length >= 4 && a.includes(b)
+/**
+ * 清单只存合并后的值与末段来源。按现有清单变更还原每次新增的段落，免得
+ * A1 改写措辞后认不出旧段，或凭相似字句删掉另一条回答。只读当前题的变更。
+ * 事件有保留期限。若首帧已是合并值，只认末段，不猜前面各段属于谁。
+ */
+function backgroundSources(sql: SqlExecutor, matterId: string, slot: string) {
+  const updates = sql.exec(`SELECT
+      json_extract(payload_json, CASE event_type WHEN 'snapshot' THEN '$.matter.known.' ELSE '$.set.known.' END || ?) AS value,
+      json_extract(payload_json, CASE event_type WHEN 'snapshot' THEN '$.matter.knownNotes.' ELSE '$.set.knownNotes.' END || ? || '.source') AS source
+    FROM event_log WHERE scope_id=? AND (event_type='snapshot' OR (event_type='patch' AND json_type(payload_json,'$.set.known')='object'))
+    AND seq>=COALESCE((SELECT MAX(seq) FROM event_log WHERE scope_id=? AND event_type='patch'
+      AND json_extract(payload_json,'$.set.topicBasis.revision')=${CURRENT_TOPIC}
+      AND json_extract(payload_json,'$.set.topicBasis.needsReframe')=1),0)
+    ORDER BY seq`, slot, slot, matterId, matterId).toArray()
+  let previous: Map<string, string | null> | undefined
+  for (const update of updates) {
+    const value = String(update.value ?? '')
+    const parts = noteParts(value)
+    const source = update.source ? String(update.source) : null
+    const next = new Map<string, string | null>()
+    for (const part of parts) {
+      const added = previous && !previous.has(part)
+      // 合并达到字数上限时，首段可能是此前一段的尾部，不能把它错算到新回答。
+      if (previous && added && part === parts[0] && parts.length > 1 && [...value].length === A1_NOTE_VALUE_MAX) {
+        const prior = [...previous].filter(([text]) => text.endsWith(part))
+        if (prior.length) {
+          next.set(part, prior.length === 1 ? prior[0][1] : null)
+          continue
+        }
+      }
+      next.set(part, source && (added || part === parts.at(-1)) ? source : previous?.get(part) ?? null)
+    }
+    previous = next
+  }
+  return previous ?? new Map<string, string | null>()
 }
 
-/**
- * 改答前撤掉这条回答对三项背景的贡献（清单只存合并后的文字，不存每段来源）：
- * 与原话相同或互相包含的段落删掉；这一项最近一次由这条回答写入时，末尾那段也删掉（合并时新段总在最后）。
- * A1 改写过措辞、又不是最近一次写入的段落认不出来，会保留，等 A1 结合新回答再记。删空就整项撤掉。
- */
-export function dropAnswerFromBackground(sql: SqlExecutor, matterId: string, messageId: string, before: string, now: number) {
-  const rows = sql.exec(`SELECT slot,value_text,source_message_id,note_status FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC}
+export function dropAnswerFromBackground(sql: SqlExecutor, matterId: string, messageId: string, now: number) {
+  const rows = sql.exec(`SELECT slot,value_text,source_message_id,note_status,origin FROM checklist_item WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC}
     AND slot IN ('limit','deadline','experience') AND status='confirmed' AND origin IN ('answer','note')`, matterId).toArray()
   const where = `WHERE matter_id=? AND topic_revision=${CURRENT_TOPIC} AND slot=?`
   for (const row of rows) {
-    const mine = row.source_message_id === messageId
-    // 「没有」「不确定」是整项标记，来自这条回答就整项撤掉。
-    const parts = (row.note_status ?? 'answered') === 'answered' ? noteParts(String(row.value_text)) : []
-    const keep = parts.filter(part => !fromAnswer(part, before))
-    if (mine && keep.length === parts.length) keep.pop()
-    if (parts.length && keep.length === parts.length || !parts.length && !mine) continue
-    if (keep.length) sql.exec(`UPDATE checklist_item SET value_text=?,updated_at=? ${where}`, keep.join('；'), now, matterId, row.slot)
+    const parts = noteParts(String(row.value_text))
+    // 原话直记、单段与整项标记都有明确的唯一来源。
+    if (row.origin === 'answer' || (row.note_status ?? 'answered') !== 'answered' || parts.length < 2) {
+      if (row.source_message_id === messageId) sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
+      continue
+    }
+    const sources = backgroundSources(sql, matterId, String(row.slot))
+    sources.set(parts.at(-1)!, row.source_message_id ? String(row.source_message_id) : null)
+    const keep = parts.filter(part => sources.get(part) !== messageId)
+    if (keep.length === parts.length) continue
+    if (keep.length) sql.exec(`UPDATE checklist_item SET value_text=?,source_message_id=?,updated_at=? ${where}`,
+      keep.join('；'), sources.get(keep.at(-1)!) ?? null, now, matterId, row.slot)
     else sql.exec(`DELETE FROM checklist_item ${where}`, matterId, row.slot)
   }
 }
