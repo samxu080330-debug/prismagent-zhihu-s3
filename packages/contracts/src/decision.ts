@@ -24,10 +24,12 @@ export interface Result {
 export interface Review { verdict:'pass'|'return'|'uncertain',support:string,counter:string,scope:string,reason:string }
 export interface Node {
   id:string, text:string, basis:string[], conditionId?:string, review?:Review, selectable:boolean
+  // 缺少来源类型的旧节点仅供回看，不能按同名 ID 猜测归属。
+  basisKind?:'message'|'assumption'|'reason'|'source'|'node'
   seen?:boolean, choice?:'accept'|'reject'|'supplement', supplement?:string, selected?:boolean
 }
 export interface Board {
-  id:string, runId:string
+  id:string, runId:string, readOnly?:boolean
   layers:{kind:'claim'|'assumption'|'evidence'|'blind'|'variable',nodes:Node[]}[]
   missing:string[]
 }
