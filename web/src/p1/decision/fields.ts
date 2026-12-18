@@ -1,4 +1,4 @@
-import type { DecisionCommand, DecisionReceipt, Plan } from '../../../../packages/contracts/src/decision'
+import type { Board, DecisionCommand, DecisionReceipt, Plan } from '../../../../packages/contracts/src/decision'
 
 type Fields<T> = T extends unknown ? Omit<T, 'requestId' | 'expectedVersion' | 'topic'> : never
 export type Command = Fields<DecisionCommand>
@@ -20,5 +20,7 @@ export const purposes = {
 } satisfies Record<Plan['purpose'], string>
 export const effects = { favor: '有利', against: '不利', none: '无影响' }
 export const bits = [0, 1] as const
+export const readOnlyBoard = (board: Board) =>
+  !!board.readOnly || board.layers.some(layer => layer.nodes.some(node => !node.basisKind))
 export const withCheck = <T>(values: T[], value: T, checked: boolean) =>
   checked ? [...values, value] : values.filter(item => item !== value)

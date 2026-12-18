@@ -2,7 +2,7 @@ import { useState } from 'react'
 import type { Bit, Condition, Config, Decision, Result, Scenario, Value } from '../../../../packages/contracts/src/decision'
 import { G } from '../../ui/glyphs'
 import { Dialog } from './Dialog'
-import { bits, effects } from './fields'
+import { bits, effects, readOnlyBoard } from './fields'
 import type { Controls } from './fields'
 
 export function Outcome({ config, result }: { config: Config; result: Result[] }) {
@@ -109,12 +109,13 @@ export function Lab({ state, controls, setup, history }: {
   const { config, result, values, scenarios } = state
   if (!config) return null
   const ready = config.routes.filter(r => r.accepted).length >= 2 && !state.gate.stale
-  const selected = new Set(state.board?.layers.flatMap(layer => layer.nodes.filter(node => node.selected).map(node => node.conditionId)))
+  const selected = new Set(state.board && !readOnlyBoard(state.board)
+    ? state.board.layers.flatMap(layer => layer.nodes.filter(node => node.selected).map(node => node.conditionId)) : [])
   return <>
     <div className="p2-lab">
       <section className="p2-card" aria-label="试算条件">
         <div className="p2-row">
-          <h3><G name="sliders" />调整条件</h3>
+          <h3 tabIndex={-1} data-p2-jump="conditions"><G name="sliders" />调整条件</h3>
           <button disabled={controls.blocked} onClick={setup}><G name="pen" size={16} />编辑配置</button>
         </div>
         {!ready && <p className="p2-note">{state.gate.stale ? '原话有变，请先重新确认依据。' : '请在配置中认可至少两条路线。'}</p>}

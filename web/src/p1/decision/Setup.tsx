@@ -77,8 +77,8 @@ export function Setup({ initial, messages, fresh, blocked, commit }: {
         <option value="">只做试算，暂不选原话</option>
         {latest && <option value={latest.id}>最新原话 · 第 {latest.version} 版　{latest.text.slice(0, 40)}</option>}
       </select>
-      {basis && <q className="p2-quote">{basis.text}</q>}
     </label>}
+    {!fresh && basis && <q className="p2-quote">{basis.text}</q>}
 
     <div>
       <h3>比较哪些路线？</h3>
@@ -167,7 +167,8 @@ export function Setup({ initial, messages, fresh, blocked, commit }: {
         {c.routes.map(({ id: routeId }, j) => <div key={routeId}>
           <strong>{routeName(j)}</strong>
           <div className="p2-pair">{bits.map(bit => <label key={bit}>{item.options[bit] || '取值 ' + (bit + 1)}
-            <select value={item.effects?.find(row => row.routeId === routeId)?.values[bit] ?? ''}
+            <select aria-label={routeName(j) + '，' + (item.options[bit] || '取值 ' + (bit + 1)) + '的影响'}
+              value={item.effects?.find(row => row.routeId === routeId)?.values[bit] ?? ''}
               onChange={e => edit(next => {
                 const rows = next.conditions[i].effects ??= []
                 let row = rows.find(option => option.routeId === routeId)

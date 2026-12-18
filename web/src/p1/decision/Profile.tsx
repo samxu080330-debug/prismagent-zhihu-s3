@@ -3,7 +3,7 @@ import type { Board, Decision, Node, Source, Reason } from '../../../../packages
 import type { Message } from '../types'
 import { Column } from '../../features/strata'
 import { G } from '../../ui/glyphs'
-import type { Controls } from './fields'
+import { readOnlyBoard, type Controls } from './fields'
 
 const layers = {
   claim: ['原始主张', 'flag'], evidence: ['证据', 'doc'], assumption: ['隐含假设', 'stack'],
@@ -41,29 +41,37 @@ type Evidence = {
   assumption?: string
   message?: Message
   sources: Source[]
+  waitingForReview: boolean
 }
 
-function Basis({ identifier, evidence }: { identifier: string; evidence: Evidence }) {
+function Basis({ kind, identifier, evidence }: { kind: Node['basisKind']; identifier: string; evidence: Evidence }) {
   const { message, board, sources } = evidence
-  if (message?.id === identifier) return <details>
+  // IDs can overlap between messages, reasons, premises and sources.
+  if (kind === 'message' && message?.id === identifier) return <details>
     <summary>回到原话 · 第 {message.version} 版</summary>
     <blockquote className="p2-quote">{message.text}</blockquote>
   </details>
-  if (identifier === 'assumption' && evidence.assumption) return <details>
+  if (kind === 'assumption' && identifier === 'assumption' && evidence.assumption) return <details>
     <summary>查看已确认的前提</summary><blockquote className="p2-quote">{evidence.assumption}</blockquote>
   </details>
-  const reason = evidence.reasons.find(row => row.id === identifier)
-  if (reason) return <details>
-    <summary>查看已确认的理由</summary>
-    <blockquote className="p2-quote">{reason.text}</blockquote>
-  </details>
-  const source = sources.find(row => row.id === identifier)
-  if (source) return <SourceDetails source={source} />
-  for (const layer of board.layers) {
-    const item = layer.nodes.find(row => row.id === identifier)
-    if (item) return <details><summary>核对{layers[layer.kind][0]}</summary>
-      <p className="p2-quote">{item.text}</p>
+  if (kind === 'reason') {
+    const reason = evidence.reasons.find(row => row.id === identifier)
+    if (reason) return <details>
+      <summary>查看已确认的理由</summary>
+      <blockquote className="p2-quote">{reason.text}</blockquote>
     </details>
+  }
+  if (kind === 'source') {
+    const source = sources.find(row => row.id === identifier && row.runId === board.runId)
+    if (source) return <SourceDetails source={source} />
+  }
+  if (kind === 'node') {
+    for (const layer of board.layers) {
+      const item = layer.nodes.find(row => row.id === identifier)
+      if (item) return <details><summary>核对{layers[layer.kind][0]}</summary>
+        <p className="p2-quote">{item.text}</p>
+      </details>
+    }
   }
   return <small>此依据目前不可查看。</small>
 }
@@ -75,6 +83,8 @@ function Candidate({ item, variable, evidence, controls }: {
   const [text, setText] = useState(item.supplement ?? '')
   const { blocked, send } = controls
   const { review, choice } = item
+  const disabled = blocked || evidence.waitingForReview
+  const choiceLocked = disabled || !!choice || item.selected
   const update = async (action: 'seen' | 'accept' | 'reject' | 'supplement' | 'select') => {
     if (await send({ kind: 'decision_node', boardId: evidence.board.id, nodeId: item.id, action,
       ...(action === 'supplement' && { text: text.trim() }),
@@ -86,7 +96,8 @@ function Candidate({ item, variable, evidence, controls }: {
       {item.seen ? <small>已阅</small> :
         <button className="p2-plain" disabled={blocked} onClick={() => update('seen')}>标为已阅</button>}
     </div>
-    {item.basis.map(key => <Basis key={key} identifier={key} evidence={evidence} />)}
+    {item.basisKind ? item.basis.map(key => <Basis key={key} kind={item.basisKind} identifier={key} evidence={evidence} />)
+      : <small>旧依据无法确认归属。</small>}
     {review && <details className="p2-review" open>
       <summary>反方审查 · {decisions[review.verdict]}</summary>
       <p><strong>支持　</strong>{review.support}</p>
@@ -97,11 +108,11 @@ function Candidate({ item, variable, evidence, controls }: {
     {choice && <p>我的标记 · {choices[choice]}</p>}
     {item.supplement && <p className="p2-quote">{item.supplement}</p>}
     <div className="p2-actions">
-      <button disabled={blocked || !!choice || item.selected} onClick={() => update('accept')}>认可</button>
-      <button disabled={blocked || !!choice || item.selected} onClick={() => setChange('supplement')}>补充</button>
-      <button disabled={blocked || !!choice || item.selected} onClick={() => setChange('reject')}>驳回</button>
-      {variable && <button disabled={blocked || !item.selectable || item.selected}
-        onClick={() => setChange('select')}>{item.selected ? '已带入' : '带入实验室'}</button>}
+      <button disabled={choiceLocked} onClick={() => update('accept')}>认可</button>
+      <button disabled={choiceLocked} onClick={() => setChange('supplement')}>补充</button>
+      <button disabled={choiceLocked} onClick={() => setChange('reject')}>驳回</button>
+      {variable && <button disabled={disabled || !item.selectable || item.selected}
+        onClick={() => setChange('select')}>{item.selected && !readOnlyBoard(evidence.board) ? '已带入' : '带入实验室'}</button>}
     </div>
     {variable && !item.selectable && !item.selected && <small>依据或审查尚未通过，暂不能带入。</small>}
     {change && <div className="p2-note">
@@ -109,7 +120,8 @@ function Candidate({ item, variable, evidence, controls }: {
         : <p>{change === 'reject' ? '驳回会影响依赖这项判断的变量。' : '将这项变量带入当前实验，取值仍需你核实。'}</p>}
       <div className="p2-actions">
         <button onClick={() => setChange(undefined)}>取消</button>
-        <button className="p2-main" disabled={blocked || (change === 'supplement' && !text.trim())}
+        <button className="p2-main" disabled={disabled || item.selected || (change === 'select' ? !item.selectable : !!choice)
+          || (change === 'supplement' && !text.trim())}
           onClick={() => update(change)}>{change === 'reject' ? '确认驳回' : change === 'supplement' ? '保存补充' : '确认带入'}</button>
       </div>
     </div>}
@@ -141,14 +153,15 @@ function Layers({ evidence, controls }: { evidence: Evidence; controls: Controls
   </div>
 }
 
-export function Profile({ state, messages, controls, sources, setup, chat, materials }: {
+export function Profile({ state, messages, controls, sources, setup, chat, materials, waitingForReview }: {
   state: Decision; messages: Message[]; controls: Controls; sources: Source[]
+  waitingForReview: boolean
   setup: () => void; chat: () => void; materials?: () => void
 }) {
   const { gate, config, board } = state
   const { plan, blocked, canRun } = controls
   const basis = config?.basis
-  const waitingForReview = state.task?.status === 'paused' || state.task?.status === 'running'
+  const readOnly = !!board && readOnlyBoard(board)
   const message = messages.find(row => row.id === basis?.messageId && row.version === basis.version)
   const declined = config?.lean === 'declined'
   const reasons = [...new Set([...gate.blockers, ...gate.missing])].filter(code =>
@@ -159,7 +172,7 @@ export function Profile({ state, messages, controls, sources, setup, chat, mater
   return <>
     <section className="p2-card">
       <div className="p2-row">
-        <h3>认知完成度　{gate.progress}%</h3>
+        <h3 tabIndex={-1} data-p2-jump="readiness">认知完成度　{gate.progress}%</h3>
         <progress aria-label="认知完成度" max={100} value={gate.progress} />
       </div>
       {gate.stale && <p role="alert">原话已修改。请重新选择依据，确认哪些路线和条件仍然有效。</p>}
@@ -188,9 +201,11 @@ export function Profile({ state, messages, controls, sources, setup, chat, mater
     </section>}
     {board && !gate.stale && <>
       {board.missing.length > 0 && <p className="p2-note">仍需核对　{board.missing.join('、')}</p>}
-      {waitingForReview && <small>可以先展开查看依据。任务结束后再做标记、补充或选择变量。</small>}
-      <Layers key={board.id} evidence={{ board, message, sources, reasons: config?.reasons ?? [], assumption: config?.assumption }}
-        controls={{ ...controls, blocked: controls.blocked || waitingForReview }} />
+      {readOnly && !board.readOnly && <p className="p2-note">旧剖面缺少依据类型，仅可回看。重新生成后可选用变量。</p>}
+      {!readOnly && waitingForReview && <small>现在可核对依据、标为已阅。任务结束后再认可、补充、驳回或选择变量。</small>}
+      <Layers key={board.id} evidence={{ board, message, sources, waitingForReview,
+        reasons: config?.reasons ?? [], assumption: config?.assumption }}
+        controls={{ ...controls, blocked: controls.blocked || readOnly }} />
     </>}
   </>
 }

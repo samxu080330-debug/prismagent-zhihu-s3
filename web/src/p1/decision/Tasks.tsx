@@ -21,12 +21,16 @@ export function Approval({ request, snapshot, state, blocked, submit, cancel }: 
   const [query, setQuery] = useState('')
   const [sites, setSites] = useState<Research['sites']>([])
   const [materials, setMaterials] = useState<string[]>([])
-  const [approved, approve] = useState(false)
+  const [grant, approve] = useState<string>()
   const { purpose } = request
   const sources = snapshot.materials.filter(item => materials.includes(item.id))
   const needsGrant = research || purpose === 'changes'
   const compare = state.comparison
   const current = compare?.rightId === 'current'
+  // A material can be replaced or revoked without advancing the text revision.
+  const scope = research ? JSON.stringify([query.trim(), sites, sources.map(row => [row.id, row.version]), snapshot.consentVersion])
+    : request.purpose === 'changes' && request.comparisonId === compare?.id ? request.comparisonId : undefined
+  const approved = !!scope && grant === scope
   const label = (id: string) => id === 'current' ? '当前草稿' :
     '第 ' + state.versions.find(row => row.id === id)?.number + ' 版'
   const valid = (!needsGrant || approved) && (!research || (snapshot.features.retrieval && query.trim() && (sites.length || sources.length)))
@@ -45,11 +49,11 @@ export function Approval({ request, snapshot, state, blocked, submit, cancel }: 
       <label className="p2-check"><input type="checkbox" checked={pause}
         onChange={e => setPause(e.target.checked)} />审查前暂停，先让我看剖面</label>
       {snapshot.features.retrieval && <label className="p2-check"><input type="checkbox" checked={research}
-        onChange={e => { setResearch(e.target.checked); approve(false) }} />同时调研指定来源</label>}
+        onChange={e => { setResearch(e.target.checked); approve(undefined) }} />同时调研指定来源</label>}
     </>}
     {request.purpose === 'experiment' && <p>只解释情景 {state.scenarios.findIndex(row => row.id === request.scenarioId) + 1} 的冻结输入、计算规则与结果。不会更改事实或试算值。</p>}
     {purpose === 'changes' && compare && <p>本次只读取{label(compare.leftId)}、{label(compare.rightId)}和程序差异，逐项建议变化原因。最终分类由你选择。</p>}
-    {research && <fieldset className="p2-tile" onChange={() => approve(false)}>
+    {research && <fieldset className="p2-tile" onChange={() => approve(undefined)}>
       <legend>调研范围</legend>
       <label>检索词<input value={query} required maxLength={80} placeholder="输入用于核对当前主张的短词"
         onChange={e => setQuery(e.target.value)} /></label>
@@ -85,8 +89,9 @@ export function Approval({ request, snapshot, state, blocked, submit, cancel }: 
         value={Number.isNaN(budget) ? '' : budget} onChange={e => setBudget(e.target.valueAsNumber)} />
     </label>
     <small>本机离线模拟，不会实际扣费。可填至小数点后六位，所有步骤共用一次预算。</small>
+    {needsGrant && grant && !approved && <p role="alert">授权范围已有变化，请重新核对。</p>}
     {needsGrant && <label className="p2-check">
-      <input type="checkbox" required checked={approved} onChange={e => approve(e.target.checked)} />
+      <input type="checkbox" required checked={approved} onChange={e => approve(e.target.checked ? scope : undefined)} />
       {research ? '仅允许本次使用以上检索词和选中的来源' : current ? '仅允许本次解释所选版本和当前草稿' : '仅允许本次解释这两个版本'}
     </label>}
     <div className="p2-footer">

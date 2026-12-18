@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { after, before, test } from 'node:test'
-import { actions, button, call, input, isolated, region } from './p2-actions.mjs'
+import { actions, button, call, input, isolated, region, step } from './p2-actions.mjs'
 import { engine, launchPreview, matrix, scenarios } from './p2-preview.mjs'
 
 let preview
@@ -124,7 +124,13 @@ run(1, '前台限时原文自动清除，切页后的迟到结果不可见', asy
   const approval = () => start(button(page, '核对材料'), async dialog => {
     await input(dialog, '检索词').fill(scene.query)
     await input(dialog, 'alpha.example').check()
-    await input(dialog, '仅允许本次使用以上检索词和选中的来源').check()
+    const grant = input(dialog, '仅允许本次使用以上检索词和选中的来源')
+    await grant.check()
+    await input(dialog, '检索词').clear()
+    await input(dialog, '检索词').fill(scene.query)
+    assert(!await grant.isChecked())
+    assert(await button(dialog, '确认并开始').isDisabled())
+    await grant.check()
   })
   const first = await act('decision_run', await approval(), { purpose: 'research' })
   const source = first.reply.sources.find(row => row.status === 'original')
@@ -216,4 +222,140 @@ run(3, '先提供材料再直接进入试算保留已有授权和首条原话', 
   assert.equal(snapshot.messages[0].text, scene.text)
   assert.deepEqual(snapshot.materials, added.snapshot.materials)
   await ctx.layout('material-first')
+})
+
+run(4, '同名标识仍回到对应依据，标为已阅不打断暂停中的审查', async ctx => {
+  const { page, scene, seed, open, activate, start, act } = ctx
+  // Use the same frozen text and routes, with overlapping identifiers in different domains.
+  const config = structuredClone(scene.config)
+  const requestId = randomUUID()
+  const aliases = new Map(config.reasons.map(({ id }, i) => [id, i ? 'assumption' : requestId]))
+  for (const reason of config.reasons) reason.id = aliases.get(reason.id)
+  for (const item of config.conditions) item.reasonIds = item.reasonIds.map(id => aliases.get(id))
+  await seed('decision_init', { requestId, text: scene.text, config })
+  await open()
+  await activate(button(page, '地质勘探'))
+  const launch = await start(button(page, '生成认知剖面'), async dialog => {
+    await input(dialog, '审查前暂停，先让我看剖面').check()
+  })
+  const { state } = await act('decision_run', launch)
+  assert.equal(state.task.status, 'paused')
+  const layer = (board, kind) => board.layers.find(row => row.kind === kind).nodes
+  const [claim] = layer(state.board, 'claim')
+  assert.equal(claim.basisKind, 'message')
+  assert.deepEqual(claim.basis, [requestId])
+  const main = step(page, claim.id)
+  assert(await button(main, '认可').isDisabled())
+  assert(await button(main, '驳回').isDisabled())
+  await activate(main.getByText(/回到原话/))
+  assert.equal(await main.locator('blockquote').innerText(), scene.text)
+  const seen = await act('decision_node', button(main, '标为已阅'), { action: 'seen', nodeId: claim.id })
+  await main.getByText('已阅', { exact: true }).waitFor()
+  assert.equal(seen.state.task.runId, state.task.runId)
+  assert.equal(seen.state.task.status, 'paused')
+  assert.equal(layer(seen.state.board, 'claim')[0].seen, true)
+  await activate(button(page, '隐含假设'))
+  const [premise] = layer(state.board, 'assumption')
+  assert.equal(premise.basisKind, 'assumption')
+  const assumption = step(page, premise.id)
+  await activate(assumption.getByText('查看已确认的前提'))
+  assert.equal(await assumption.locator('blockquote').innerText(), config.assumption)
+  await activate(button(page, '证据'))
+  const proofs = layer(state.board, 'evidence')
+  assert.equal(proofs.length, config.reasons.length)
+  for (const row of proofs) {
+    assert.equal(row.basisKind, 'reason')
+    const proof = step(page, row.id)
+    await activate(proof.getByText('查看已确认的理由'))
+    const reason = config.reasons.find(item => row.basis.includes(item.id))
+    assert.equal(await proof.locator('blockquote').innerText(), reason.text)
+  }
+  await ctx.layout('typed-evidence')
+  const continued = await act('decision_resume', button(page, '继续反方审查'), { runId: state.task.runId })
+  assert.equal(layer(continued.state.board, 'claim')[0].seen, true)
+  assert(layer(continued.state.board, 'variable').some(row => row.selectable))
+  await activate(button(page, '盲点'))
+  const [blind] = layer(continued.state.board, 'blind')
+  assert.equal(blind.basisKind, 'node')
+  assert(blind.basis.includes(claim.id))
+  const linked = step(page, blind.id)
+  await activate(linked.getByText('核对原始主张'))
+  assert((await linked.innerText()).includes(scene.text))
+  await activate(button(page, '原始主张'))
+  await activate(button(main, '驳回'))
+  const changed = await act('decision_node', button(main, '确认驳回'), { nodeId: claim.id, action: 'reject' })
+  assert(layer(changed.state.board, 'variable').every(row => !row.selectable && !row.selected))
+  await activate(button(page, '候选变量'))
+  const candidates = await button(page, '带入实验室').all()
+  assert.equal(candidates.length, config.conditions.length)
+  for (const control of candidates) assert(await control.isDisabled())
+})
+
+run(5, '撤下路线认可后，草稿仍能与原判断对照且解释须另行授权', async ctx => {
+  const { page, scene, init, seed, open, activate, start, act } = ctx
+  await init()
+  await seed('decision_draft', scene.draft)
+  const saved = await seed('decision_save')
+  await open()
+  await activate(button(page, '编辑配置'))
+  const dialog = page.getByRole('dialog')
+  await input(dialog.getByRole('group', { name: '路线 1' }), '认可这条路线').uncheck()
+  const edit = await act('decision_configure', button(dialog, '确认路线与条件'))
+  assert.equal(edit.state.result.length, 0)
+  assert.equal(edit.state.versions.length, 1)
+  await activate(button(page, '时间机器'))
+  const { state } = await act('decision_compare', button(page, '与当前草稿对照'), { leftId: saved.id, rightId: 'current' })
+  assert(state.comparison.diffs.some(row => row.after?.includes('待认可')))
+  assert(!state.comparison.authorized && !state.task)
+  const submit = await start(button(page, '解释版本变化'), async scope => {
+    assert(await button(scope, '确认并开始').isDisabled())
+    await input(scope, '仅允许本次解释所选版本和当前草稿').check()
+  })
+  const explain = await act('decision_run', submit, {
+    purpose: 'changes', comparisonId: state.comparison.id, authorize: true,
+  })
+  assert(explain.state.comparison.diffs.every(row => row.suggestion && row.reason && !row.choice))
+  assert.deepEqual(explain.state.versions, edit.state.versions)
+  assert.deepEqual(explain.state.draft, edit.state.draft)
+  await ctx.layout('draft-review')
+})
+
+run(6, '仅授权后可核对历史条件有无周数，不兼容时可以调整当前配置', async ctx => {
+  const { page, scene, init, seed, open, activate, act, id } = ctx
+  const source = structuredClone(scene.config)
+  delete source.weekLimit
+  for (const condition of source.conditions) delete condition.weeks
+  await init(source)
+  await seed('decision_draft', scene.draft)
+  const sourceMatterId = id()
+  const { id: versionId } = await seed('decision_save')
+  const [first, ...conditions] = scene.config.conditions
+  await init({ ...scene.config, conditions })
+  await open()
+  const { history } = (await ctx.read()).extensions.decision
+  const offer = history.find(row => row.versionId === versionId)
+  assert(offer.conditions.every(item => !('hasWeeks' in item || 'weeks' in item)))
+  await activate(button(page, '引用历史条件'))
+  const refs = region(page, '跨事项引用')
+  await refs.getByRole('combobox', { name: '来源版本' }).selectOption(versionId)
+  await refs.getByRole('combobox', { name: '允许引用的条件' }).selectOption(first.id)
+  const grant = await act('decision_history_grant', button(refs, '授权这一项'), {
+    conditionId: first.id, sourceMatterId, versionId,
+  })
+  const referenceId = grant.reply.id
+  assert.equal(grant.state.references.find(row => row.id === referenceId).hasWeeks, false)
+  await refs.getByText(/没有周数/).waitFor()
+  assert(await button(refs, '带入实验室').isDisabled())
+  await ctx.layout('unit-mismatch')
+  await activate(button(page, '岔路实验室'))
+  await activate(button(page, '编辑配置'))
+  const dialog = page.getByRole('dialog')
+  await input(dialog, '按周核对总时长').uncheck()
+  await act('decision_configure', button(dialog, '确认路线与条件'))
+  await activate(button(page, '时间机器'))
+  const used = await act('decision_history_use', button(refs, '带入实验室'), { referenceId })
+  assert.equal(used.state.config.weekLimit, undefined)
+  assert.equal(used.state.config.conditions.find(row => row.id === referenceId).weeks, undefined)
+  assert.equal(used.state.references.find(row => row.id === referenceId).used, true)
+  assert(!used.state.task)
 })
