@@ -46,7 +46,15 @@ export async function materialCommand(db:Db,scope:Scope,c:MaterialCommand,author
     return {id:c.requestId,version:1}
   }
   if (c.kind !== 'material_delete' && c.kind !== 'material_revoke') throw new DataError('invalid')
-  await retrieval.invalidate(s,c.id,c.kind === 'material_delete' ? 'delete' : 'revoke',{authorize,nextGrant:s.grant+1})
+  const gate = isolation(db)
+  await retrieval.invalidate(s,c.id,c.kind === 'material_delete' ? 'delete' : 'revoke',{
+    authorize,nextGrant:s.grant+1,
+    async beforeCommit(tx) {
+      if (!gate) return
+      checkGate(gate,scope.userId,scope.matterId,true)
+      if (c.kind==='material_delete') await gate.remember?.(tx,scope.userId,scope.matterId,scope.topicRevision,'source',c.id)
+    },
+  })
   return {id:c.id}
 }
 

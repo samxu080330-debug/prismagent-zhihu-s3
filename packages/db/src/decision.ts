@@ -85,6 +85,22 @@ export async function purgeDecision(tx:Db, owner_id:string, matter_id:string) {
   }
 }
 
+// Disaster recovery of a single erased version must retain independent edits
+// and the rest of its series. Remove its copies even after a prior revocation.
+export async function purgeDecisionVersion(tx:Db,owner_id:string,matter_id:string,topic:number,id:string) {
+  if (!tx.isTransaction) throw new Error('need_owner_transaction')
+  const key={owner_id,matter_id,topic}, q=tx.withTables<DecisionTables>()
+  await eraseCopies(tx,owner_id,matter_id,{topic,id})
+  await q.deleteFrom('decision_version').where(e=>e.and({...key,version_id:id})).execute()
+  const row=await q.selectFrom('decision_state').select('payload').where(e=>e.and(key)).forUpdate().executeTakeFirst()
+  if (!row) return
+  const data:DecisionRecord=JSON.parse(row.payload)
+  if (data.comparison && [data.comparison.leftId,data.comparison.rightId].includes(id)) {
+    delete data.comparison
+    await q.updateTable('decision_state').set({payload:JSON.stringify(data)}).where(e=>e.and(key)).execute()
+  }
+}
+
 export async function decisionData(tx:Db, owner_id:string, matter_id:string) {
   const q = tx.withTables<DecisionTables>()
   const versions = await q.selectFrom('decision_version').selectAll()
@@ -175,6 +191,7 @@ async function repository(tx:Parameters<typeof transactionRuns>[0], session:Sess
       if (gate) {
         await touch(tx,owner_id,matter_id)
         checkGate(gate,owner_id,matter_id,c.kind!=='decision_cancel')
+        if (c.kind==='decision_delete_version') await gate.remember?.(tx,owner_id,matter_id,topic,'version',c.versionId)
       }
     },
     async resolve(receipt:DecisionReceipt) {

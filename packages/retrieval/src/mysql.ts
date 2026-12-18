@@ -227,7 +227,7 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
   }
 
   async function invalidate(scope: Scope, id: string, reason: 'revoke' | 'delete',
-    change?: { authorize(tx:Db):Promise<void>, nextGrant:number }) {
+    change?: { authorize(tx:Db):Promise<void>, nextGrant:number, beforeCommit?(tx:Db):Promise<void> }) {
     const s = bind(scope)
     field(id)
     if (reason !== 'delete' && reason !== 'revoke') throw new Error('invalid_reason')
@@ -270,6 +270,7 @@ export function mysqlRetrieval(db: Db, encoder: Encoder, clock = Date.now, optio
         await sql`update retrieval_scope s set grant_version=${next} where ${identity(s)}`.execute(tx)
       }
       await sql`update retrieval_scope set revision = revision + 1 where scope_id = ${space(s)}`.execute(tx)
+      await change?.beforeCommit?.(tx)
       return active.index
     })
     if (index) cache?.invalidate(index, id)

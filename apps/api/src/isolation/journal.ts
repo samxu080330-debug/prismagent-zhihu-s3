@@ -5,7 +5,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { sql } from 'kysely'
-import type { Db } from '@prism/db'
+import type { Db, ErasedPart } from '@prism/db'
 import { hash } from './access.ts'
 
 const valid = (value: string) => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)
@@ -37,12 +37,15 @@ export function ratePersistence(dir: string) {
   }
 }
 
-export type Marker = { target: string, requestHash: string, createdAt: number }
+export type Item = { parent:string, topic:number, kind:ErasedPart }
+export type Marker = { target: string, requestHash: string, createdAt: number, part?:Item }
 export const targetKey = (owner: string, matter: string) => hash(owner + '/' + matter)
 export const objectHash = (target: string, kind: string, id: string) => hash(JSON.stringify([target, kind, id]))
 
 function chain(previous: string, entry: Marker) {
-  return hash(JSON.stringify([previous, entry.target, entry.requestHash, entry.createdAt]))
+  const part = entry.part
+  return hash(JSON.stringify([previous,entry.target,entry.requestHash,entry.createdAt,
+    ...(part ? [part.parent,part.topic,part.kind] : [])]))
 }
 
 // Only hashes and a timestamp, outside MySQL and outside content backups.
@@ -67,6 +70,9 @@ export class DeletionJournal {
     let matched = previous === head
     for (const line of lines) {
       const { entry, digest } = JSON.parse(line)
+      const item = entry.part
+      if (item !== undefined && (!item || !valid(item.parent) || !Number.isSafeInteger(item.topic) || item.topic<1 ||
+          !['fact','sharing','archive','source','version'].includes(item.kind))) throw new Error('invalid_deletion_log')
       if (!valid(entry.target) || !valid(entry.requestHash) || !Number.isSafeInteger(entry.createdAt) ||
           entry.createdAt < 0 || this.#entries.has(entry.target) || chain(previous, entry) !== digest) {
         throw new Error('invalid_deletion_log')
