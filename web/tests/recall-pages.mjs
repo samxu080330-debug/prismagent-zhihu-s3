@@ -104,6 +104,9 @@ async function run(browser, origin, width, height, mobile) {
   assert.ok(await mark.evaluate(node => node === document.activeElement), 'the quoted span takes focus')
   const box = await mark.boundingBox()
   assert.ok(box && box.y >= 0 && box.y + box.height <= height, 'the quoted span is in view')
+  // 触屏点过角标后不留引用气泡，原话下面的「修改回答」不被压住。
+  if (mobile) assert.equal(await chip.evaluate(node => getComputedStyle(node, '::after').opacity), '0')
+  await page.locator('.thread .msg.user', { has: mark }).getByRole('button', { name: '修改回答' }).waitFor()
   await snap('2-cite')
   await page.getByRole('button', { name: '回到引用处' }).click()
   assert.ok(await chip.evaluate(node => node === document.activeElement), 'focus returns to the chip')

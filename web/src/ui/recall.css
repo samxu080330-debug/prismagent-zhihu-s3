@@ -53,10 +53,16 @@
   translate: -50% 3px;
   transition: opacity 0.15s, translate 0.15s;
 }
-.prism-cite:hover::after,
+/* 触屏没有悬停，点一下就直接定位到原话；不显示气泡，免得停留在原处压住「修改回答」。 */
 .prism-cite:focus-visible::after {
   opacity: 1;
   translate: -50% 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .prism-cite:hover::after {
+    opacity: 1;
+    translate: -50% 0;
+  }
 }
 .prism-cite[data-state='corrected'] {
   border-color: var(--line, #e4dccb);
