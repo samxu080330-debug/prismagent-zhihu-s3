@@ -14,6 +14,7 @@ import {
 export * from './types.ts'
 export type { Tradeoff, Schema, Proposal, Prior, Weights } from './weights.ts'
 export { day } from './rules.ts'
+export { createMemoryRanker, type MemoryRanker, type MemoryRankerOptions, type RankMode } from './ranker.ts'
 export type { Binding } from './store.ts'
 export type Memory = ReturnType<typeof memoryFor>
 
