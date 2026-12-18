@@ -50,6 +50,7 @@ export function decodeAttempt(
     funding, call: JSON.parse(row.model_call), amount: row.amount, state: row.settlement,
   }
   if (receipt) charge.receipt = {
+    ...(charge.call.tool && { toolCostMicros: receipt.paid }),
     provider: receipt.provider, billingAccountRef: receipt.billing_account_ref,
     ...(receipt.provider_request_id !== null && { providerRequestId: receipt.provider_request_id }),
     usage: { inputMissTokens: receipt.input_miss, inputHitTokens: receipt.input_hit, outputTokens: receipt.output_tokens },
@@ -129,7 +130,7 @@ export async function writeLedger(
 ) {
   const { charge } = write.attempt
   const { amount, receipt, state } = charge
-  const paid = receipt ? costMicroCny(charge.call.quote, receipt.usage) : 0
+  const paid = receipt ? receipt.toolCostMicros ?? costMicroCny(charge.call.quote, receipt.usage) : 0
   await saveAttempt(tx, write, now, paid)
   // 原始 hold 记录每层的归属；三层镜像不是三份实付。
   for (const bucket of [...dailyKeys, runBucket(charge.runId, charge.funding)]) {

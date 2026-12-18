@@ -109,7 +109,7 @@ export function reserve(
   if (run.frozen) return { kind: 'denied', reason: 'frozen' }
   const remaining = limit.deadlineMs - integer(activeMs)
   if (remaining <= 0 || (!isChat && key.attempt === 2 && remaining < 5_000)) return { kind: 'denied', reason: 'time' }
-  if (integer(run.calls) >= effectiveCallCap(profile, snapshot.committedReads ?? 0)) return { kind: 'denied', reason: 'calls' }
+  if (!call.tool && integer(run.calls) >= effectiveCallCap(profile, snapshot.committedReads ?? 0)) return { kind: 'denied', reason: 'calls' }
   if (integer(run.actions) >= limit.actions) return { kind: 'denied', reason: 'actions' }
   const role = isChat ? chatRoleLimit(key.step) : null
   const isAux = isChat && key.step >= 101
@@ -123,10 +123,15 @@ export function reserve(
   if (key.attempt === 1) {
     if (latest || (isChat && !isAux && key.step > (snapshot.committedReads ?? run.actions) + 1)) return { kind: 'denied', reason: 'conflict' }
   } else if (!latest || (latest.state !== 'settled' && (isChat || latest.state !== 'pending'))) return { kind: 'denied', reason: 'conflict' }
-  if (!validIdentity(call) || integer(call.inputTokens) > integer(call.inputLimit) || !call.inputLimit || !integer(call.maxTokens)
+  if (!validIdentity(call)) return { kind:'denied',reason:'input' }
+  if (call.tool) {
+    if (isChat || !['search','read_source'].includes(call.tool.name) || key.attempt !== 1 ||
+      [call.inputTokens,call.inputLimit,call.maxTokens,call.quote.hit,call.quote.miss,call.quote.output].some(n => n !== 0) ||
+      !Number.isSafeInteger(call.tool.maxCostMicros) || call.tool.maxCostMicros < 0) return { kind:'denied',reason:'input' }
+  } else if (integer(call.inputTokens) > integer(call.inputLimit) || !call.inputLimit || !integer(call.maxTokens)
     || (role && (call.inputLimit > role.inputLimit || call.maxTokens > role.maxTokens))) return { kind: 'denied', reason: 'input' }
 
-  const amount = costMicroCny(call.quote, {
+  const amount = call.tool?.maxCostMicros ?? costMicroCny(call.quote, {
     inputMissTokens: call.inputLimit, inputHitTokens: 0, outputTokens: call.maxTokens,
   })
   const needed = Math.max(amount, integer(snapshot.minimum ?? 0))
@@ -135,7 +140,8 @@ export function reserve(
   if (available(run.money) < needed) return { kind: 'denied', reason: 'run' }
 
   const next = updateBalances(accounts, b => ({ ...b, reserved: b.reserved + amount }))
-  next.run.calls++
+  if (call.tool) next.run.actions++
+  else next.run.calls++
   const charge: AttemptCharge = {
     runId: key.runId, step: key.step, attempt: key.attempt, day: daily.day, funding: profile.funding,
     call: { ...call, quote: { ...call.quote } }, amount, state: 'started',
@@ -158,7 +164,7 @@ export function receiptKey({ provider, billingAccountRef, providerRequestId }: R
 }
 
 function sameReceipt(a: Receipt, b: Receipt) {
-  return a.provider === b.provider && a.billingAccountRef === b.billingAccountRef && receiptKey(a) === receiptKey(b)
+  return a.toolCostMicros === b.toolCostMicros && a.provider === b.provider && a.billingAccountRef === b.billingAccountRef && receiptKey(a) === receiptKey(b)
     && a.usage.inputMissTokens === b.usage.inputMissTokens
     && a.usage.inputHitTokens === b.usage.inputHitTokens
     && a.usage.outputTokens === b.usage.outputTokens
@@ -190,6 +196,8 @@ export function settle(
     || (receipt.providerRequestId !== undefined && !receipt.providerRequestId.trim())
     || (receiptKey(receipt) !== null && claimedBy && (claimedBy.runId !== charge.runId
       || claimedBy.step !== charge.step || claimedBy.attempt !== charge.attempt))
+    || (charge.call.tool ? !Number.isSafeInteger(receipt.toolCostMicros) || receipt.toolCostMicros! < 0 ||
+      receipt.toolCostMicros! > charge.amount : receipt.toolCostMicros !== undefined)
     || !validUsage(receipt.usage, charge.call))
   if (charge.state === 'settled' && !conflict
     && (!receipt || (charge.receipt && sameReceipt(charge.receipt, receipt)))) return unchanged
@@ -207,7 +215,7 @@ export function settle(
     return { accounts: next, charge: { ...charge, state: 'pending' }, advanced: false }
   }
 
-  const cost = costMicroCny(charge.call.quote, receipt.usage)
+  const cost = receipt.toolCostMicros ?? costMicroCny(charge.call.quote, receipt.usage)
   if (cost > amount) throw new RangeError('费用超出预留')
   const from = charge.state === 'pending' ? 'pending' : 'reserved'
   const next = updateBalances(accounts, b => ({
@@ -215,7 +223,7 @@ export function settle(
   }))
   const limit = limitsFor(run.profile)
   const actions = commit && actionCost(commit.actions)
-  const advanced = charge.state === 'started' && !run.frozen && commit !== null && actions !== null
+  const advanced = !charge.call.tool && charge.state === 'started' && !run.frozen && commit !== null && actions !== null
     && integer(commit.activeMs) < limit.deadlineMs && integer(run.actions) + actions <= limit.actions
   if (advanced) next.run.actions += actions
   return {
