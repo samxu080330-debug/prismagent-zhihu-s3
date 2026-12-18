@@ -203,7 +203,10 @@ function closeAttempt(s: Locked, changes: ChangeSet, input: FinishAttempt): Fini
   r.latest = null
   const { next } = update
   if (next.status !== 'running') stop(saved, next.status)
-  if (next.status === 'paused') r.pause = { ...next.pause, sinceMs: s.now }
+  if (next.status === 'paused') {
+    const pin = r.notes.find(n => n.callId === 'task-pin')
+    r.pause = { ...next.pause, sinceMs: s.now, ...(pin && { runVersion: r.version, protocolHash: JSON.parse(pin.text).protocolHash }) }
+  }
   return { charge, advanced: true, run: r }
 }
 
@@ -259,7 +262,7 @@ function validateChatCommit(s: Locked, r: RunRecord, cc: ChatCommit) {
 
 export function storeFor(driver: Driver): RecoverableRunStore {
   // 在异步加锁之前复制输入。调用方在等待期间修改参数不会改变已经申请的派发或结算。
-  function end(target: RunTarget, command: 'cancel' | 'expire') {
+  function end(target: RunTarget, command: 'cancel' | 'expire', blocked = false) {
     const { runId, scope, expectedVersion } = structuredClone(target)
     return driver.execute({ runId, scope }, (s, changes) => {
       // 允许按原运行和原题目的精确键回收过期任务，绝不将旧内容返回新题。
@@ -267,7 +270,7 @@ export function storeFor(driver: Driver): RecoverableRunStore {
       const r = saved.record
       if (!sameScope(scope, r.scope)) reject('not_found')
       if (r.version !== expectedVersion || !['running', 'paused'].includes(r.status)) reject('conflict')
-      if (command === 'expire' && live(s, r) && !timedOut(r, s.now)) reject('conflict')
+      if (command === 'expire' && live(s, r) && !timedOut(r, s.now) && !(blocked && r.budget.profile.mode === 'task')) reject('conflict')
       stop(saved, command === 'cancel' ? 'cancelled' : 'failed')
       r.version++
       changes.save = saved
@@ -278,7 +281,10 @@ export function storeFor(driver: Driver): RecoverableRunStore {
     create(args) {
       const command = structuredClone(args)
       const { matterVersion, profile, origin, plan } = command
-      const { protocolHash } = command
+      const { protocolHash, taskPin } = command
+      if (taskPin && (protocolHash || profile.mode !== 'task' || taskPin.v !== 2 || taskPin.archiveFormat !== 1 ||
+        taskPin.tier !== profile.tier || taskPin.effort !== 'high' || !/^[a-f0-9]{64}$/.test(taskPin.protocolHash) ||
+        !nonnegative(taskPin.approvedCostLimit) || taskPin.approvedCostLimit > limitsFor(profile).costMicroCny)) reject('invalid')
       if (protocolHash !== undefined && (profile.mode !== 'task' || !/^[a-f0-9]{64}$/.test(protocolHash))) reject('invalid')
       const { userId, matterId, topicRevision } = command.scope
       const scope = { userId, matterId, topicRevision }
@@ -300,8 +306,10 @@ export function storeFor(driver: Driver): RecoverableRunStore {
         const record: RunRecord = {
           runId, origin: { kind: 'user', requestId }, scope, matterVersion, grantVersion, version: 1, status: 'running', step: 1,
           budget: newRunBudget(runId, profile), latest: null,
-          notes: protocolHash ? [{ callId: 'task-spec', text: protocolHash }] : [], plan, activeMs: 0,
+          notes: taskPin ? [{ callId: 'task-pin', text: JSON.stringify(taskPin) }] :
+            protocolHash ? [{ callId: 'task-spec', text: protocolHash }] : [], plan, activeMs: 0,
         }
+        if (taskPin) record.budget.money.limit = taskPin.approvedCostLimit
         changes.save = { record, activeSince: s.now, generation: 0 }
         changes.create = true
         changes.request = { id: requestId, digest: hash }
@@ -309,9 +317,17 @@ export function storeFor(driver: Driver): RecoverableRunStore {
         return record
       })
     },
-    get(input, runId) {
+    get(input, runId, replyId) {
       const scope = structuredClone(input)
-      return driver.execute({ runId, scope }, s => visible(s, load(s, scope).record))
+      if (replyId !== undefined) identifier(replyId)
+      return driver.execute({ runId, scope, replyId }, s => {
+        const r = load(s, scope).record
+        // 回答已落库、暂停尚未领取时，只放行紧邻且未编辑的本人答复。
+        if (r.pause?.action === 'ask_user' && s.replyPosition === s.matterVersion && r.matterVersion + 1 === s.matterVersion) {
+          r.matterVersion = s.matterVersion
+        }
+        return visible(s, r)
+      })
     },
     claim(target, owner, ttl) {
       const { runId, scope, expectedVersion } = structuredClone(target)
@@ -374,10 +390,11 @@ export function storeFor(driver: Driver): RecoverableRunStore {
       })
     },
     cancel: target => end(target, 'cancel'),
-    expire: target => end(target, 'expire'),
+    expire: (target, reason) => end(target, 'expire', reason === 'blocked_version'),
     finish(input, status, observation, commit) {
       const guard = structuredClone(input)
       const note = { callId: observation.callId, text: observation.text }
+      if (note.callId === 'task-pin' || note.callId === 'task-spec') reject('invalid')
       const chatCommit = commit ? structuredClone(commit) : undefined
       return driver.execute({
         ...guard,

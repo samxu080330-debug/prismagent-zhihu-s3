@@ -22,6 +22,7 @@ export interface LoopPorts extends Pick<AgentPorts, 'model' | 'clock' | 'trace' 
 }
 export interface LoopInput extends Pick<ContextInput, 'purpose' | 'currentId' | 'countTokens' | 'view' | 'review'> {
   billing: BillingIdentity, modelId: string, capability?: string, signal?: AbortSignal
+  promptVersion?: import('./ports.ts').TaskVersionPin['promptVersion']
 }
 interface StepInput extends LoopInput {
   body?: Model, chat?: ChatPrompt, signal: AbortSignal, until: number, tail?: readonly ModelMessage[], tailSources?: ContextInput['tailSources']
@@ -128,7 +129,8 @@ export async function prepare(run: RunRecord, ports: LoopPorts, input: StepInput
   const authority = () => accessFor(run, ports), auth = authority()
   const history = Object.keys(auth.history ?? {})
   const { chat } = input
-  const capability = [!chat && '按获准计划推进。只交原生工具调用，计划变更写明原因，核实时写出当前材料代号。', input.capability,
+  const capability = [!chat && '按获准计划推进。只交原生工具调用，计划变更写明原因，核实时写出当前材料代号。',
+    !chat && input.promptVersion === 'task-2' && '证据不足时保留待核事项。', input.capability,
     history.length && '可申请读取的历史代号 ' + JSON.stringify(history)].filter(Boolean).join('\n')
   const ctx = await buildContext(ports.read, {
     chat, scope: run.scope, purpose: input.purpose, nowMs: now(), grantVersion: run.grantVersion, invocation,
