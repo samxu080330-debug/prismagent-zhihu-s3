@@ -10,18 +10,25 @@ export type Original = Pick<Transient,'kind'|'id'|'version'|'text'>
 export type MaterialCommand = {kind:'material_add',requestId:string,text:string} |
   {kind:'material_revoke'|'material_delete',id:string}
 const hash = (text:string) => createHash('sha256').update(text).digest('hex')
-const identity = (s:Scope) => sql`s.owner_id=${s.userId} and s.matter_id=${s.matterId}
-  and s.topic=${s.topicRevision} and s.purpose=${purpose}`
-const current = (s:Scope) => sql`from retrieval_scope s join retrieval_head h using(scope_id,grant_version)
-  join retrieval_source d using(scope_id,source_id,source_version) where ${identity(s)} and h.deleted_at is null
-  and h.revoked_at is null and d.valid_from <= ${Date.now()} and (d.valid_to is null or d.valid_to > ${Date.now()})`
+const day=86_400_000
+const lifetime=7*day
+type ScopeFilter=Pick<Scope,'userId'|'matterId'> & Partial<Pick<Scope,'topicRevision'>>
+const identity = (s:ScopeFilter) => sql`s.owner_id=${s.userId} and s.matter_id=${s.matterId}
+  and s.purpose=${purpose} ${s.topicRevision===undefined?sql``:sql`and s.topic=${s.topicRevision}`}`
+function current(s:ScopeFilter,isolated:boolean) {
+  const now=Date.now()
+  return sql`from retrieval_scope s join retrieval_head h using(scope_id,grant_version)
+    join retrieval_source d using(scope_id,source_id,source_version) where ${identity(s)} and h.deleted_at is null
+    and h.revoked_at is null and d.valid_from <= ${now} and (d.valid_to is null or d.valid_to > ${now})
+    ${isolated?sql`and d.recorded_at>${now-lifetime}`:sql``}`
+}
 async function bind(db:Db,s:Scope) {
   const {rows:[grant]} = await sql<{version:number}>`select s.grant_version version from retrieval_scope s
     where ${identity(s)}`.execute(db)
   return {owner:s.userId,matter:s.matterId,topic:s.topicRevision,purpose,grant:grant?.version ?? 1}
 }
 export async function listMaterials(db:Db, scope:Scope) {
-  return (await sql<{id:string,version:number}>`select d.source_id id,d.source_version version ${current(scope)}
+  return (await sql<{id:string,version:number}>`select d.source_id id,d.source_version version ${current(scope,!!isolation(db))}
     order by d.recorded_at,d.source_id`.execute(db)).rows
 }
 // 已撤权记录只给本人清理入口，不加载正文、检索片段或旧向量。
@@ -30,10 +37,21 @@ export async function revokedMaterials(db:Db,scope:Scope) {
     from retrieval_scope s join retrieval_head h using(scope_id) where ${identity(scope)}
       and h.revoked_at is not null and h.deleted_at is null order by h.source_id`.execute(db)).rows
 }
-export async function readMaterial(db:Db, scope:Scope, id:string, version:number):Promise<string|null> {
-  const {rows:[row]} = await sql<{body:string,hash:string}>`select d.original_text body,d.content_hash hash
-    ${current(scope)} and d.source_id=${id} and d.source_version=${version}`.execute(db)
-  return row && hash(row.body) === row.hash ? row.body : null
+// Snapshot, export and per-hit verification share the same time, grant and
+// content-integrity rules. An export covers all authorized topics at once.
+async function originals(db:Db,scope:ScopeFilter,match?:{id:string,version:number}) {
+  const {rows}=await sql<{topic:number,id:string,version:number,text:string,proof:string}>`
+    select s.topic,d.source_id id,d.source_version version,d.original_text text,d.content_hash proof
+    ${current(scope,!match || !!isolation(db))}
+    ${match?sql`and d.source_id=${match.id} and d.source_version=${match.version}`:sql``}
+    order by s.topic,d.recorded_at,d.source_id`.execute(db)
+  return rows.filter(r=>hash(r.text)===r.proof).map(({topic,id,version,text})=>({topic,id,version,text}))
+}
+export async function readMaterial(db:Db,scope:Scope,id:string,version:number):Promise<string|null> {
+  return (await originals(db,scope,{id,version}))[0]?.text ?? null
+}
+export function exportMaterials(db:Db,userId:string,matterId:string) {
+  return originals(db,{userId,matterId})
 }
 
 // 事务外分块。写入前与本人授权、事项版本和幂等回执共用同一短事务。
@@ -47,7 +65,7 @@ export async function materialCommand(db:Db,scope:Scope,c:MaterialCommand,author
       checkGate(gate,scope.userId,scope.matterId,true)
     } : undefined)
     const recordedAt = Date.now()
-    const validTo = gate ? recordedAt + 7 * 86_400_000 : null
+    const validTo = gate ? recordedAt + lifetime : null
     await retrieval.put(s,{kind:'material',id:c.requestId,version:1,text:c.text,validFrom:0,validTo,recordedAt},authorize)
     return {id:c.requestId,version:1}
   }
@@ -96,6 +114,14 @@ export async function withMaterials<T>(db:Db,scope:Scope,signal:AbortSignal,orig
           for (const i of [0,1,2,3,4]) for (const temporary of [false,true]) {
             const hit = (temporary ? live : local).hits[i]
             if (!hit || result.hits.length === 5) continue
+            if (!temporary) {
+              if (!listed.some(item=>item.id===hit.id && item.version===hit.version)) continue
+              // Even if the index contains a legacy row with no valid_to,
+              // recheck age and integrity before any text reaches a tool.
+              const body=await readMaterial(db,scope,hit.id,hit.version)
+              ensure()
+              if (!body || hash(body)!==hit.hash || body.slice(hit.start,hit.end)!==hit.text) continue
+            }
             const kind = temporary ? originals.find(o => o.id === hit.id)?.kind : 'material'
             if (!kind) continue
             const key = 'source:' + digest([kind,hit.id,hit.version,hit.start,hit.end,hit.hash])

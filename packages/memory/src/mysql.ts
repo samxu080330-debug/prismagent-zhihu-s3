@@ -179,7 +179,7 @@ export const mysqlMemory = (db: Db, session: Session, binding: Binding, hook?: I
 // Operations only. The caller has locked the owner and sealed the matter.
 // Remove transitive copies, including archives made in a different matter
 // and all revisions of the affected series. Independent decisions survive.
-export async function purgeMemory(db: Db, owner_id: string, matterId: string) {
+export async function purgeMemory(db: Db, owner_id: string, matterId: string, affected?: Set<string>) {
   if (!db.isTransaction) throw new Error('need_owner_transaction')
   const { rows } = await sql<Key>`select owner_id, domain_id, purpose_id from memory_head
     where owner_id=${owner_id} order by domain_id, purpose_id for update`.execute(db)
@@ -191,7 +191,9 @@ export async function purgeMemory(db: Db, owner_id: string, matterId: string) {
     const facts = closure(old.facts, new Set(old.facts.filter(local).map(f => f.rootId)))
     const ids = new Set(facts.map(f => f.id))
     const series = new Set(old.decisions.filter(d => local(d) || d.factIds.some(id => ids.has(id))).map(d => d.id))
-    const decisions = old.decisions.filter(d => series.has(d.id)).map(({ id,revision }) => ({ id,revision }))
+    const copies = old.decisions.filter(d => series.has(d.id))
+    const decisions = copies.map(({ id,revision }) => ({ id,revision }))
+    for (const entry of [...facts,...copies]) if (!local(entry)) affected?.add(entry.scope.matterId)
     next.grants = next.grants.filter(g => !local(g))
     next.outbox = next.outbox.filter(e => !local(e))
     next.erasures = next.erasures.filter(e => !local(e))

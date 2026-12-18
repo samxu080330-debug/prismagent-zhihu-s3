@@ -38,3 +38,13 @@ export function bumpScope(tx:Db,owner:string,matter:string) {
   return sql`update isolation_activity set scope_revision=scope_revision+1
     where owner_id=${owner} and matter_id=${matter}`.execute(tx)
 }
+
+// Revisions protect the full deletion scope. A link written in B can change
+// what erasing A will remove, without being a new visit to A.
+export function bumpHistorySources(tx:Db,owner:string,matter:string,reference?:string) {
+  return sql`update isolation_activity a join decision_reference r
+    on r.owner_id=a.owner_id and r.source_matter_id=a.matter_id
+    set a.scope_revision=a.scope_revision+1
+    where r.owner_id=${owner} and r.matter_id=${matter}
+    ${reference===undefined?sql``:sql`and r.reference_id=${reference}`}`.execute(tx)
+}

@@ -114,7 +114,7 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
     const publish = (event:Event) => {
       if (!signal.aborted || event.type === 'reset') ctx.publish({...event,runId,requestId})
     }
-    const live = new Map<string,()=>void>()
+    const live = new Map<string,Awaited<ReturnType<Reserve>>>()
     const version = await grantVersion(db,scope)
     let matterVersion = matter.version
     let denied:unknown
@@ -139,6 +139,12 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
       const model = make(task ? 'task' : 'body')
       const ports:TaskPorts = {
         ...base,model,modelFor:lane => lane === 'body' ? model : make(lane),read:data.read,
+        onDispatch({step,attempt}) {
+          const permit=live.get(step+':'+attempt)
+          if (!permit) throw new Error('missing_reservation')
+          try { return permit.dispatch?.() }
+          catch (error) { denied=error; throw error }
+        },
         authority() {
           const now = features(env)
           const stale = signal.reason === 'security_abort' || memory && !now.memory || (!!materials?.count || task?.local) && !now.retrieval
@@ -155,7 +161,7 @@ export function runtime(env:NodeJS.ProcessEnv,options:ApiOptions,reserve:Reserve
             const key = a.step+':'+a.attempt
             let release
             try {
-              release = await reserve({scope,profile,runId,signal,step:a.step,attempt:a.attempt})
+              release = await reserve({scope,profile,runId,signal,step:a.step,attempt:a.attempt,tool:!!a.call.tool})
               await options.safety?.check?.(db,scope)
               if (signal.aborted || disabled()) { release(); return {kind:'denied',reason:'permission'} }
               const result = await runs.beginAttempt(a)

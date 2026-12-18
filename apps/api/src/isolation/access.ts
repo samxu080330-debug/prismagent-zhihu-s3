@@ -1,6 +1,7 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { lstatSync, readFileSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
+import { isIP } from 'node:net'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { sql } from 'kysely'
 import type { Db, Session } from '@prism/db'
@@ -23,7 +24,8 @@ export type BetaConfig = {
 function https(origin?: string) {
   if (!origin) throw new Error('missing_origin')
   const value = new URL(origin)
-  if (value.origin !== origin || value.protocol !== 'https:' || !/^[a-z0-9.-]+$/.test(value.hostname)) {
+  if (value.origin !== origin || value.protocol !== 'https:' || isIP(value.hostname) || value.hostname.length>253 ||
+      value.hostname.split('.').some(label=>!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
     throw new Error('invalid_origin')
   }
   return value

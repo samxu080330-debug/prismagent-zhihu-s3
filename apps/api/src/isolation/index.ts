@@ -4,6 +4,7 @@ import { migrateMemory } from '@prism/memory/mysql'
 import { migrateRetrieval } from '@prism/retrieval'
 import { isolationName, up } from '../../../../packages/db/migrations/isolation_001.ts'
 import { up as upgrade } from '../../../../packages/db/migrations/isolation_002.ts'
+import { up as closeout } from '../../../../packages/db/migrations/isolation_003.ts'
 import { assertFakeOnly } from '../config.ts'
 import { betaConfig } from './access.ts'
 
@@ -15,6 +16,7 @@ export async function migrateIsolation(db: Db) {
   await migrateDecision(db)
   const name = await up(db)
   await upgrade(db)
+  await closeout(db)
   return name
 }
 

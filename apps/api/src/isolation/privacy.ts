@@ -1,5 +1,6 @@
 import { sql } from 'kysely'
 import { DataError, type Db } from '@prism/db'
+import { exportMaterials } from '../adapters/materials.ts'
 import type { Decision } from '@prism/contracts/decision'
 import type { commands } from '../routes/commands.ts'
 import { retention, type lifecycle } from './lifecycle.ts'
@@ -51,11 +52,6 @@ export async function privacy(
     if (!download) return result
     const { rows: messages } = await sql`select topic,message_id id,version,position,body text from matter_message
       where ${where} order by topic,position,version`.execute(tx)
-    const { rows: materials } = await sql`select s.topic,d.source_id id,d.source_version version,d.original_text text
-      from retrieval_scope s join retrieval_head h using(scope_id,grant_version)
-      join retrieval_source d using(scope_id,source_id,source_version)
-      where s.owner_id=${owner} and s.matter_id=${matter} and h.revoked_at is null and h.deleted_at is null
-        and d.valid_from<=${Date.now()} and (d.valid_to is null or d.valid_to>${Date.now()})`.execute(tx)
     const { rows: candidates } = await sql`select c.topic,c.candidate_id id,c.version,c.status,c.claim,c.quote,
       c.message_id,c.source_version from candidate c join ledger_entry e using(owner_id,matter_id,topic,candidate_id)
       where c.owner_id=${owner} and c.matter_id=${matter} and c.topic=${item.topic} and c.status='accepted'
@@ -72,7 +68,7 @@ export async function privacy(
     checkVisible(life,key)
     return {
       ...result, matterId: matter, topic:item.topic, messages, candidates, ledger,
-      materials: view && !view.features.retrieval ? [] : materials, memories:view?.memories ?? [],
+      materials: view && !view.features.retrieval ? [] : await exportMaterials(tx,owner,matter), memories:view?.memories ?? [],
       answers:view?.answers ?? [], tasks:tasks ?? [], decision,
     }
   })

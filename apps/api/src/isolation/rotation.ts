@@ -1,5 +1,5 @@
-import { lstatSync, readdirSync, unlinkSync } from 'node:fs'
-import { isAbsolute, join, resolve, sep } from 'node:path'
+import { lstatSync, readdirSync, realpathSync, unlinkSync } from 'node:fs'
+import { isAbsolute, join, sep } from 'node:path'
 
 const backup = /^prism-beta-(\d{13})-[0-9a-f]{16}-(primary|evaluation)\.sql\.gz$/
 const limit = 7 * 86_400_000
@@ -8,7 +8,7 @@ const limit = 7 * 86_400_000
 // file or the independent deletion log. Ignore unrelated files and links.
 export function rotateBackups(path:string,journalDir:string,now=Date.now()) {
   const stat=lstatSync(path)
-  const first=resolve(path)+sep,second=resolve(journalDir)+sep
+  const first=realpathSync(path)+sep,second=realpathSync(journalDir)+sep
   if (!isAbsolute(path) || !stat.isDirectory() || stat.mode & 0o077 ||
       first.startsWith(second) || second.startsWith(first)) throw new Error('unsafe_backup_path')
   let removed=0

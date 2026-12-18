@@ -138,3 +138,77 @@ test('frozen virtual pressure matrix exercises all levels, interruption and all 
     }
   }
 })
+
+test('a delayed send cannot cross the 60-call exit window, even across restart and synchronous storage delay',async ()=>{
+  let now=0, snapshot='[]', delay=0, closed=false, revokeOnPersist=false
+  const open=()=>new Admission({
+    now:()=>now,
+    check(){ if (closed) throw Object.assign(new Error('read_only'),{statusCode:503}) },
+    persistence:{key:Buffer.alloc(32,11),load:()=>snapshot,save:data=>{
+      snapshot=data;now+=delay;delay=0
+      if (revokeOnPersist) closed=true
+    }},
+  })
+  const first=open(), held=await first.reserve(chat)
+  // Real dispatch 6ms later than admission, including the fsync. The model
+  // starts as soon as the synchronous gate returns.
+  delay=6
+  const sent=held.dispatch!()
+  assert.equal(now,6)
+  if (sent) sent()
+  assert.throws(()=>held.dispatch!(),{statusCode:409})
+  held()
+  now=10
+  for (let i=1;i<60;i++) {
+    const permit=await first.reserve({...task,step:i,attempt:i%2+1})
+    const done=permit.dispatch!()
+    if (done) done()
+    permit()
+  }
+  await assert.rejects(first.reserve(chat),denied)
+  const tool=await first.reserve({...task,tool:true})
+  assert.equal(tool.dispatch,undefined)
+  tool()
+  first.close()
+  now=60_000
+  const active=open()
+  const early=await active.reserve(chat)
+  assert.throws(()=>early.dispatch!(),{...denied,retryAfter:1})
+  early()
+  // This rejected permit occupies an admission, not an outbound model send.
+  now=60_010
+  const next=await active.reserve(chat)
+  const started=next.dispatch!()
+  const interrupted=snapshot
+  if (started) started()
+  next()
+  active.close()
+  snapshot=interrupted
+  now=120_011
+  const restarted=open()
+  for (let i=1;i<60;i++) {
+    const p=await restarted.reserve(chat)
+    const done=p.dispatch!()
+    if (done) done()
+    p()
+  }
+  const last=await restarted.reserve(task)
+  assert.throws(()=>last.dispatch!(),{...denied,retryAfter:60})
+  last()
+  now+=60_000
+  const released=await restarted.reserve(task)
+  released()
+  assert.throws(()=>released.dispatch!(),{statusCode:409})
+  const cancelled=new AbortController()
+  const idle=await restarted.reserve({...chat,signal:cancelled.signal})
+  cancelled.abort()
+  assert.throws(()=>idle.dispatch!(),{name:'AbortError'})
+  idle()
+  const rolledBack=await restarted.reserve(task)
+  revokeOnPersist=true
+  assert.throws(()=>rolledBack.dispatch!(),{statusCode:503})
+  rolledBack()
+  assert.ok(!snapshot.includes('launching'))
+  assert.deepEqual(restarted.occupancy,{active:0,tasks:0,waiting:0})
+  restarted.close()
+})

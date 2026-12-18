@@ -58,7 +58,7 @@ export function localModel(ctx:ModelContext, options:ApiOptions, current:string,
   return {
     async *generate(req,signal,first) {
       try {
-        await options.beforeModel?.({...ctx,signal})
+        if (options.beforeModel) await options.beforeModel({...ctx,signal})
         signal.throwIfAborted()
         if (disabled()) throw new Error('stale_authority')
       } catch (e) {

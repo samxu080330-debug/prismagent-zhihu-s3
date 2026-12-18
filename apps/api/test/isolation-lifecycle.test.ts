@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { sql } from 'kysely'
 import {
-  changeMatter, createGuest, mysqlRunStore, readMatter, type Db,
+  attachIsolation, changeMatter, createGuest, mysqlRunStore, readMatter, type Db,
 } from '@prism/db'
 import { digest } from '@prism/agent-core/run-store'
 import { denied } from '@prism/memory'
@@ -332,4 +332,142 @@ test('old receipts expire even if the visitor is still editing the matter; appro
   assert.equal(rows.length,0)
   assert.equal((await sql`select 1 from ledger_revision where run_id=${run.runId}`.execute(db)).rows.length,1)
   await assert.rejects(store.finishAttempt(paid),{code:'not_found'})
+})
+
+// Measure billing by the original attempt's MySQL timestamp. Only this
+// connection sees an old clock. The matter itself remains active today.
+async function closeoutTotals(db:Db,payer:'team'|'personal'='team') {
+  const {rows:[row]}=await sql<Record<string,string | number>>`select * from isolation_closeout where payer=${payer}`.execute(db)
+  const fields=['attempts','paid_micros','pending_attempts','pending_micros','frozen_attempts','frozen_exposure_micros']
+  if (row) assert.deepEqual(Object.keys(row),['payer',...fields])
+  return fields.map(k=>Number(row?.[k] ?? 0))
+}
+
+for (const erased of [false,true]) {
+  test(`90-day expiry counts each liability once after interruption (${erased?'erased':'active'} matters)`,async t=>{
+    const {db,peer,database,dir}=await isolated(t)
+    const at=Math.floor(Date.now()/1000)*1000
+    let now=at-1
+    const config={...free,now:()=>now}
+    const life=await lifecycle(db,database,dir,config)
+    const prior=await closeoutTotals(db)
+    async function make(state:'pending'|'disputed'|'unpaid'|'paid') {
+      const {owner,session,open}=await visitor(db)
+      const {scope,key}=await open()
+      const {attempt,amount}=await db.connection().execute(async tx=>{
+        attachIsolation(tx,life.gate)
+        await sql`set timestamp = ${(at-90*day)/1000}`.execute(tx)
+        try {
+          const store=mysqlRunStore(tx,session,{teamId:owner})
+          const run=await start(store,scope)
+          const attempt=begin(run)
+          const started=await store.beginAttempt(attempt)
+          assert.equal(started.kind,'started')
+          const ticket=bill(randomUUID())
+          const first=await store.finishAttempt(only(attempt,state==='pending'?null:
+            state==='unpaid'?{...ticket,provider:'different'}:ticket))
+          assert.equal(first.charge.state,state==='pending'?'pending':state==='unpaid'?'frozen':'settled')
+          if (state==='disputed') {
+            const conflict=await store.finishAttempt(only(attempt,bill(randomUUID())))
+            assert.equal(conflict.charge.state,'frozen')
+          }
+          await store.cancel(target(await store.get(scope,run.runId)))
+          return {attempt,amount:started.charge.amount}
+        } finally { await sql`set timestamp = default`.execute(tx) }
+      })
+      if (erased) assert.equal(await life.erase(key,await erase(db,key)),true)
+      return {scope,attempt,amount,owner,session}
+    }
+    const waiting=await make('pending')
+    const disputed=await make('disputed')
+    const empty=await make('unpaid')
+    const paid=await make('paid')
+    const entries=[waiting,disputed,empty,paid]
+    const ids=entries.map(e=>digest([e.attempt.runId,e.attempt.step,e.attempt.attempt]))
+    const active=async()=> (await sql`select 1 from run_attempt where run_id in (${sql.join(entries.map(e=>e.attempt.runId))})
+      union all select 1 from isolation_bill where anonymous_id in (${sql.join(ids)})`.execute(db)).rows.length
+    await life.sweep()
+    assert.equal(await active(),4)
+    assert.deepEqual(await closeoutTotals(db),prior)
+    now=at
+    let armed=false
+    const interrupted=db.withPlugin({
+      transformQuery({node}) {
+        if (armed) throw new Error('interrupted_after_aggregate')
+        if (node.kind==='RawNode' && node.sqlFragments[0].includes('insert into isolation_closeout')) armed=true
+        return node
+      },
+      async transformResult({result}) { return result },
+    })
+    await assert.rejects(lifecycle(interrupted,database,dir,config),/interrupted_after_aggregate/)
+    assert.equal(await active(),4)
+    assert.deepEqual(await closeoutTotals(db),prior)
+    const restarted=await lifecycle(peer,database,dir,config)
+    assert.equal(await active(),0)
+    const phase=[4,52_800,1,waiting.amount,2,disputed.amount-26_400+empty.amount]
+    assert.deepEqual(await closeoutTotals(peer),prior.map((n,i)=>n+phase[i]))
+    for (const {attempt,session,owner,scope} of entries) {
+      const store=mysqlRunStore(peer,session,{teamId:owner})
+      await assert.rejects(store.finishAttempt(only(attempt,bill(randomUUID()))),{code:'not_found'})
+      if (!erased) {
+        const run=await store.get(scope,attempt.runId)
+        assert.equal(run.status,'cancelled')
+        assert.equal(run.budget.frozen,true)
+      }
+      const {rows}=await sql`select 1 from attempt_hold where run_id=${attempt.runId}
+        union all select 1 from budget_event where run_id=${attempt.runId}
+        union all select 1 from attempt_conflict where run_id=${attempt.runId}
+        union all select 1 from attempt_receipt where run_id=${attempt.runId}
+        union all select 1 from budget_bucket where subject_key=${owner}
+        union all select 1 from isolation_invoice where anonymous_id in (${sql.join(ids)})`.execute(peer)
+      assert.equal(rows.length,0)
+    }
+    await restarted.sweep()
+    assert.deepEqual(await closeoutTotals(peer),prior.map((n,i)=>n+phase[i]))
+  })
+}
+
+test('two personal attempts on opposite sides of expiry retain only the newer pending receipt',async t=>{
+  const {db,peer,database,dir}=await isolated(t)
+  const at=Math.floor(Date.now()/1000)*1000
+  let now=at
+  const life=await lifecycle(db,database,dir,{...free,now:()=>now})
+  const {owner,open,session}=await visitor(db)
+  const {scope}=await open()
+  const before=await closeoutTotals(db,'personal')
+  const [a,b]=await db.connection().execute(async tx=>{
+    attachIsolation(tx,life.gate)
+    const legacy=(at-90*day)/1000
+    await sql`set timestamp = ${legacy}`.execute(tx)
+    try {
+      const store=mysqlRunStore(tx,session,{teamId:owner})
+      const job=await store.create({...input(scope),profile:{mode:'task',tier:'quick',funding:'personal'}})
+      const run=await store.claim(target(job),'first',60_000)
+      const a=begin(run)
+      assert.equal((await store.beginAttempt(a)).kind,'started')
+      const first=await store.finishAttempt(commit(a,bill(randomUUID())))
+      assert.equal(first.advanced,true)
+      await sql`set timestamp = ${legacy+1}`.execute(tx)
+      const b=begin(first.run!)
+      assert.equal((await store.beginAttempt(b)).kind,'started')
+      assert.equal((await store.finishAttempt(only(b,null))).charge.state,'pending')
+      await store.cancel(target(await store.get(scope,run.runId)))
+      return [a,b]
+    } finally { await sql`set timestamp = default`.execute(tx) }
+  })
+  await life.sweep()
+  const remaining=()=>sql`select step_no from run_attempt where run_id=${a.runId}`.execute(db)
+  assert.deepEqual((await remaining()).rows,[{step_no:b.step}])
+  const restarted=await lifecycle(peer,database,dir,{...free,now:()=>now})
+  const store=mysqlRunStore(peer,session,{teamId:owner})
+  await assert.rejects(store.finishAttempt(only(a,bill(randomUUID()))),{code:'not_found'})
+  const meter=only(b,bill(randomUUID()))
+  assert.equal((await store.finishAttempt(meter)).charge.state,'settled')
+  assert.equal((await store.finishAttempt(meter)).advanced,false)
+  now+=1000
+  await restarted.sweep()
+  assert.equal((await remaining()).rows.length,0)
+  const expected=[2,52_800,0,0,0,0]
+  assert.deepEqual(await closeoutTotals(db,'personal'),before.map((n,i)=>n+expected[i]))
+  await assert.rejects(store.finishAttempt(meter),{code:'not_found'})
 })

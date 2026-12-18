@@ -32,6 +32,7 @@ test('isolated database and secure config are inseparable and the old site canno
   assert.equal(betaConfig({}), undefined)
   for (const override of [{ P2_ISOLATED: 'false' }, { P1_DB_NAME: 'prism_p1' }, { P1_DB_NAME: 'prism_p1_beta_evaluation' },
     { P2_ORIGIN: env.P2_LEGACY_ORIGIN }, { P2_ORIGIN: 'http://beta.example.test' }, { P2_ORIGIN: 'https://beta.example.test/path' },
+    { P2_ORIGIN:'https://127.0.0.1' }, { P2_ORIGIN:'https://-invalid.example.test' },
     { P2_TRUSTED_PROXY: '*' }]) assert.throws(() => betaConfig({ ...env, ...override }))
   const request = (headers: Record<string,string[]> = {}) => ({
     method: 'POST', socket: { remoteAddress: '127.0.0.1' }, headersDistinct: {
@@ -108,4 +109,15 @@ test('external deletion log rejects identity mismatch, truncation and an altered
     file(log, bad)
     assert.throws(() => new DeletionJournal(dir, seed))
   }
+})
+
+test('an established cohort never resets its windows when only part of the private state is restored',t=>{
+  const dir=temp(t)
+  const gate=new Admission({persistence:ratePersistence(dir)})
+  gate.session('192.0.2.1')
+  gate.close()
+  rmSync(join(dir,'rate.key'))
+  assert.throws(()=>ratePersistence(dir,true),/missing_rate_snapshot/)
+  rmSync(join(dir,'rate.windows'))
+  assert.throws(()=>ratePersistence(dir,true),/missing_rate_snapshot/)
 })

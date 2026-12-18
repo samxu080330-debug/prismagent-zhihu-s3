@@ -46,10 +46,18 @@ export async function beforeCommit(
   }
   if (record && (write?.kind === 'reserve' || changes.chatCommit)) {
     const related = [...(keys.finish?.external ?? []), ...(dependencies?.() ?? [])]
-    const targets = new Set(related.map(ref => dependencyKey(userId,matterId,ref)))
-    for (const target of targets) if (target) {
+    const targets=new Set<string>()
+    for (const source of related) {
+      const target=dependencyKey(userId,matterId,source)
+      if (!target || targets.has(target)) continue
+      targets.add(target)
       await sql`insert into isolation_dependency values(${target},${record.runId})
         on duplicate key update target=target`.execute(tx)
+      if (source.kind==='memory' && source.id.startsWith('memory:')) {
+        await sql`update isolation_activity a join memory_fact f using(owner_id,matter_id)
+          set a.scope_revision=a.scope_revision+1 where a.owner_id=${userId} and a.matter_id<>${matterId}
+          and f.row_key=${source.id.slice(7)}`.execute(tx)
+      }
     }
   }
   if (write?.kind==='reserve' || write?.update || changes.chatCommit || changes.grantVersion!==undefined ||
