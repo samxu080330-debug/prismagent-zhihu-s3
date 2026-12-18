@@ -112,12 +112,14 @@ function Difference({ diff, comparisonId, controls }: { diff: Diff; comparisonId
 }
 
 function Compare({ state, controls }: { state: Decision; controls: Controls }) {
-  const { comparison } = state
   const versions = state.versions.filter(row => !row.readOnly)
   const [left, setLeft] = useState('')
   const [right, setRight] = useState('')
   const current = !!state.draft && !state.gate.stale && state.result.length >= 2
   if (!versions.length || (versions.length === 1 && !current)) return null
+  const visible = (id: string) => id === 'current' ? current : versions.some(row => row.id === id)
+  const comparison = state.comparison && visible(state.comparison.leftId) && visible(state.comparison.rightId) ?
+    state.comparison : undefined
   const from = versions.find(v => v.id === left) ?? versions[0]
   const to = (current && (right === 'current' || versions.length === 1)) ? 'current' :
     (versions.find(v => v.id === right) ?? versions[versions.length - 1]).id

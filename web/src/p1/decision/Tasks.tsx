@@ -81,9 +81,10 @@ export function Approval({ request, snapshot, state, blocked, submit, cancel }: 
       </label>
     </div>
     <label>本次模拟费用上限（元）
-      <input type="number" required min="0.01" step="0.01" max={tiers[tier][1]} inputMode="decimal"
+      <input type="number" required min="0.000001" step="0.000001" max={tiers[tier][1]} inputMode="decimal"
         value={Number.isNaN(budget) ? '' : budget} onChange={e => setBudget(e.target.valueAsNumber)} />
     </label>
+    <small>本机离线模拟，不会实际扣费。可填至小数点后六位，所有步骤共用一次预算。</small>
     {needsGrant && <label className="p2-check">
       <input type="checkbox" required checked={approved} onChange={e => approve(e.target.checked)} />
       {research ? '仅允许本次使用以上检索词和选中的来源' : current ? '仅允许本次解释所选版本和当前草稿' : '仅允许本次解释这两个版本'}
@@ -120,9 +121,10 @@ export function TaskStatus({ task, ticket, event, send, blocked, readonly }: {
           <button disabled={readonly} onClick={() => send({ kind: 'decision_revoke', runId: task.runId })}>撤回本次授权</button>}
       </div>
     </div>
-    {running && <small>已派发的调用仍会结算。编辑当前配置会中止任务。</small>}
+    {running && <small>已发出的模拟调用仍计入预算。修改配置、条件或判断会停止当前任务。</small>}
     {task && latest && <>
       {task.missing.length > 0 && <p>未完成　{task.missing.join('、')}</p>}
+      {task.status === 'partial' && !waiting && <small>可先核对已有结果，手动调整或写下判断。再次发起任务时需重新确认预算。</small>}
       <details><summary>已完成 {task.steps} 步 · 查看模拟账单</summary>
         <p>已结算 {money(task.budget.settled)}　预留 {money(task.budget.reserved)}　待核 {money(task.budget.pending)}　上限 {money(task.budget.limit)}</p>
       </details>
