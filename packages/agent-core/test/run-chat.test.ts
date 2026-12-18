@@ -268,3 +268,34 @@ test('D2 任一步授权读取后都须把关，即使旁路没有风险也不�
     assert.ok(f.timeline.indexOf('settled:105') < f.timeline.lastIndexOf('answer_delta'))
   }
 })
+
+test('D2 并行启动先验四万四千微元，任一车道先锁定都只检查一次合计门槛', async () => {
+  for (const bodyFirst of [true,false]) for (const teamLimit of [43_999,44_000]) {
+    const f = await play(rows,[answer('完成。')],{teamLimit,setup(h){
+      const begin = h.ports.runs.beginAttempt
+      h.ports.runs.beginAttempt = async req => {
+        if (bodyFirst && req.step === 101) await setImmediate()
+        return begin(req)
+      }
+    }})
+    const enough = teamLimit === 44_000
+    assert.equal(f.out.source,enough ? 'model' : 'program')
+    assert.equal(f.final.status,enough ? 'done' : 'failed')
+    assert.equal(f.final.budget.calls,enough ? 2 : 0)
+    assert.equal(f.final.budget.money.settled,enough ? 560 : 0)
+    assert.equal(f.final.budget.money.reserved,0)
+  }
+})
+
+test('D2 续读不足时撤下读工具，保留一次有把关的终答，连终答额度也不足则不派发', async () => {
+  for (const teamLimit of [47_000,46_000]) {
+    const f = await play(rows,[reads[0],answer('终答。')],{teamLimit})
+    const enough = teamLimit === 47_000
+    assert.equal(f.final.status,enough ? 'done' : 'failed')
+    assert.equal(f.sent.body.length,enough ? 2 : 1)
+    assert.equal(f.sent.guard.length,enough ? 1 : 0)
+    assert.equal(f.final.budget.calls,enough ? 4 : 2)
+    assert.equal(f.final.budget.money.reserved,0)
+    if (enough) assert.ok(f.sent.body[1].tools.every(t=>!['locate_quote','read_source'].includes(t.function.name)))
+  }
+})

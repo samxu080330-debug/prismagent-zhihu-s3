@@ -121,9 +121,12 @@ function reserveAttempt(s: Locked, changes: ChangeSet, input: BeginAttempt): Beg
     if (tooLate || wrongPhase || !aux && s.runSteps?.has(102)) return {kind:'denied',reason:'conflict'}
   }
   const latest = aux ? null : r.latest
+  // 并发首轮只有首个拿锁的车道核对合计下限。另一条仍须按自身最坏费用足额预留。
+  const minimum = isChat && r.budget.calls === 0 && input.minimum !== undefined
+    ? Math.max(44_000,input.minimum) : input.minimum
   const result = reserve({ daily: s.daily!, run: r.budget }, input, call, {
     nowMs: s.now, activeMs: r.activeMs, latest, committedReads: s.committedReads, extraUsed: s.extraUsed,
-    inFlight: s.inFlight, hasMissingReceipt: s.runHasMissingReceipt, logicalKey, minimum: input.minimum,
+    inFlight: s.inFlight, hasMissingReceipt: s.runHasMissingReceipt, logicalKey, minimum,
   })
   if (result.kind !== 'started') return result
   const approved = {
