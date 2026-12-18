@@ -21,6 +21,7 @@ export function Outcome({ config, result }: { config: Config; result: Result[] }
         return <div className="p2-line" key={item.id}>
           <span>{item.label}
             <small>{line.value === null ? '待填写' : item.options[line.value]}
+              {line.value !== null && item.weeks && ' · ' + item.weeks[line.value] + ' 周'}
               {line.basis === 'fact' ? ' · 已核实' : line.basis === 'trial' ? ' · 试算' : ''}</small>
           </span>
           <strong className={line.effect ?? 'unknown'}>{line.effect ? effects[line.effect] : '尚不清楚'}</strong>
@@ -80,7 +81,8 @@ export function Scenarios({ list, controls }: { list: Scenario[]; controls: Cont
     <p>每份情景保留当时的条件与规则。归档独立于判断版本。</p>
     {list.map((scenario, i) => <details data-scenario-id={scenario.id} key={scenario.id}>
       <summary data-p2-jump={'scenario-' + scenario.id}>情景 {i + 1}{scenario.archived && ' · 已归档'}{scenario.readOnly && ' · 仅回看'}</summary>
-      <p>试算规则　{scenario.ruleVersion}</p>
+      <p>优先使用已核实的事实，其余按当时的试算值计算。缺少取值或影响时保留未知。</p>
+      <small>规则版本　{scenario.ruleVersion}</small>
       <Outcome {...scenario} />
       {scenario.readOnly ? <p>依据或授权有变，保留当时的结果，已停止重算和解释。</p> :
         scenario.explanation?.map((line, j) => <p key={j} className="p2-quote">
@@ -93,9 +95,9 @@ export function Scenarios({ list, controls }: { list: Scenario[]; controls: Cont
           onClick={() => controls.plan({ purpose: 'experiment', scenarioId: scenario.id })}>解释试算</button>}
         {scenario.runId && !!scenario.explanation?.length && <button disabled={controls.readonly}
           onClick={() => controls.send({ kind: 'decision_revoke', runId: scenario.runId! })}>撤回本次解释</button>}
-        <button disabled={controls.blocked} onClick={() => controls.send({
+        {!scenario.readOnly && <button disabled={controls.blocked} onClick={() => controls.send({
           kind: 'decision_archive', scenarioId: scenario.id, archived: !scenario.archived,
-        })}>{scenario.archived ? '移出归档' : '独立归档'}</button>
+        })}>{scenario.archived ? '移出归档' : '独立归档'}</button>}
       </div>
     </details>)}
   </section>
@@ -128,6 +130,7 @@ export function Lab({ state, controls, setup, history }: {
       <section className="p2-card" aria-label="程序试算" aria-live="polite">
         <h3><G name="fork" />各路线结果</h3>
         <p>程序按已确认的影响试算。调值不改事实，也不调用模型。</p>
+        {ready && config.weekLimit !== undefined && <small>每项条件取当前选项的周数，全部填妥后求和，再与期限比较。</small>}
         {ready && <Outcome config={config} result={result} />}
         {ready && result.some(row => row.lines.some(line => line.effect === null)) &&
           <p className="p2-note">仍有未知项。可补齐取值与影响，或回到原始依据核实。</p>}

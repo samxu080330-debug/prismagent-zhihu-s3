@@ -148,6 +148,7 @@ export function Profile({ state, messages, controls, sources, setup, chat, mater
   const { gate, config, board } = state
   const { plan, blocked, canRun } = controls
   const basis = config?.basis
+  const waitingForReview = state.task?.status === 'paused' || state.task?.status === 'running'
   const message = messages.find(row => row.id === basis?.messageId && row.version === basis.version)
   const declined = config?.lean === 'declined'
   const reasons = [...new Set([...gate.blockers, ...gate.missing])].filter(code =>
@@ -162,6 +163,7 @@ export function Profile({ state, messages, controls, sources, setup, chat, mater
         <progress aria-label="认知完成度" max={100} value={gate.progress} />
       </div>
       {gate.stale && <p role="alert">原话已修改。请重新选择依据，确认哪些路线和条件仍然有效。</p>}
+      {!gate.ready && !gate.stale && !declined && <small>生成剖面需要有效原话、至少两条认可路线和 60% 以上的完成度。</small>}
       {declined && <p>已保留你的拒答。可先做手动试算或写下判断，剖面暂不生成。</p>}
       {!gate.stale && !gate.ready && reasons.length > 0 && <p>下一步请{reasons[0]}。</p>}
       {!gate.stale && !gate.ready && reasons.length > 1 && <details>
@@ -180,13 +182,15 @@ export function Profile({ state, messages, controls, sources, setup, chat, mater
     {sources.length > 0 && <section className="p2-card" aria-label="调研依据">
       <h3>调研依据</h3>
       {sources.map(row => <SourceDetails key={row.id} source={row} />)}
-      <p>外部原文只在本次获准查看时显示。摘要仅作线索。</p>
+      <p>网页原文限时展示，离开本页或切到后台会收起。摘要仅作线索。</p>
       <button disabled={controls.readonly} onClick={() => controls.send({ kind: 'decision_revoke', runId: sources[0].runId })}>
         撤销本次调研授权</button>
     </section>}
     {board && !gate.stale && <>
       {board.missing.length > 0 && <p className="p2-note">仍需核对　{board.missing.join('、')}</p>}
-      <Layers key={board.id} evidence={{ board, message, sources, reasons: config?.reasons ?? [], assumption: config?.assumption }} controls={controls} />
+      {waitingForReview && <small>可以先展开查看依据。任务结束后再做标记、补充或选择变量。</small>}
+      <Layers key={board.id} evidence={{ board, message, sources, reasons: config?.reasons ?? [], assumption: config?.assumption }}
+        controls={{ ...controls, blocked: controls.blocked || waitingForReview }} />
     </>}
   </>
 }

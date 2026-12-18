@@ -111,6 +111,7 @@ async function corrections(context) {
     const explanation = await act('decision_run', run, { purpose: 'experiment', scenarioId: frozen.reply.id })
     const result = explanation.state.scenarios.find(row => row.id === frozen.reply.id)
     assert.deepEqual(explanation.state.result, state.result)
+    assert.deepEqual(explanation.state.values, state.values)
     assert.deepEqual(result.result, state.result)
     assert.deepEqual(result.values, state.values)
     if (timeout) {
@@ -180,7 +181,11 @@ async function references(context) {
   await page.reload()
   await context.activate(scenario.locator('summary'))
   assert.equal(await button(scenario, '解释试算').count(), 0)
+  assert.equal(await button(scenario, '独立归档').count(), 0)
   assert.equal(await variable(page, referenceId).count(), 0)
+  const exported = await call(page, context.matter() + '/export')
+  assert.equal(exported.status, 200)
+  assert(!JSON.stringify(exported.data).includes(referenceId))
   await layout('revoked')
 }
 
@@ -386,8 +391,12 @@ async function save(context) {
   const original = one.state.versions[0]
   assert.equal(original.id, one.reply.id)
   assert.equal(original.draft.stance, scene.draft.stance)
+  await page.goto(preview.origin + '/api/p1/access')
+  await preview.restart()
   assert.deepEqual(await send(one.body), one.reply)
   assert.deepEqual((await read()).extensions.decision.versions, [original])
+  await open()
+  await context.activate(button(page, '时间机器'))
   await writeDraft({ ...scene.draft, stance: scene.alternative, next: '' })
   const current = await act('decision_compare', button(page, '与当前草稿对照'), { leftId: original.id, rightId: 'current' })
   assert.deepEqual(current.state.versions, [original])
@@ -408,6 +417,10 @@ async function save(context) {
   assert.equal(two.state.versions.length, 2)
   assert.deepEqual(two.state.versions[0], original)
   assert.equal(two.state.versions[1].draft.stance, scene.alternative)
+  assert.deepEqual(await send(one.body), one.reply)
+  const afterReplay = (await read()).extensions.decision
+  assert.deepEqual(afterReplay.versions, two.state.versions)
+  assert.deepEqual(afterReplay.draft, two.state.draft)
   const comparison = await act('decision_compare', button(page, '比较两版'), { leftId: one.reply.id, rightId: two.reply.id })
   const result = comparison.state.comparison
   assert(result.diffs.length && !result.authorized && !comparison.state.task)

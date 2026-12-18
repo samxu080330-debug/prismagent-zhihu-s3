@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import type { Decision as State, DecisionReceipt } from '../../../../packages/contracts/src/decision'
 import type { DecisionProps } from '../ports'
 import { ApiError } from '../client'
@@ -10,6 +10,7 @@ import { Profile } from './Profile'
 import { Setup } from './Setup'
 import { Approval, TaskStatus } from './Tasks'
 import { purposes } from './fields'
+import { useEvidence } from './useEvidence'
 import type { Command, Controls, RequestPlan } from './fields'
 
 const sections = {
@@ -50,7 +51,6 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [retry, setRetry] = useState<Pending>()
-  const [receipt, setReceipt] = useState<DecisionReceipt>()
   const container = useRef<HTMLDivElement>(null)
   const jump = useRef('')
   const locks = useRef(new Set<string>())
@@ -65,9 +65,7 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
     canRun: !blocked && !running && !snapshot.activeTask && !state?.gate.stale && snapshot.features.taskMode,
     plan: request => show({ kind: 'approve', request, version: snapshot.version }),
   }
-  // The receipt is the only place where a transient external quotation can exist.
-  const live = receipt && receipt.version === snapshot.version && receipt.runId === state?.task?.runId &&
-    !readonly && snapshot.features.retrieval && state?.research?.some(item => item.runId === receipt.runId)
+  const evidence = useEvidence(state, snapshot.version, panel === 'profile' && !readonly && snapshot.features.retrieval)
   useLayoutEffect(() => {
     if (!jump.current || sheet) return
     const target = [...container.current!.querySelectorAll<HTMLElement>('[data-p2-jump]')]
@@ -78,13 +76,6 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
     target.focus({ preventScroll: true })
     target.scrollIntoView({ block: 'nearest' })
   })
-  useEffect(() => {
-    if (!live) setReceipt(undefined)
-    const drop = () => { if (document.hidden) setReceipt(undefined) }
-    document.addEventListener('visibilitychange', drop)
-    return () => document.removeEventListener('visibilitychange', drop)
-  }, [live])
-
   function show(next?: Sheet) {
     setSheet(next)
     if (!retry) setError('')
@@ -99,10 +90,11 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
     locks.current.add(group)
     setError('')
     setNotice('')
-    if (long(kind) || stop(kind)) setReceipt(undefined)
+    if (stop(kind)) evidence.clear()
+    const display = long(kind) ? evidence.begin(requestId) : undefined
     try {
       const value = await command<DecisionReceipt>(kind, fields, { requestId })
-      if (!document.hidden && value.sources?.length && value.status !== 'stale' && value.status !== 'cancelled') setReceipt(value)
+      display?.(value)
       if (kind === 'decision_draft') { jump.current = 'judgment'; choose('history') }
       if (input.kind === 'decision_history_use') { jump.current = 'condition-' + input.referenceId; choose('lab') }
       if (input.kind === 'decision_node' && input.action === 'select') {
@@ -143,7 +135,7 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
     <div className="p2-row p2-top">
       <nav className="p2-nav" aria-label="个人决策">
         {(Object.keys(sections) as Panel[]).map(key => <button key={key} aria-pressed={panel === key}
-          onClick={() => { jump.current = ''; choose(key); setNotice(''); if (key !== 'profile') setReceipt(undefined) }}>
+          onClick={() => { jump.current = ''; choose(key); setNotice(''); if (key !== 'profile') evidence.clear() }}>
           <G name={sections[key][1]} size={18} />{sections[key][0]}
         </button>)}
       </nav>
@@ -178,7 +170,7 @@ function Workspace({ snapshot, mode, pending, progress, command, refresh, openCh
         history={() => { jump.current = 'references'; choose('history') }} />}
       {panel === 'profile' && <Profile state={state} controls={controls} setup={setup} chat={() => openChat()}
         materials={snapshot.features.retrieval ? openMaterial : undefined} messages={snapshot.messages}
-        sources={(live && receipt?.sources) || state.research || []} />}
+        sources={evidence.sources} />}
     </>}
     {panel === 'history' && (state && configured ? <Timeline state={state} controls={controls} write={write} /> :
       <div className="p2-card"><p>先设置当前事项，便可查看判断和引用历史条件。</p>
